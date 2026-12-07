@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""agentroute — a model-name router in front of Claude Code.
+"""agentroute -- a model-name router in front of Claude Code.
 
 Claude Code allows ONE API endpoint per session. agentroute sits on loopback as that
 endpoint and splits traffic by the request body's `model`:
@@ -55,6 +55,13 @@ import sys
 import threading
 import time
 import urllib.parse
+
+_HERE = os.path.dirname(os.path.realpath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+from agentik_term import term  # noqa: E402
+import agents_cli  # noqa: E402
 
 VERSION = "0.4.0"
 
@@ -113,7 +120,7 @@ def load_backends() -> dict:
         d = json.loads(raw)
         assert isinstance(d, dict)
         return d
-    except (ValueError, AssertionError):
+    except (ValueError, AssertionError, RecursionError):
         print(f"agentroute: {src} is not a JSON object; ignoring it", file=sys.stderr)
         return {}
 
@@ -620,39 +627,47 @@ def _get(url: str, timeout: float = 5.0, method: str = "GET", headers: dict | No
         conn.close()
 
 
-def check(as_json: bool = False) -> int:
-    """Preflight. A probe that fails is UNKNOWN and reported as a failure, never skipped.
+def check(as_json: bool = False, t=None) -> int:
+    """Preflight. A probe that times out or returns unreadable output is unknown (exit 3);
+    a failed probe is fail (exit 1); ok/warn pass (exit 0).
     as_json: the same probes and exit, printed as one object {"ok", "rows": [{state, what,
     detail}]} (packet ak7), the doctor read's source. The router's row alone may carry
-    "not_started": true, where nothing answers a connect on LISTEN (row ak7b-router-note): it
-    stays a FAIL here, and only a doctor reads it as a lane at rest."""
-    ok = True
+    "not_started": true, where nothing answers a connect on LISTEN (row ak7b-router-note).
+    """
+    if t is None:
+        t = agents_cli.make_term({"json_mode": as_json})
     rows = []
+    fixes = []
 
-    def row(state, what, detail, **mark):
-        nonlocal ok
+    def row(state, what, detail, fix="", **mark):
         rows.append((state, what, detail, mark))
-        if state == "FAIL":
-            ok = False
+        fixes.append(fix)
 
     # 1. router
     try:
         st, _ = _get(f"http://{LISTEN}/api/hello", 2.0, "HEAD")
-        row("ok" if st == 200 else "FAIL", "router", f"http://{LISTEN} answered {st}")
+        row("ok" if st == 200 else "fail", "router", f"http://{LISTEN} answered {st}",
+            "" if st == 200 else "agentroute --serve")
+    except (TimeoutError, socket.timeout) as exc:
+        row("unknown", "router", f"http://{LISTEN} timed out ({exc})", "agentroute --serve")
     except OSError as exc:
-        row("FAIL", "router", f"http://{LISTEN} not answering ({exc}); start with `agentroute --serve`",
+        row("fail", "router", f"http://{LISTEN} not answering ({exc}); start with `agentroute --serve`",
+            "agentroute --serve",
             **({"not_started": True} if isinstance(exc, ConnectionRefusedError) else {}))
     # 2. upstream reachability (no credential is sent; any HTTP answer proves the path)
     try:
         st, _ = _get(UPSTREAM + "/api/hello", 5.0, "HEAD")
-        row("ok", "upstream", f"{UPSTREAM} reachable (HEAD /api/hello -> {st})")
+        row("ok", "upstream", f"{UPSTREAM} reachable (HEAD /api/hello status {st})")
+    except (TimeoutError, socket.timeout) as exc:
+        row("unknown", "upstream", f"{UPSTREAM} timed out ({exc})")
     except OSError as exc:
-        row("FAIL", "upstream", f"{UPSTREAM} unreachable ({exc})")
+        row("fail", "upstream", f"{UPSTREAM} unreachable ({exc})")
     # 3. every local backend: reachable, version (Ollama) and model presence
     for name, b in BACKENDS.items():
         url = b["url"]
         label = f"backend {name}"
-        bad = "FAIL" if name == "default" else "warn"      # only the default backend gates a session
+        bad = "fail" if name == "default" else "warn"      # only the default backend gates a session
+        unk = "unknown" if name == "default" else "warn"
         hdrs = {"authorization": b["auth"]} if b["auth"] else {}
         is_ollama = False
         try:
@@ -663,12 +678,20 @@ def check(as_json: bool = False) -> int:
                 parts = tuple(int(x) for x in re.findall(r"\d+", version or "0")[:3])
                 good = parts >= (0, 33, 0)
                 row("ok" if good else bad, label,
-                    f"ollama {version} at {url}" + ("" if good else "  <-- need >= 0.33.0 (system-message + prefill-cache fixes)"))
-        except (OSError, ValueError) as exc:
-            hint = ("  -> start it, then retry (Ollama: `ollama serve`, or open the app)"
-                    if name == "default" else
-                    "  (optional backend; local/" + name + " will 502 until it is up)")
-            row(bad, label, f"{url} unreachable or not answering JSON ({exc})" + hint)
+                    f"ollama {version} at {url}" + ("" if good else ", need >= 0.33.0 (system-message + prefill-cache fixes)"))
+        except (TimeoutError, socket.timeout) as exc:
+            hint = "" if name == "default" else " (optional backend; local/" + name + " returns 502 until up)"
+            row(unk, label, f"{url} timed out ({exc}){hint}",
+                "ollama serve" if name == "default" else "")
+            continue
+        except ValueError as exc:
+            hint = "" if name == "default" else " (optional backend; local/" + name + " returns 502 until up)"
+            row(unk, label, f"{url} returned invalid JSON ({exc}){hint}")
+            continue
+        except OSError as exc:
+            hint = "" if name == "default" else " (optional backend; local/" + name + " returns 502 until up)"
+            row(bad, label, f"{url} unreachable ({exc}){hint}",
+                "ollama serve" if name == "default" else "")
             continue
         try:
             if is_ollama:
@@ -677,50 +700,75 @@ def check(as_json: bool = False) -> int:
             else:
                 st, data = _get(url + "/v1/models", 5.0, headers=hdrs)
                 if st != 200:
-                    row(bad, label, f"{url}/v1/models -> {st}")
+                    row(bad, label, f"{url}/v1/models status {st}")
                     continue
                 names = {m.get("id") for m in json.loads(data).get("data", [])}
                 row("ok", label, f"Anthropic-format backend at {url} serving {', '.join(sorted(n for n in names if n))[:80]}")
             want = {b["model"]} | (LOCAL_MODELS if name == "default" else set())
             missing = sorted(w for w in want if w not in names)
-            hint = ("  -> `ollama pull " + missing[0] + "`" if missing and is_ollama else
-                    "  -> load it on that server" if missing else "")
-            row(bad if missing else "ok", "  model",
-                (f"missing on {name}: {', '.join(missing)}" + hint) if missing
-                else f"{', '.join(sorted(want))} present on {name}")
-        except (OSError, ValueError, AttributeError, KeyError, TypeError) as exc:
+            fix_cmd = (f"ollama pull {missing[0]}" if missing and is_ollama else
+                       "load missing model on backend server" if missing else "")
+            row(bad if missing else "ok", "model",
+                f"missing on {name}: {', '.join(missing)}" if missing
+                else f"{', '.join(sorted(want))} present on {name}",
+                fix=fix_cmd)
+        except (TimeoutError, socket.timeout, ValueError) as exc:
+            row(unk, label, f"could not list models at {url} ({exc})")
+        except (OSError, AttributeError, KeyError, TypeError) as exc:
             row(bad, label, f"could not list models at {url} ({exc})")
     # 4. policy summary
     row("ok", "local policy", f"effort default={LOCAL_DEFAULT_EFFORT} max={LOCAL_MAX_EFFORT}; max_tokens<={LOCAL_MAX_TOKENS}; "
-                              f"concurrency={LOCAL_CONCURRENCY}; strip_reminder={'on' if LOCAL_STRIP_TOKEN_REMINDER else 'OFF'}; "
+                              f"concurrency={LOCAL_CONCURRENCY}; strip_reminder={'on' if LOCAL_STRIP_TOKEN_REMINDER else 'off'}; "
                               f"backends={', '.join(BACKENDS)}")
     row("ok", "ledger", str(LOG_PATH))
+    rc = term.grade_exit([s for s, _, _, _ in rows])
     if as_json:
-        print(json.dumps({"ok": ok, "rows": [dict({"state": s, "what": w, "detail": d}, **m)
-                                             for s, w, d, m in rows]}))
-        return 0 if ok else 1
-    for state, what, detail, _ in rows:
-        print(f"  {state:<5} {what:<16} {detail}")
-    counts = {}
-    for state, _, _, _ in rows:
-        counts[state] = counts.get(state, 0) + 1
-    print("  " + "  ".join(f"{counts.get(k, 0)} {k}" for k in ("ok", "warn", "FAIL"))
-          + ("   (warn rows do not gate a session)" if counts.get("warn") else ""))
-    return 0 if ok else 1
+        agents_cli.emit_json(t, {
+            "ok": rc == 0,
+            "rows": [dict({"state": s, "what": w, "detail": d}, **m) for s, w, d, m in rows],
+        })
+        return rc
+    need = sum(1 for s, _, _, _ in rows if s in ("fail", "warn"))
+    unknown_n = sum(1 for s, _, _, _ in rows if s == "unknown")
+    passed = sum(1 for s, _, _, _ in rows if s == "ok")
+    grade = "unhealthy" if rc == 1 else ("unknown" if rc == 3 else ("degraded" if need else "healthy"))
+    reading_rows = [
+        {"state": s, "label": w.strip(), "finding": d, "fix": fx}
+        for (s, w, d, _), fx in zip(rows, fixes)
+    ]
+    t.reading(
+        header="agentik agents route --check",
+        grade=grade,
+        rows=reading_rows,
+        need=need,
+        unknown=unknown_n,
+        passed=passed,
+        all_rows=True,
+    )
+    t.flush()
+    return rc
 
 
-def serve() -> int:
+def serve(t=None) -> int:
+    if t is None:
+        t = agents_cli.make_term()
     if ":" not in LISTEN:
-        print(f"agentroute: AGENTROUTE_LISTEN={LISTEN!r} must be host:port", file=sys.stderr)
+        agents_cli.refuse(t, label="listen", thing=LISTEN, state="must be host:port",
+                          why="AGENTROUTE_LISTEN requires host and port")
         return 2
     host, port = LISTEN.rsplit(":", 1)
     if host not in ("127.0.0.1", "localhost", "::1"):
-        print(f"agentroute: refusing to bind {host}: this router relays the seat's credential and must stay on loopback",
-              file=sys.stderr)
+        agents_cli.refuse(t, label="listen", thing=host, state="is not loopback",
+                          why="this router relays the seat credential and must stay on loopback")
+        return 2
+    try:
+        port_num = int(port)
+    except ValueError:
+        agents_cli.refuse(t, label="listen", thing=LISTEN, state="port is not an integer")
         return 2
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     os.chmod(STATE_DIR, 0o700)
-    srv = Server((host, int(port)), Handler)
+    srv = Server((host, port_num), Handler)
     (STATE_DIR / "agentroute.pid").write_text(str(os.getpid()))
 
     def stop(*_):
@@ -741,43 +789,52 @@ def serve() -> int:
     return 0
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(prog="agentik agents route", description=__doc__.split("\n\n")[0])
+def main(argv=None) -> int:
+    raw_argv = sys.argv[1:] if argv is None else list(argv)
+    try:
+        flags, rest = agents_cli.parse_flags(raw_argv)
+    except ValueError as exc:
+        t = agents_cli.make_term()
+        agents_cli.refuse(t, label="surface", thing="--plain and --json", state="cannot be combined",
+                          why=str(exc), fix="agentik agents route --check --json")
+        return 2
+    t = agents_cli.make_term(flags)
+    if rest == ["version"] or rest == ["--version"]:
+        t.out.write(VERSION)
+        t.flush()
+        return 0
+    if rest == ["help"]:
+        rest = ["--help"]
+    ap = agents_cli.RefusalParser(
+        prog="agentik agents route",
+        description=__doc__.split("\n\n")[0],
+        term_obj=t,
+        version=VERSION,
+        tool_name="agentik agents route",
+        fix_cmd="agentik agents route --help",
+    )
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--serve", action="store_true", help="run the router (foreground)")
     g.add_argument("--check", action="store_true", help="preflight: router, upstream, local backend, model, policy")
-    g.add_argument("--version", action="store_true")
+    g.add_argument("--version", action="store_true", help="print version and exit")
     ap.add_argument("--json", action="store_true", help="with --check: one JSON object")
-    a = ap.parse_args()
+    agents_cli.add_global_flags(ap)
+    a = ap.parse_args(rest)
     if a.version:
-        print(VERSION)
+        t.out.write(VERSION)
+        t.flush()
         return 0
-    if a.json and not a.check:
+    as_json = bool(a.json or flags.get("json_mode"))
+    if as_json and not a.check:
         ap.error("--json goes with --check")
     if a.check:
-        return check(a.json)
+        return check(as_json, t=t)
     if a.serve:
-        return serve()
-    ap.print_help()
+        return serve(t=t)
+    agents_cli.refuse(t, label="usage", thing="agentik agents route", state="no action given",
+                      why="pass --check or --serve", fix="agentik agents route --help")
     return 2
 
 
-def closed_pipe(run):
-    """`run()`'s code, or 141, the shell's code for a closed pipe, where stdout's reader has left
-    (packet ux12-agents-verbs R3): stdout then points at the null device, so the exit's flush
-    says nothing. A stdout closed at start (`>&-`) is None, left as Python leaves it, so the
-    entry's own code stands (review 1's F1). No traceback; SIGPIPE keeps Python's ignore, so a
-    socket's closed peer stays an exception."""
-    try:
-        try:
-            return run()
-        finally:
-            if sys.stdout is not None:      # None where fd 1 was closed at start (`>&-`)
-                sys.stdout.flush()
-    except BrokenPipeError:
-        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
-        return 141
-
-
 if __name__ == "__main__":
-    sys.exit(closed_pipe(main))
+    sys.exit(agents_cli.closed_pipe(main))

@@ -34,6 +34,12 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.realpath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+from agentik_term import term  # noqa: E402
+import agents_cli  # noqa: E402
+
 TOOL = "agents"
 REMEDY = "/agents:install-cli"
 CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache"),
@@ -115,7 +121,7 @@ SUMMARIES = {
     "api.enabled": "Whether the API lane is on: its fan-out of read-only agents billed to a key.",
     "api.max_fanout_usd": "The most one fan-out may spend, in US dollars.",
     "api.max_day_usd": "The most the lane's fan-outs may spend in one day, in US dollars.",
-    "api.max_month_usd": "The month's API spend you expect, in US dollars: passing its pace, 80% or 100% is said, never refused.",
+    "api.max_month_usd": "Expected monthly API spend in US dollars; warns on pace, 80%, and 100% without refusing.",
     "api.console_limit_usd": "The spend limit set in the key's console, in US dollars, as you state it.",
     "api.proxy": "The proxy each agent's requests go through, if any.",
     "api.ca_file": "A certificate file each agent trusts beside the system's, if any.",
@@ -162,7 +168,7 @@ NO_LANE = "no local lane is set up here, so the router, the upstream and the bac
 # `agentik agents local` starts the router when a session asks for it (row ak7b-router-note)
 NOT_STARTED = ("the local lane is set up here and its router is not started: nothing answers at "
                "http://%s; `agentik agents local` starts it")
-ROUTER_STATES = {"ok": "ok", "warn": "warn", "FAIL": "fail"}
+ROUTER_STATES = {"ok": "ok", "warn": "warn", "fail": "fail", "FAIL": "fail", "unknown": "unknown"}
 OURS = ("AGENTROUTE_", "CLAUDE_LOCAL_", "LOCALRIG_")
 # The variables a default may be computed from that are a setting, not this machine's folders:
 # a default is computed with none of them set (review 1, R1-F2 and N1).
@@ -656,6 +662,19 @@ def check_old_name(c):
              "detail": "%s (an old name's link, until 2026-12-31)" % path, "remedy": None}]
 
 
+def _python_pin():
+    vf = os.path.join(os.path.dirname(os.path.dirname(HERE)), ".python-version")
+    try:
+        with open(vf, encoding="utf-8") as fh:
+            for line in fh:
+                w = line.strip().split("#", 1)[0].strip()
+                if w:
+                    return w.split()[0]
+    except OSError:
+        pass
+    return ""
+
+
 def check_python(c):
     path = shutil.which("python3")
     if not path:
@@ -665,16 +684,22 @@ def check_python(c):
                               "import platform; print(platform.python_version())"],
                              capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL)
         version = got.stdout.strip() if got.returncode == 0 else ""
+    except subprocess.TimeoutExpired:
+        return [{"name": c["name"], "status": "unknown", "detail": "%s timed out" % path,
+                 "remedy": None}]
     except Exception:  # noqa: BLE001  any fault is "does not run" (review 1, R1-F1)
         version = ""
     parts = re.match(r"(\d+)\.(\d+)", version)
     if not parts:
         return [{"name": c["name"], "status": "fail", "detail": "%s does not run" % path,
                  "remedy": None}]
+    pin = _python_pin()
+    pin_note = "; the gate pins %s" % pin if (pin and pin != version) else ""
     if (int(parts.group(1)), int(parts.group(2))) < c["floor"]:
         return [{"name": c["name"], "status": "fail",
-                 "detail": "%s at %s, below %d.%d" % ((version, path) + c["floor"]), "remedy": None}]
-    return [{"name": c["name"], "status": "ok", "detail": "%s at %s" % (version, path),
+                 "detail": "%s at %s, below %d.%d%s" % ((version, path) + c["floor"] + (pin_note,)),
+                 "remedy": None}]
+    return [{"name": c["name"], "status": "ok", "detail": "%s at %s%s" % (version, path, pin_note),
              "remedy": None}]
 
 
@@ -706,12 +731,16 @@ def check_lane(c):
         rows, _ = router_rows(c)
         return [{"name": r["what"].strip(), "status": "note", "detail": NOT_STARTED % router_listen(),
                  "remedy": None} if not_started(r) else
-                {"name": r["what"].strip(), "status": ROUTER_STATES.get(r["state"], "warn"),
+                {"name": r["what"].strip(), "status": ROUTER_STATES.get(r["state"], "unknown"),
                  "detail": r["detail"], "remedy": None} for r in rows]
+    except subprocess.TimeoutExpired:
+        return [{"name": c["name"], "status": "unknown",
+                 "detail": "the router's check timed out",
+                 "remedy": "agentik agents route --check"}]
     except Exception as e:  # noqa: BLE001  any answer it cannot read (review 1, R1-F1)
-        return [{"name": c["name"], "status": "fail",
+        return [{"name": c["name"], "status": "unknown",
                  "detail": "the router's check gave no answer: %s" % (str(e).splitlines() or [""])[0],
-                 "remedy": None}]
+                 "remedy": "agentik agents route --check"}]
 
 
 def lane_text():
@@ -725,7 +754,7 @@ def lane_text():
             continue
         lines.append("  %-5s %-16s %s" % (r["state"], r["what"], r["detail"]))
         counts[r["state"]] = counts.get(r["state"], 0) + 1
-    lines.append("  " + "  ".join("%d %s" % (counts.get(k, 0), k) for k in ("ok", "warn", "FAIL"))
+    lines.append("  " + "  ".join("%d %s" % (counts.get(k, 0), k) for k in ("ok", "warn", "fail"))
                  + ("   (warn rows do not gate a session)" if counts.get("warn") else ""))
     return lines
 
@@ -778,11 +807,97 @@ def doctor(lane=None, roots=None, parts=None):
     checks.extend(api_checks(lane, roots, parts))
     return {"schema": "agentik.doctor/1", "ok": True, "tool": TOOL,
             "failed": sum(c["status"] == "fail" for c in checks),
-            "warned": sum(c["status"] == "warn" for c in checks), "checks": checks}
+            "warned": sum(c["status"] == "warn" for c in checks),
+            "unknown": sum(c["status"] == "unknown" for c in checks),
+            "checks": checks}
 
 
 # --------------------------------------------------------------------------- main
-USAGE = "usage: agentik agents describe --json | describe config --json [KEY] | doctor --json"
+USAGE = "usage: agentik agents describe --json | describe config --json [KEY] | doctor [--json]"
+HELP_TABLE = """usage: agentik agents <verb> [args...]
+
+  local ...           an interactive claude session whose subagents run on the local model
+  status ...          what every agent here is doing: one row per seat, helper and local agent
+  rig ...             bring the local inference backends up and down
+  route ...           the model-name router in front of Claude Code; route --check, its preflight
+  doctor [--json]     each tool on PATH, python3, the local lane's check
+  describe --json     this tool, its verbs and its reads, as JSON (agents_plug.py)
+  describe config --json [KEY]
+                      its settings, or KEY's, with each one's value, default and source
+  install-cli [--prefix P]
+                      freeze this lib/, write the launcher, the agentik door and
+                      the old names' links (agents_install.py, under python3)"""
+HELP_FLAGS = """usage: agentik agents [GLOBAL_FLAGS] <verb> [args...]
+
+Global flags:
+  --plain             plain unstyled output (refused with --json)
+  --color             force tiered SGR color even on pipes
+  --no-color          disable SGR color
+  --ascii             use 1-column ASCII marks
+  --accessible        disable live redraws and spinners
+  --no-input          never prompt for input
+  --json              structured UTF-8 JSON output
+
+Exit codes:
+  0                   ok or warn
+  1                   at least one check failed
+  2                   usage error, unknown verb, or invalid flags
+  3                   at least one check unknown and zero failed"""
+
+
+def _render_doctor(t, doc, all_rows=False):
+    checks = doc["checks"]
+    code = term.grade_exit([c["status"] for c in checks])
+    need = sum(1 for c in checks if c["status"] in ("fail", "warn"))
+    unknown_n = sum(1 for c in checks if c["status"] == "unknown")
+    passed = sum(1 for c in checks if c["status"] == "ok")
+    grade = "unhealthy" if code == 1 else ("unknown" if code == 3 else ("degraded" if need else "healthy"))
+    rows = [
+        {"state": c["status"], "label": c["name"], "finding": c["detail"], "fix": c.get("remedy") or ""}
+        for c in checks
+    ]
+    more = "" if all_rows or not passed else "agentik agents doctor --all"
+    t.reading(
+        header="agentik agents doctor",
+        grade=grade,
+        rows=rows,
+        need=need,
+        unknown=unknown_n,
+        passed=passed,
+        more=more,
+        all_rows=all_rows,
+    )
+    t.flush()
+    return code
+
+
+def _lane_help_extra():
+    try:
+        from apilane import cli as lane_cli, config as lane_config, paths as lane_paths
+        roots = lane_paths.account()
+        if lane_config.lane(roots).enabled:
+            return "\n" + lane_cli.help_lines()
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
+def _render_welcome(t, version):
+    t.welcome(
+        name="agentik agents",
+        version=version,
+        state="waiting",
+        summary="See every agent on this machine and route subagents locally.",
+        commands=[
+            ("agentik agents status", "show active seats and helpers"),
+            ("agentik agents doctor", "check PATH, python3, and local lane"),
+            ("agentik agents route --check", "check router and backends"),
+        ],
+        footers=[("Every command", "agentik agents help")],
+        err=True,
+    )
+    t.flush()
+    return 2
 
 
 def fault(schema, e):
@@ -798,61 +913,105 @@ def main(argv=None, out=None, err=None):
     never a traceback (review 1, R1-F1). `lane` exits 3 on a fault, so no fault reads as 1.
     With fd 1 closed at start (`>&-`), which Python leaves `sys.stdout` None, `out` is the null
     device, so each read ends with its own code; `sys.stdout` stays None (ab1 R1, its F1)."""
-    out = sys.stdout if out is None else out
-    if out is None:
-        out = open(os.devnull, "w")
-    err = sys.stderr if err is None else err
+    raw_out = sys.stdout if out is None else out
+    if raw_out is None:
+        raw_out = open(os.devnull, "w")
+    raw_err = sys.stderr if err is None else err
     argv = sys.argv[1:] if argv is None else argv
-    version, args = (argv[0], argv[1:]) if argv else ("0.0.0-unknown", [])
+    version, raw_args = (argv[0], argv[1:]) if argv else ("0.0.0-unknown", [])
+    try:
+        flags, args = agents_cli.parse_flags(raw_args)
+    except ValueError as exc:
+        t = agents_cli.make_term(out=raw_out, err=raw_err)
+        agents_cli.refuse(t, label="surface", thing="--plain and --json", state="cannot be combined",
+                          why=str(exc), fix="agentik agents doctor --json")
+        return 2
+    t = agents_cli.make_term(flags, out=raw_out, err=raw_err)
+    as_json = bool(flags.get("json_mode"))
     if args == ["lane"]:
         try:
             up = lane_set_up()
         except Exception:  # noqa: BLE001
             return 3
-        out.write("yes\n" if up else "no\n")
+        raw_out.write("yes\n" if up else "no\n")
         return 0 if up else 1
     if args == ["lane", "text"]:
         try:
             text = "".join(line + "\n" for line in lane_text())
         except Exception:  # noqa: BLE001  the text doctor then asks the router as at the pin
             return 3
-        out.write(text)
+        raw_out.write(text)
         return 0
-    if args == ["describe", "--json"]:
+    if args == ["welcome"] and not as_json:
+        return _render_welcome(t, version)
+    if args[:1] == ["help"] and not as_json:
+        if len(args) == 1:
+            agents_cli.write_help(t, HELP_TABLE + _lane_help_extra(), version=version,
+                                  tool_name="agentik agents", out=out)
+            return 0
+        if args == ["help", "flags"]:
+            agents_cli.write_help(t, HELP_FLAGS, version=version, tool_name="agentik agents", out=out)
+            return 0
+        agents_cli.refuse(t, label="help", thing=args[1], chosen=True, state="is unknown",
+                          fix="agentik agents help")
+        return 2
+    if args[:1] == ["refuse"]:
+        sub = args[1:]
+        if sub[:1] == ["unknown-verb"] and len(sub) >= 2:
+            agents_cli.refuse(
+                t,
+                label="verb",
+                thing=sub[1],
+                chosen=True,
+                state="is unknown",
+                rows=[("verbs", "local status rig route doctor describe install-cli fanout api help")],
+                fix="agentik agents help",
+            )
+            return 2
+        if sub[:1] == ["usage"]:
+            why = sub[1] if len(sub) > 1 else ""
+            fix = sub[2] if len(sub) > 2 else "agentik agents help"
+            agents_cli.refuse(t, label="usage", thing="agentik agents", state="invalid arguments",
+                              why=why, fix=fix)
+            return 2
+    if args == ["describe"] and as_json:
         schema, read = "agentik.describe/1", lambda: describe(version)
-    elif args == ["doctor", "--json"]:
-        schema, read = "agentik.doctor/1", doctor
-    elif args[:1] == ["describe"] and args[1:2] == ["config"] and args.count("--json") == 1 \
-            and len(args) <= 4:
-        rest = [a for a in args[2:] if a != "--json"]
+    elif args[:1] == ["describe"] and args[1:2] == ["config"] and as_json and len(args) <= 3:
+        rest = args[2:]
         schema, read = "agentik.config/1", lambda: config(rest[0] if rest else None)
+    elif args[:1] == ["doctor"] and all(a == "--all" for a in args[1:]) and len(args) <= 2:
+        try:
+            doc = doctor()
+        except Exception as e:  # noqa: BLE001
+            if as_json:
+                agents_cli.emit_json(t, fault("agentik.doctor/1", e))
+                return 2
+            agents_cli.refuse(t, label="doctor", state="failed to run checks", why=str(e),
+                              fix="agentik agents doctor --json")
+            return 2
+        code = term.grade_exit([c["status"] for c in doc["checks"]])
+        if as_json:
+            agents_cli.emit_json(t, doc)
+            return code
+        return _render_doctor(t, doc, all_rows=("--all" in args[1:]))
     else:
-        print(USAGE, file=err)
+        agents_cli.refuse(
+            t,
+            label="usage",
+            thing="agentik agents",
+            state="invalid arguments",
+            rows=[("usage:", USAGE.replace("usage: ", "", 1))],
+            fix="agentik agents help",
+        )
         return 2
     try:
-        text, code = json.dumps(read(), allow_nan=False), 0
+        doc = read()
+        agents_cli.emit_json(t, doc)
+        return 0
     except Exception as e:  # noqa: BLE001  a MemoryError aside, any fault is held here
-        text, code = json.dumps(fault(schema, e)), 2
-    out.write(text + "\n")
-    return code
-
-
-def closed_pipe(run):
-    """`run()`'s code, or 141, the shell's code for a closed pipe, where stdout's reader has left
-    (packet ux12-agents-verbs R3): stdout then points at the null device, so the exit's flush
-    says nothing. A stdout closed at start (`>&-`) is None, left as Python leaves it, so the
-    entry's own code stands (review 1's F1). No traceback; SIGPIPE keeps Python's ignore, so a
-    socket's closed peer stays an exception."""
-    try:
-        try:
-            return run()
-        finally:
-            if sys.stdout is not None:      # None where fd 1 was closed at start (`>&-`)
-                sys.stdout.flush()
-    except BrokenPipeError:
-        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
-        return 141
+        agents_cli.emit_json(t, fault(schema, e))
+        return 2
 
 
 if __name__ == "__main__":
-    sys.exit(closed_pipe(main))
+    sys.exit(agents_cli.closed_pipe(main))

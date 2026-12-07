@@ -112,24 +112,26 @@ class BareMachine(unittest.TestCase):
 
     def test_2_route_check(self):
         run = self.run_tool("route", "--check", net=True)
-        # every probe is refused, so FAIL rows and exit 1: the check ran, and gated
+        # every probe is refused, so fail rows and exit 1: the check ran, and gated
         self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
         for row in ("router", "upstream", "backend default", "local policy"):
-            self.assertRegex(run.stdout, r"(?m)^  (ok|warn|FAIL) +%s " % re.escape(row))
-        self.assertRegex(run.stdout, r"(?m)^  \d+ ok  \d+ warn  \d+ FAIL")
+            self.assertRegex(run.stdout, r"(?m)^  [+!x?\u2713\u2717\u00b7] +%s\b" % re.escape(row))
+        self.assertNotIn("FAIL", run.stdout)
+        self.assertIn("unhealthy", run.stdout)
 
     def test_3_doctor(self):
-        out = self.ok(self.run_tool("doctor", net=True)).stdout
+        out = self.ok(self.run_tool("doctor", "--all", net=True)).stdout
         for name in ("agentik-agents", "agentik"):
-            self.assertRegex(out, r"(?m)^  %s +NOT ON PATH$" % re.escape(name))
+            self.assertRegex(out, r"(?m)^  [.\u00b7] %s +not on PATH$" % re.escape(name))
         for name in OLD:            # ia1 R3: the old names are no longer wanted
-            self.assertNotRegex(out, r"(?m)^  %s " % re.escape(name))
-        self.assertRegex(out, r"(?m)^  claude +NOT ON PATH \(the local lane runs it\)$")
+            self.assertNotRegex(out, r"(?m)^  [+!x?.\u2713\u2717\u00b7] %s\b" % re.escape(name))
+        self.assertRegex(out, r"(?m)^  ! claude +not on PATH \(the local lane runs it\)$")
         self.assertIn("/agents:install-cli", out)
-        self.assertRegex(out, r"(?m)^  python3 +/usr/bin/python3 3\.")
-        # nothing set up (ak7 R7): one line under the lane, its check unrun, so no FAIL row
-        self.assertRegex(out, r"  Local lane:\n    no local lane is set up here[^\n]*\n\n")
-        self.assertNotRegex(out, r"(?m)^ +FAIL ")
+        self.assertRegex(out, r"(?m)^  [+\u2713] python3 +\d+\.\d+")
+        # nothing set up (ak7 R7): one line under the lane, its check unrun, so no fail row
+        self.assertIn("no local lane is set up here", out)
+        self.assertNotIn("FAIL", out)
+        self.assertNotIn("NOT ON PATH", out)
 
     def test_4_version(self):
         self.assertEqual(self.ok(self.run_tool("--version")).stdout,

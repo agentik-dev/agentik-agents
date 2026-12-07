@@ -24,6 +24,17 @@ import threading
 import time
 import types
 
+_LIB = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+if _LIB not in sys.path:
+    sys.path.insert(0, _LIB)
+
+try:
+    from agentik_term import term  # noqa: E402
+    import agents_cli  # noqa: E402
+except ImportError:
+    term = None
+    agents_cli = None
+
 SESSION = re.compile(r"[A-Za-z0-9-]{1,128}\Z")
 SESSION_ENV = ("CLAUDE_CODE_SESSION_ID", "AGENTIK_PARENT_SID", "ANTIGRAVITY_CONVERSATION_ID")
 VERB_FLAGS = ("--dry-run", "--yes", "--json")
@@ -92,8 +103,8 @@ def verb_words(argv):
 
 def main(argv, *, roots=None, parts=None, stdin=None, stdout=None, stderr=None, child=None):
     stdin = sys.stdin if stdin is None else stdin
-    stdout = sys.stdout if stdout is None else stdout
-    stdout = Shut() if stdout is None else stdout
+    raw_stdout = sys.stdout if stdout is None else stdout
+    stdout = Shut() if raw_stdout is None else raw_stdout
     stderr = sys.stderr if stderr is None else stderr
     from apilane import config, messages, paths
 
@@ -101,11 +112,56 @@ def main(argv, *, roots=None, parts=None, stdin=None, stdout=None, stderr=None, 
         stderr.write(text + "\n")
         stderr.flush()
 
-    argv = list(argv)
+    def _refuse_usage(label="usage", thing="agentik agents", state="invalid arguments",
+                      why="", fix="agentik agents fanout --help"):
+        if agents_cli is not None and t is not None:
+            agents_cli.refuse(t, label=label, thing=thing, state=state, why=why, fix=fix)
+        else:
+            err(why or messages.say("lane.usage"))
+
+    if agents_cli is not None:
+        try:
+            flags, rest = agents_cli.parse_flags(list(argv))
+        except ValueError as exc:
+            t_err = agents_cli.make_term(out=None if isinstance(stdout, Shut) else stdout, err=stderr)
+            agents_cli.refuse(t_err, label="surface", thing="--plain and --json", state="cannot be combined",
+                              why=str(exc), fix="agentik agents fanout status --json")
+            return 2
+        t = agents_cli.make_term(flags, out=None if isinstance(stdout, Shut) else stdout, err=stderr)
+        argv = list(rest) + (["--json"] if flags.get("json_mode") else [])
+    else:
+        t = None
+        argv = list(argv)
+
+    if argv in (["--help"], ["-h"], ["help"]):
+        help_text = messages.say("fanout.help")
+        if isinstance(stdout, Shut):
+            err(help_text)
+        elif agents_cli is not None and t is not None:
+            agents_cli.write_help(t, help_text, version=agents_cli.plugin_version(_LIB),
+                                  tool_name="agentik agents fanout", out=stdout)
+        else:
+            stdout.write(help_text + "\n")
+        return 0
+    if argv in (["--version"], ["version"]):
+        ver = agents_cli.plugin_version(_LIB) if agents_cli is not None else "0.0.0"
+        stdout.write(ver + "\n")
+        stdout.flush()
+        return 0
     if not argv or argv[0] not in ("fanout", "api", "unwalled", "help-lines", "doctor-block"):
-        err(messages.say("lane.usage"))
+        _refuse_usage(state="invalid lane verb", why=messages.say("lane.usage"))
         return 2
     verb, quiet = argv[0], argv[0] in ("help-lines", "doctor-block")
+    if verb == "api" and argv[1:] in (["--help"], ["-h"], ["help"]):
+        api_help = "usage: agentik agents api status [--json] | probe | key set [--recipient R] | key remove"
+        if isinstance(stdout, Shut):
+            err(api_help)
+        elif agents_cli is not None and t is not None:
+            agents_cli.write_help(t, api_help, version=agents_cli.plugin_version(_LIB),
+                                  tool_name="agentik agents api", out=stdout)
+        else:
+            stdout.write(api_help + "\n")
+        return 0
     if roots is None:
         try:
             roots = paths.account()
@@ -119,7 +175,7 @@ def main(argv, *, roots=None, parts=None, stdin=None, stdout=None, stderr=None, 
         try:
             return run_verbs(picked, roots, Parts() if parts is None else parts, stdout, err)
         except Usage:
-            err(messages.say("lane.usage"))
+            _refuse_usage(thing="agentik agents fanout", why=messages.say("lane.usage"))
             return 2
     try:
         lane = config.lane(roots)
@@ -154,10 +210,10 @@ def main(argv, *, roots=None, parts=None, stdin=None, stdout=None, stderr=None, 
             err(messages.say("wall.platform", platform=platform.system()))
             return 2
         if verb == "fanout":
-            return fanout(argv[1:], roots, lane, parts, stdin, stdout, err, child)
-        return api(argv[1:], roots, lane, parts, stdin, stdout, err)
+            return fanout(argv[1:], roots, lane, parts, stdin, stdout, err, child, t=t)
+        return api(argv[1:], roots, lane, parts, stdin, stdout, err, t=t)
     except Usage:
-        err(messages.say("lane.usage"))
+        _refuse_usage(thing="agentik agents " + verb, why=messages.say("lane.usage"))
         return 2
     except ImportError as e:
         err(messages.say("module.missing", name=getattr(e, "name", None) or "a module"))
@@ -183,11 +239,14 @@ def _stamp():
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
-def fanout(rest, roots, lane, parts, stdin, stdout, err, child=None):
+def fanout(rest, roots, lane, parts, stdin, stdout, err, child=None, t=None):
     from apilane import messages, report, runs
-    if rest[:1] in (["--help"], ["-h"]):
+    if rest[:1] in (["--help"], ["-h"], ["help"]):
         if isinstance(stdout, Shut):
             err(messages.say("fanout.help"))
+        elif t is not None:
+            agents_cli.write_help(t, messages.say("fanout.help"), version=agents_cli.plugin_version(_LIB),
+                                  tool_name="agentik agents fanout", out=stdout)
         else:
             stdout.write(messages.say("fanout.help") + "\n")
         return 0
@@ -655,7 +714,7 @@ def show(verb, res, as_json, timeout, stdout, err):
     return rc
 
 
-def api(rest, roots, lane, parts, stdin, stdout, err):
+def api(rest, roots, lane, parts, stdin, stdout, err, t=None):
     from apilane import messages
     sub = rest[0] if rest else None
     if sub == "status" and rest[1:] in ([], ["--json"]):
@@ -666,14 +725,19 @@ def api(rest, roots, lane, parts, stdin, stdout, err):
         writer = {"writer": True} if getattr(lane, "write_repos", ()) else {}   # R7
         rec = parts.probe_run(claude=claude, roots=roots, build_argv=parts.build_argv,
                               build_env=parts.build_env, wrap=parts.wrap, **writer) or {}
+        if term is not None:
+            g = term.glyphs_for(t.out.mode if t is not None else False)
+            ok_mark, bad_mark = g.ok, g.broken
+        else:
+            ok_mark, bad_mark = "ok", "fail"
         for c in rec.get("checks") or []:
-            stdout.write(messages.say("probe.check", mark="ok" if c.get("ok") else "FAIL",
+            stdout.write(messages.say("probe.check", mark=ok_mark if c.get("ok") else bad_mark,
                                       name=c.get("name"), detail=c.get("detail") or "") + "\n")
         ok = bool(rec.get("ok"))
         if writer:
             w = rec.get("writer") if isinstance(rec.get("writer"), dict) else {}
             for c in w.get("checks") or []:
-                stdout.write(messages.say("probe.check", mark="ok" if c.get("ok") else "FAIL",
+                stdout.write(messages.say("probe.check", mark=ok_mark if c.get("ok") else bad_mark,
                                           name="writer " + str(c.get("name")),
                                           detail=c.get("detail") or "") + "\n")
             ok = ok and w.get("ok") is True

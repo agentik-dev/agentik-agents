@@ -1,2 +1,2 @@
-id         lane   model                elapsed turns context     cost    last tool              state what
-fa-01      api    x                    -       -     -/-         -       -                      runni api explore: find the retry
+id     lane  model  elapsed  turns  context  cost  last tool  state    what
+fa-01  api   x      -        -      -/-      -     -          running  api explore: find the retry

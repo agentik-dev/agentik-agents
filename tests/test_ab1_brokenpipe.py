@@ -149,7 +149,7 @@ class HelpShut(Lane):
                 ([PY, os.path.join(LIB, "agentroute"), "--help"], 0, "usage: agentik agents route"),
                 ([PY, os.path.join(LIB, "agents_install.py"), "--help"], 0,
                  "usage: agentik agents install-cli"),
-                ([PY, os.path.join(LIB, "agents_plug.py"), "1.0", "--help"], 2, "usage:"),
+                ([PY, os.path.join(LIB, "agents_plug.py"), "1.0", "--help"], 2, "x usage"),
                 (self.lane("fanout", "--help"), 0, M.say("fanout.help").splitlines()[0])):
             with self.subTest(argv=" ".join(os.path.basename(a) for a in argv[-3:])):
                 rc, err = self.shut(argv)

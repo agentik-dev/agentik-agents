@@ -78,6 +78,20 @@ usage() {
 	exit 2
 }
 
+has_plug() {
+	[ -r "$here/agents_plug.py" ] && [ -d "$here/agentik_term" ]
+}
+
+plug_refuse() {
+	if has_plug && pick_py 2>/dev/null; then
+		plug refuse "$@"
+		exit $?
+	fi
+	shift
+	echo "agentik agents: $*" >&2
+	exit 2
+}
+
 table() {
 	cat <<EOF
 usage: agentik agents <verb> [args...]
@@ -190,7 +204,7 @@ sys.stderr.write(messages.say("wall.platform", platform=platform.system()) + "\n
 # platform.py in the caller's directory or on PYTHONPATH out; the compare is sh. The pin is
 # read as pyenv reads it: the first word of the first line not blank or a comment, CRs dropped.
 python_row() {
-	p=$(command -v python3 2>/dev/null) || { echo "NOT ON PATH"; return 0; }
+	p=$(command -v python3 2>/dev/null) || { echo "not on PATH"; return 0; }
 	v=$(python3 -I -c 'import platform; print(platform.python_version())' 2>/dev/null) || v=
 	maj=${v%%.*} min=${v#*.}
 	min=${min%%[!0-9]*}
@@ -213,11 +227,11 @@ python_row() {
 	echo "$p $v ($note)"
 }
 
-doctor() {
+doctor_sh() {
 	missing=
 	for t in agentik-agents agentik; do
 		p=$(command -v "$t" 2>/dev/null) || { p= && missing=1; }
-		printf '  %-18s %s\n' "$t" "${p:-NOT ON PATH}"
+		printf '  %-18s %s\n' "$t" "${p:-not on PATH}"
 	done
 	[ -z "$missing" ] || echo "  (/agents:install-cli, or 'agentik-agents install-cli', puts them on PATH)"
 	# the old names are not wanted (packet ia1-new-machine): one whose link stands on PATH is a note
@@ -226,15 +240,10 @@ doctor() {
 		printf '  %-18s %s\n' "$t" "$p (an old name's link, until 2026-12-31)"
 	done
 	p=$(command -v claude 2>/dev/null) || p=
-	printf '  %-18s %s\n' claude "${p:-NOT ON PATH (the local lane runs it)}"
+	printf '  %-18s %s\n' claude "${p:-not on PATH (the local lane runs it)}"
 	printf '  %-18s %s\n' python3 "$(python_row)"
 	echo ""
 	echo "  Local lane:"
-	# no lane set up (no backends file, no AGENTROUTE_* variable, nothing on the router's
-	# address): one line, and nothing is asked of the upstream; a plug that cannot answer, or
-	# dies (its exit 1 is no "no"), leaves the check as it was (review 1, N5). A lane set up
-	# whose router is not started: the plug's lane block, that row one line as the note above
-	# is and out of the count (row ak7b-router-note); a plug that cannot give it, as at the pin
 	if [ "$(plug lane 2>/dev/null)" = no ]; then
 		echo "    no local lane is set up here, so the router, the upstream and the backends were not asked"
 	elif block=$(plug lane text 2>/dev/null); then
@@ -244,26 +253,141 @@ doctor() {
 	fi
 	! lane_on || lane_py doctor-block
 	echo ""
-	echo "  doctor reports; it does not gate. For a script, use the verb that returns a"
-	echo "  status: 'agentik agents route --check' exits non-zero on a FAIL row."
+	echo "  doctor reports; for a script, use 'agentik agents route --check'."
 	exit 0
 }
 
-[ $# -gt 0 ] || usage
+doctor() {
+	want_json=0 want_plain=0
+	for a in "$@"; do
+		case $a in
+		--json) want_json=1 ;;
+		--plain) want_plain=1 ;;
+		--all | --color | --no-color | --ascii | --accessible | --no-input) ;;
+		*) plug_refuse usage "unknown flag or argument '$a'" "agentik agents doctor --help" ;;
+		esac
+	done
+	if [ "$want_json" -eq 1 ] && [ "$want_plain" -eq 1 ]; then
+		plug_refuse usage "--plain and --json cannot be combined" "agentik agents doctor --json"
+	fi
+	if [ "$want_json" -eq 1 ]; then
+		plug_read doctor doctor "$@"
+	fi
+	if has_plug && pick_py 2>/dev/null; then
+		out=$(plug doctor "$@") && rc=0 || rc=$?
+		if [ -n "$out" ] || [ "$rc" -eq 2 ] || [ "$rc" -eq 3 ]; then
+			[ -z "$out" ] || printf '%s\n' "$out"
+			exit "$rc"
+		fi
+	fi
+	doctor_sh
+}
+
+g_flags=
+g_plain=0 g_json=0 g_nocolor=0 g_acc=0
+while [ $# -gt 0 ]; do
+	case $1 in
+	--plain) g_plain=1; g_flags="$g_flags $1"; shift ;;
+	--color) g_nocolor=0; g_flags="$g_flags $1"; shift ;;
+	--no-color) g_nocolor=1; g_flags="$g_flags $1"; shift ;;
+	--ascii | --no-input) g_flags="$g_flags $1"; shift ;;
+	--accessible) g_acc=1; g_flags="$g_flags $1"; shift ;;
+	--json) g_json=1; g_flags="$g_flags $1"; shift ;;
+	*) break ;;
+	esac
+done
+
+if [ "$g_plain" -eq 1 ] && [ "$g_json" -eq 1 ]; then
+	plug_refuse usage "--plain and --json cannot be combined" "agentik agents doctor --json"
+fi
+
+if [ $# -eq 0 ]; then
+	if [ "$g_json" -eq 1 ]; then
+		plug_refuse usage "--json requires a verb" "agentik agents doctor --json"
+	fi
+	if has_plug && pick_py 2>/dev/null; then
+		# shellcheck disable=SC2086
+		plug welcome $g_flags
+		exit $?
+	fi
+	usage
+fi
+
 verb=$1 && shift
 case $verb in
 help | -h | --help)
+	if [ "$g_json" -eq 1 ]; then
+		plug_refuse usage "--json is not valid with help" "agentik agents help"
+	fi
 	case $#:${1-} in
-	0:) table ;;
-	*) usage ;;
+	0:)
+		if has_plug && pick_py 2>/dev/null; then
+			# shellcheck disable=SC2086
+			plug help $g_flags
+			exit $?
+		fi
+		table
+		;;
+	1:flags)
+		if has_plug && pick_py 2>/dev/null; then
+			# shellcheck disable=SC2086
+			plug help $g_flags flags
+			exit $?
+		fi
+		table
+		;;
+	1:status)
+		# shellcheck disable=SC2086
+		run claude-agents status --help $g_flags
+		;;
+	1:route)
+		# shellcheck disable=SC2086
+		run agentroute --help $g_flags
+		;;
+	1:local) run claude-local --help ;;
+	1:rig) run localrig --help ;;
+	1:install-cli)
+		# shellcheck disable=SC2086
+		install_cli --help $g_flags
+		;;
+	1:fanout)
+		lane_load || {
+			has_plug && pick_py 2>/dev/null && plug_refuse usage "unknown help topic '$1'" "agentik agents help"
+			usage
+		}
+		lane_py fanout --help
+		exit
+		;;
+	1:api)
+		lane_load || {
+			has_plug && pick_py 2>/dev/null && plug_refuse usage "unknown help topic '$1'" "agentik agents help"
+			usage
+		}
+		lane_py api --help
+		exit
+		;;
+	*)
+		if has_plug && pick_py 2>/dev/null; then
+			# shellcheck disable=SC2086
+			plug help $g_flags "$@"
+			exit $?
+		fi
+		usage
+		;;
 	esac
 	;;
---version)
-	[ $# -eq 0 ] || usage
+--version | version)
+	if [ $# -ne 0 ] || [ "$g_json" -eq 1 ]; then
+		plug_refuse usage "version takes no extra arguments" "agentik agents --version"
+	fi
 	echo "agentik-agents $(version)"
 	exit 0
 	;;
-local) run claude-local "$@" ;;
+local)
+	[ "$g_plain" -eq 0 ] && [ "$g_nocolor" -eq 0 ] || export NO_COLOR=1
+	[ "$g_acc" -eq 0 ] || export AGENTIK_AGENTS_ACCESSIBLE=1
+	run claude-local "$@"
+	;;
 status)
 	# a read writes nothing outside the cache folder: Apple's python3 would put its bytecode
 	# under ~/Library/Caches (ak7 R8)
@@ -271,27 +395,41 @@ status)
 		PYTHONPYCACHEPREFIX="${XDG_CACHE_HOME:-$HOME/.cache}/agentik/pycache"
 		export PYTHONPYCACHEPREFIX
 	}
-	run claude-agents status "$@"
+	# shellcheck disable=SC2086
+	run claude-agents status $g_flags "$@"
 	;;
 describe)
 	case ${1-} in
-	config) plug_read config describe "$@" ;;
-	*) plug_read describe describe "$@" ;;
+	config)
+		# shellcheck disable=SC2086
+		plug_read config describe $g_flags "$@"
+		;;
+	*)
+		# shellcheck disable=SC2086
+		plug_read describe describe $g_flags "$@"
+		;;
 	esac
 	;;
-rig) run localrig "$@" ;;
-route) run agentroute "$@" ;;
-install-cli) install_cli "$@" ;;
+rig)
+	[ "$g_plain" -eq 0 ] && [ "$g_nocolor" -eq 0 ] || export NO_COLOR=1
+	run localrig "$@"
+	;;
+route)
+	# shellcheck disable=SC2086
+	run agentroute $g_flags "$@"
+	;;
+install-cli)
+	# shellcheck disable=SC2086
+	install_cli $g_flags "$@"
+	;;
 doctor)
-	case $#:${1-} in
-	0:) doctor ;;
-	1:--json) plug_read doctor doctor --json ;;
-	*) usage ;;
-	esac
+	# shellcheck disable=SC2086
+	doctor $g_flags "$@"
 	;;
 api)
 	lane_load || usage
-	lane_py api "$@"
+	# shellcheck disable=SC2086
+	lane_py api $g_flags "$@"
 	exit
 	;;
 fanout)
@@ -302,7 +440,8 @@ fanout)
 		exit 2
 	}
 	if apilane_walled; then
-		lane_py fanout "$@"
+		# shellcheck disable=SC2086
+		lane_py fanout $g_flags "$@"
 		exit
 	fi
 	if apilane_wants_start; then
@@ -310,5 +449,12 @@ fanout)
 	fi
 	lane_platform
 	;;
-*) usage "$verb" ;;
+*)
+	if has_plug && pick_py 2>/dev/null; then
+		# shellcheck disable=SC2086
+		plug refuse $g_flags unknown-verb "$verb"
+		exit $?
+	fi
+	usage "$verb"
+	;;
 esac

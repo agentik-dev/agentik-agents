@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import io
 import json
 import math
 import os
@@ -45,6 +46,13 @@ import re
 import signal
 import sys
 import time
+
+_HERE = os.path.dirname(os.path.realpath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+from agentik_term import term  # noqa: E402
+import agents_cli  # noqa: E402
 
 HEAD_BYTES = 4 * 1024
 TAIL_BYTES = 64 * 1024
@@ -777,9 +785,10 @@ def fmt_cost(r):
     return f"${v:.2f}"
 
 
-def cells(r, now: float) -> list:
+def _styled_cells(r, now: float) -> list:
     rid = (r["id"] or "-")[:8]
-    if r["agent_id"]:
+    is_seat = not r["agent_id"]
+    if not is_seat:
         rid = "  " + rid
     model = r["model"] or "-"
     if model.startswith("claude-"):
@@ -789,10 +798,23 @@ def cells(r, now: float) -> list:
         age = fmt_age(now - to_epoch(r["last_tool_at"])) if r["last_tool_at"] else "-"
         room = COLS[7][1] - len(age) - 1
         tool = f"{r['last_tool'][:room]} {age}"
-    return [rid, r["lane"] or "-", model, fmt_age(r["elapsed_s"]),
-            "-" if r["turns"] is None else str(r["turns"]),
-            f"{fmt_tokens(r['context'])}/{fmt_tokens(r['window'])}",
-            fmt_cost(r), tool, r["state"] or "-", r["what"] or "-"]
+    what_val = r["what"] or "-"
+    return [
+        (rid, "name" if is_seat else None),
+        r["lane"] or "-",
+        model,
+        fmt_age(r["elapsed_s"]),
+        "-" if r["turns"] is None else str(r["turns"]),
+        f"{fmt_tokens(r['context'])}/{fmt_tokens(r['window'])}",
+        fmt_cost(r),
+        tool,
+        r["state"] or "-",
+        (what_val, "cut"),
+    ]
+
+
+def cells(r, now: float) -> list:
+    return [c[0] if isinstance(c, tuple) else c for c in _styled_cells(r, now)]
 
 
 def line(vals) -> str:
@@ -812,27 +834,47 @@ def unpriced(agents) -> list:
     return found
 
 
-def render_text(table: dict, args) -> str:
-    out = [line([name for name, _w in COLS])]
+def render_lines(table: dict, args, t=None) -> list:
+    if t is None:
+        t = agents_cli.make_term({"plain": True})
+    buf = io.StringIO()
+    bt = term.Term(env=t.out.env, out=buf, err=io.StringIO(), messages=t.messages)
+    bt.out.tty = t.out.tty
+    bt.out.mode = t.out.mode
+    bt.out.colour = t.out.colour
+    bt.out.ascii = t.out.ascii
+    w = t.out.width()
+    bt.out.width = lambda: w
+    out = []
     if table.get("api_lane"):
-        out.insert(0, lane_line(table["api_lane"]))
+        ln = lane_line(table["api_lane"])
+        out.append(term.paint_token(ln, term.TokenInfo, t.out.mode) if t.out.mode.color else ln)
+    rows = [(None, [(name, "hint") for name, _w in COLS], None)]
     for r in table["agents"]:
-        out.append(line(cells(r, table["_now"])))
+        rows.append((None, _styled_cells(r, table["_now"]), None))
+    bt.table(rows, indent=0)
+    out.extend(buf.getvalue().splitlines())
     if table.get("_absent"):
-        out.append(ABSENT)
+        out.append(term.paint_token(ABSENT, term.TokenMuted, t.out.mode) if t.out.mode.color else ABSENT)
     elif not table["agents"]:
-        out.append("no agents" if args.all else f"no agents in the last {args.since} min")
+        msg = "no agents" if args.all else f"no agents in the last {args.since} min"
+        out.append(term.paint_token(msg, term.TokenMuted, t.out.mode) if t.out.mode.color else msg)
     missing = unpriced(table["agents"])
     if missing:
-        out.append("no price for " + ", ".join(missing))
-    return "\n".join(out)
+        msg = "no price for " + ", ".join(missing)
+        out.append(term.paint_token(msg, term.TokenWarn, t.out.mode) if t.out.mode.color else msg)
+    return out
+
+
+def render_text(table: dict, args, t=None) -> str:
+    return "\n".join(render_lines(table, args, t=t))
 
 
 def render_json(table: dict, indent) -> str:
     # the plug contract §6 (packet ak7): the schema and ok first, every other key as it was
     doc = {"schema": "agentik.agents.sessions/1", "ok": True}
     doc.update((k, v) for k, v in table.items() if not k.startswith("_"))
-    return json.dumps(doc, indent=indent, allow_nan=False)
+    return json.dumps(term._cleaned(doc), indent=indent, ensure_ascii=False, allow_nan=False)
 
 
 def positive_int(s: str, top: int = 10 ** 9) -> int:
@@ -849,12 +891,23 @@ def watch_secs(s: str) -> int:
     return positive_int(s, WATCH_MAX)
 
 
-def parse(argv) -> argparse.Namespace:
-    ap = argparse.ArgumentParser(prog="agentik agents",
-                                 description="What every agent on this Mac is doing right now.")
+def parse(argv, term_obj=None) -> argparse.Namespace:
+    ap = agents_cli.RefusalParser(
+        prog="agentik agents",
+        description="What every agent on this Mac is doing right now.",
+        term_obj=term_obj,
+        version=agents_cli.plugin_version(_HERE),
+        tool_name="agentik agents",
+        fix_cmd="agentik agents --help",
+    )
+    agents_cli.add_global_flags(ap)
     sub = ap.add_subparsers(dest="verb", metavar="VERB")
     sub.required = True
     st = sub.add_parser("status", help="one row per seat, helper and local agent")
+    st._term_obj = term_obj
+    st._version = agents_cli.plugin_version(_HERE)
+    st._tool_name = "agentik agents status"
+    st._fix_cmd = "agentik agents status --help"
     st.add_argument("--json", action="store_true", help="print the table as one JSON object")
     st.add_argument("--watch", type=watch_secs, metavar="N",
                     help=f"redraw every N seconds (1 to {WATCH_MAX}) until ^C")
@@ -862,47 +915,96 @@ def parse(argv) -> argparse.Namespace:
                     help=f"every session dir, newest first, at most {ALL_CAP}, and all their helpers")
     st.add_argument("--since", type=positive_int, default=30, metavar="MIN",
                     help="the window, in minutes (default 30)")
+    agents_cli.add_global_flags(st)
     return ap.parse_args(argv)
 
 
-def draw(args, scanner: CostScan, clear: bool) -> int:
+def _write_lines(t, lines):
+    for ln in lines:
+        t.out.write(ln)
+    t.out.flush()
+
+
+def draw(args, scanner: CostScan, t, region=None) -> int:
     try:
         table = collect(args, scanner)
     except OSError as e:
-        print(f"claude-agents: cannot read the sessions dir {sessions_dir()}: {e.strerror or e}",
-              file=sys.stderr)
+        if region is not None:
+            region.close()
+        agents_cli.refuse(
+            t,
+            label="sessions",
+            state=f"cannot read the sessions dir {sessions_dir()}: {e.strerror or e}",
+        )
         return 1
     if args.json:
         text = render_json(table, None if args.watch else 2)
         if table.get("_absent"):
-            print(ABSENT, file=sys.stderr, flush=True)
+            t.err.write(ABSENT)
+            t.err.flush()
+        t.out.write(text)
+        t.out.flush()
+        return 0
+    lines = render_lines(table, args, t=t)
+    if region is not None:
+        mode = t.out.mode
+        if mode.surface == term.SURFACE_SCREEN and mode.redraw:
+            region.draw(lines)
+        elif mode.surface == term.SURFACE_SCREEN or args.accessible or os.environ.get("CI") or term._is_accessible_env(os.environ, "AGENTIK_AGENTS_ACCESSIBLE"):
+            region.draw(lines)
+        else:
+            _write_lines(t, lines)
+            t.blank()
+            t.out.flush()
     else:
-        text = render_text(table, args)
-        if clear:
-            text = "\033[H\033[2J" + text
-    print(text, flush=True)
+        _write_lines(t, lines)
     return 0
 
 
 def main(argv=None) -> int:
     # a closed stdout ends the read as it ends `cat`, its help included (ux12-agents-verbs R3)
     signal.signal(signal.SIGPIPE, signal.SIG_DFL)
-    args = parse(sys.argv[1:] if argv is None else argv)
+    raw_argv = sys.argv[1:] if argv is None else list(argv)
+    try:
+        flags, rest = agents_cli.parse_flags(raw_argv)
+    except ValueError as exc:
+        t = agents_cli.make_term()
+        agents_cli.refuse(t, label="surface", thing="--plain and --json", state="cannot be combined",
+                          why=str(exc), fix="agentik agents status --json")
+        return 2
+    t = agents_cli.make_term(flags)
+    if rest in (["--version"], ["version"]):
+        t.out.write(agents_cli.plugin_version(_HERE))
+        t.flush()
+        return 0
+    if rest == ["help"]:
+        rest = ["--help"]
+    elif rest == ["status", "help"]:
+        rest = ["status", "--help"]
+    if flags.get("json_mode"):
+        rest = list(rest) + ["--json"]
+    args = parse(rest, term_obj=t)
     scanner = CostScan()
     if not args.watch:
-        return draw(args, scanner, False)
-    clear = sys.stdout.isatty() and not args.json
+        return draw(args, scanner, t)
+    region = None if args.json else term.LiveRegion(
+        stream=t.out,
+        mode=t.out.mode,
+        cursor=True,
+        install_signals=True,
+    )
     try:
         while True:
-            rc = draw(args, scanner, clear)
+            rc = draw(args, scanner, t, region=region)
             if rc:
                 return rc
-            if not clear:
-                print("", flush=True)
             time.sleep(args.watch)
     except KeyboardInterrupt:
         return 0
+    finally:
+        if region is not None:
+            region.close()
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(agents_cli.closed_pipe(main))
