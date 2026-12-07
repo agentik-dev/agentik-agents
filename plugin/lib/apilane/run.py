@@ -20,6 +20,7 @@ from . import argv as _argv
 from . import classify as _classify
 from . import env as _env
 from . import proc as _proc
+from . import runs as _runs
 from . import types as _types
 
 ShardResult = collections.namedtuple(
@@ -149,16 +150,31 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
     # a writing shard writes its run folder and its worktree, and starts in the worktree (B8)
     walled = wrap(cmd, read=dirs, write=[run_dir] + ([tree] if tree else []), net="all",
                   home=roots.home)
+    cwd = _runs.cwd_for((write or {}).get("repo"), dirs)
     record = {"schema": SCHEMA, "id": run_id, "pid": None, "pid_started": None,
               "type": t.name, "model": model, "label": shard.label, "session": session,
-              "fanout": fanout, "grant_usd": grant_usd, "started": _now(), "state": "running"}
+              "fanout": fanout, "cwd": cwd, "grant_usd": grant_usd, "started": _now(),
+              "state": "running"}
     if tree:
         record.update({k: write.get(k) for k in ("repo", "worktree", "branch", "from", "from_sha")})
     run_json = os.path.join(run_dir, "run.json")
 
     def finish(state, reason, rc, cost_usd, estimated, result_path):
-        record.update(state=state, rc=rc, ended=_now(), cost_usd=cost_usd)
+        ended = _now()
+        record.update(state=state, rc=rc, ended=ended, cost_usd=cost_usd)
+        if isinstance(reason, str) and reason:
+            record["reason"] = reason
         _write_json(run_json, record)
+        if state == "failed" and isinstance(reason, str) and reason:
+            try:
+                _write_json(os.path.join(roots.state, "last-refusal.json"), {
+                    "schema": "agentik.api.refusal/1",
+                    "reason": reason,
+                    "at": ended,
+                    "run": run_id,
+                })
+            except OSError:
+                pass
         return ShardResult(shard.label, t.name, state, cost_usd, estimated, result_path,
                            reason, model)
 

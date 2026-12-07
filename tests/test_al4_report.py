@@ -591,15 +591,19 @@ def on_parts(**over):
 
 @contextlib.contextmanager
 def session_env(value):
-    old = os.environ.get("CLAUDE_CODE_SESSION_ID")
+    keys = ("CLAUDE_CODE_SESSION_ID", "AGENTIK_PARENT_SID", "ANTIGRAVITY_CONVERSATION_ID")
+    old = {k: os.environ.get(k) for k in keys}
     os.environ["CLAUDE_CODE_SESSION_ID"] = value
+    for k in keys[1:]:
+        os.environ.pop(k, None)
     try:
         yield
     finally:
-        if old is None:
-            del os.environ["CLAUDE_CODE_SESSION_ID"]
-        else:
-            os.environ["CLAUDE_CODE_SESSION_ID"] = old
+        for k, v in old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
 
 class CliOnTest(Home):

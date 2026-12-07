@@ -193,6 +193,41 @@ def _remove(path):
         pass
 
 
+def last_refusal(roots):
+    """Latest failed-shard refusal {"reason", "at", "run"} from `<state>/last-refusal.json`
+    or `<state>/runs/*/run.json`, or None."""
+    best = None
+    rec = _read(os.path.join(roots.state, "last-refusal.json"))
+    if rec:
+        reason, at, run = rec.get("reason"), rec.get("at"), rec.get("run")
+        if all(isinstance(v, str) and v for v in (reason, at, run)):
+            best = (_epoch(at) or 0.0, 1, at, {"reason": reason, "at": at, "run": run})
+    runs_dir = os.path.join(roots.state, "runs")
+    try:
+        with os.scandir(runs_dir) as it:
+            entries = sorted(it, key=lambda e: e.name)
+    except OSError:
+        entries = []
+    for e in entries:
+        try:
+            if not e.is_dir(follow_symlinks=False):
+                continue
+        except OSError:
+            continue
+        r = _read(os.path.join(e.path, "run.json"))
+        if not r or r.get("state") != "failed":
+            continue
+        reason = r.get("reason")
+        at = r.get("ended") or r.get("started")
+        run = r.get("id") or e.name
+        if not all(isinstance(v, str) and v for v in (reason, at, run)):
+            continue
+        cand = (_epoch(at) or 0.0, 0, at, {"reason": reason, "at": at, "run": run})
+        if best is None or cand[:3] > best[:3]:
+            best = cand
+    return best[3] if best is not None else None
+
+
 def rows(roots, *, alive=None, now=None):
     """One dict a live shard, in the status tool's FIELDS: lane `api`, parent and session_id the
     session, id the run, what `api <type>: <label>`, state `running`, or `orphan` when its

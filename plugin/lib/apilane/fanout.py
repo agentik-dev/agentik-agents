@@ -20,6 +20,7 @@ import time
 
 from apilane import ledger
 from apilane import pool as pools
+from apilane import runs as _runs
 
 LIVE_SCHEMA = "agentik.api.live/1"
 BEAT_SEC = 10
@@ -198,7 +199,7 @@ class _Slot(object):
 
 
 class _Run(object):
-    def __init__(self, job, lane, roots, session, emit, now, started, pid_started):
+    def __init__(self, job, lane, roots, session, emit, now, started, pid_started, cwd=None):
         self.job = job
         self.lane = lane
         self.roots = roots
@@ -208,6 +209,8 @@ class _Run(object):
         self.started = started
         self.pid = os.getpid()
         self.pid_started = pid_started
+        self.cwd = (cwd if cwd is not None
+                    else _runs.cwd_for(getattr(job, "repo", None), getattr(job, "dirs", None)))
         self.pool = pools.BudgetPool(job.budget_usd)
         self.cond = threading.Condition()
         self.stop = threading.Event()
@@ -223,6 +226,7 @@ class _Run(object):
         slots = self.slots
         return {"schema": LIVE_SCHEMA, "fanout": self.job.id, "pid": self.pid,
                 "pid_started": self.pid_started, "session": self.session,
+                "cwd": self.cwd,
                 "budget_usd": self.job.budget_usd,
                 "spent_usd": round(self.pool.settled, 6),
                 "queued": sum(1 for s in slots if s.state == "queued"),
@@ -548,7 +552,9 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
          day_sum_usd=ledger.day(roots, now=now)["sum_usd"], **({"warn": warned} if warned else {}),
          **({"late": late} if late else {}))
 
-    state = _Run(job, lane, roots, session, emit, now, started, pid_started)
+    cwd = _runs.cwd_for((w or {}).get("repo") or getattr(job, "repo", None),
+                        p.get("dirs") or getattr(job, "dirs", None))
+    state = _Run(job, lane, roots, session, emit, now, started, pid_started, cwd=cwd)
     slots = [_Slot(n, s, "%s-%02d" % (job.id, n), p["shards"][n - 1]["model"])
              for n, s in enumerate(job.shards, start=1)]
     kwargs = dict(session=session, roots=roots, lane=lane, claude=claude,

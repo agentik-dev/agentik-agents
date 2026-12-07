@@ -302,7 +302,11 @@ def shard(r, write=None):
     """One stdout line a shard: its state, its cost, its result's path; a writing shard's adds
     its commit (design/32 E16)."""
     cost = cents(r.cost_usd) + ("~" if getattr(r, "estimated", False) else "")
-    line = "%-11s %-8s %s  %s" % (r.state, cost, r.result_path or "-", r.label)
+    state = r.state
+    reason = getattr(r, "reason", None)
+    if state == "failed" and isinstance(reason, str) and reason:
+        state = "failed (%s)" % reason
+    line = "%-11s %-8s %s  %s" % (state, cost, r.result_path or "-", r.label)
     return line + "  " + write_text(write) if write else line
 
 
