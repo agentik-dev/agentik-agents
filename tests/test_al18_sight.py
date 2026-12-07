@@ -16,6 +16,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import time
 import types as pytypes
 import unittest
 from unittest import mock
@@ -367,14 +368,17 @@ class RefusalSightN46Test(unittest.TestCase):
         self.assertEqual((got2["reason"], got2["run"]), ("exit:1", "f1-01"))
 
         # newer failure in runs/*/run.json beats older last-refusal.json
+        now = time.time()
+        older_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 86400))
+        newer_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + 60))
         with open(ref_path, "w") as fh:
-            json.dump({"reason": "old", "at": "2026-01-01T00:00:00Z", "run": "old-01"}, fh)
+            json.dump({"reason": "old", "at": older_at, "run": "old-01"}, fh)
         os.makedirs(os.path.join(self.roots.state, "runs", "f2-01"), exist_ok=True)
         with open(os.path.join(self.roots.state, "runs", "f2-01", "run.json"), "w") as fh:
             json.dump({"id": "f2-01", "state": "failed", "reason": "provider_refused",
-                       "ended": "2026-12-07T01:00:00Z"}, fh)
+                       "ended": newer_at}, fh)
         got3 = report.last_refusal(self.roots)
-        self.assertEqual(got3, {"reason": "provider_refused", "at": "2026-12-07T01:00:00Z",
+        self.assertEqual(got3, {"reason": "provider_refused", "at": newer_at,
                                 "run": "f2-01"})
 
     def test_api_status_and_claude_agents_surface_refusal_and_month(self):
