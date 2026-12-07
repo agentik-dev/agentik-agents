@@ -285,6 +285,45 @@ def _money(v):
     return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else 0.0
 
 
+def cwd_for(repo=None, dirs=None):
+    """Workspace cwd for an API-lane run: `repo`, else `dirs[0]`, else `os.getcwd()`."""
+    if isinstance(repo, str) and repo:
+        return repo
+    if dirs:
+        first = next((d for d in dirs if isinstance(d, str) and d), None)
+        if first:
+            return first
+    try:
+        return os.getcwd()
+    except OSError:
+        return None
+
+
+def failed_shards(roots, run):
+    """Failed shard dicts for `run` (from `fanout.json`, else `runs/<fid>-*/run.json`)."""
+    end = run.get("end")
+    if isinstance(end, dict) and isinstance(end.get("shards"), list):
+        return [s for s in end["shards"] if isinstance(s, dict) and s.get("state") == "failed"]
+    fid = run["id"]
+    base = os.path.join(roots.state, "runs")
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        return []
+    out = []
+    for name in names:
+        if not name.startswith(fid + "-") or not _job.ID_RE.match(name):
+            continue
+        rec = _read(os.path.join(base, name, "run.json"))
+        if not isinstance(rec, dict) or rec.get("fanout") != fid or rec.get("state") != "failed":
+            continue
+        out.append({"label": rec.get("label") or name, "type": rec.get("type"),
+                    "state": rec.get("state"), "cost_usd": rec.get("cost_usd"),
+                    "estimated": False, "result_path": None, "reason": rec.get("reason"),
+                    "model": rec.get("model")})
+    return out
+
+
 def row(roots, run, alive):
     """A run's status row (R4)."""
     from apilane import report
@@ -306,6 +345,7 @@ def row(roots, run, alive):
     out = {"id": run["id"], "state": "ended" if st == "never" else st,
             "tag": start.get("tag", end.get("tag")), "session": _session(run), "pid": start.get("pid"), "started": start.get("at"),
             "ended": end.get("ended"), "rc": end.get("rc"),
+            "cwd": start.get("cwd") or end.get("cwd"),
             "budget_usd": _money(start.get("budget_usd", end.get("budget_usd"))),
             "spent_usd": spent,
             "queued": report._count(live.get("queued")) if st == "running" else 0,

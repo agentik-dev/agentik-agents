@@ -25,6 +25,7 @@ import time
 import types
 
 SESSION = re.compile(r"[A-Za-z0-9-]{1,128}\Z")
+SESSION_ENV = ("CLAUDE_CODE_SESSION_ID", "AGENTIK_PARENT_SID", "ANTIGRAVITY_CONVERSATION_ID")
 VERB_FLAGS = ("--dry-run", "--yes", "--json")
 DETACH = "--detach"
 RUN_VERBS = ("wait", "status", "stop")
@@ -71,9 +72,13 @@ class Usage(Exception):
 
 
 def session_id(env=None):
-    """CLAUDE_CODE_SESSION_ID when it is at most 128 letters, digits and dashes, else `none`."""
-    value = (os.environ if env is None else env).get("CLAUDE_CODE_SESSION_ID", "")
-    return value if SESSION.match(value) else "none"
+    """First valid session id across host env vars (at most 128 letters, digits, dashes), else `none`."""
+    source = os.environ if env is None else env
+    for name in SESSION_ENV:
+        value = source.get(name, "")
+        if isinstance(value, str) and value and SESSION.match(value):
+            return value
+    return "none"
 
 
 def verb_words(argv):
@@ -262,10 +267,14 @@ def _foreground(job, roots, lane, parts, stdout, err, as_json):
         elif event == "reserved":
             held["late"] = fields.get("late") or []
             pid = os.getpid()
+            plan = held.get("plan") or {}
+            repo = (plan.get("write") or {}).get("repo") or getattr(job, "repo", None)
+            dirs = plan.get("dirs") or getattr(job, "dirs", None)
             runs.write(roots, job.id, "start.json", {
                 "schema": runs.START_SCHEMA, "id": job.id, "pid": pid,
                 "pid_started": parts.started(pid), "session": session if session else "none",
                 "tag": getattr(job, "tag", None), "budget_usd": _raised_usd(job), "at": _stamp(),
+                "cwd": runs.cwd_for(repo, dirs),
                 **({"warn": fields["warn"]} if fields.get("warn") else {})})
             for w in fields.get("late") or []:     # review 1 F3: the day's warning at the reserve
                 err(messages.say(w["code"], **{k: v for k, v in w.items() if k != "code"}))
@@ -500,7 +509,7 @@ def status_line(row, now=None):
 def _shard(s):
     return types.SimpleNamespace(state=s.get("state"), cost_usd=s.get("cost_usd"),
                                  estimated=s.get("estimated"), result_path=s.get("result_path"),
-                                 label=s.get("label"))
+                                 label=s.get("label"), reason=s.get("reason"))
 
 
 def _write_lost_lines(found):
@@ -552,6 +561,10 @@ def run_verbs(picked, roots, parts, stdout, err):
             else:
                 for r in rows:
                     stdout.write(status_line(r) + "\n")
+                    if word is not None:
+                        run_rec = runs.read(roots, r["id"])
+                        for s in (runs.failed_shards(roots, run_rec) if run_rec else []):
+                            stdout.write("  " + messages.shard(_shard(s), s.get("write")) + "\n")
             stdout.flush()
             return 0
         if verb == "wait":
@@ -731,13 +744,20 @@ def status(roots, lane, parts, *, as_json=False):
         if not isinstance(getattr(e, "code", None), str):
             raise
         day, day_fault = None, messages.say(e.code, **(getattr(e, "fields", None) or {}))
+    month_ceiling_usd = getattr(lane, "max_month_usd", None)
+    if month_ceiling_usd is not None:
+        month_ceiling_usd = float(month_ceiling_usd)
+    spent_month_usd = None
     month = None        # al17 B3: the month against its key, said each time here, never marked
-    if getattr(lane, "max_month_usd", None) is not None and not day_fault:
+    if not day_fault:
         from apilane import ledger, month as _month
         try:
-            month = _month.standing(ledger.month(roots)["sum_usd"], lane.max_month_usd)
+            spent_month_usd = round(float(ledger.month(roots)["sum_usd"]), 6)
         except ledger.LedgerError:
-            month = None
+            spent_month_usd = None
+        if month_ceiling_usd is not None and spent_month_usd is not None:
+            month = _month.standing(spent_month_usd, month_ceiling_usd)
+    last_refusal = report.last_refusal(roots)
     gated, gates = _gated(roots)
     running = len(report.rows(roots, alive=parts.alive))
     live = _live(roots)
@@ -762,7 +782,10 @@ def status(roots, lane, parts, *, as_json=False):
                            "key": key, "probe": probe, "console_limit_usd": lane.console_limit_usd,
                            "max_fanout_usd": lane.max_fanout_usd, "max_day_usd": lane.max_day_usd,
                            "day": day, "day_fault": day_fault, "running": running, "live": live,
-                           "gated": gated, "steps_left": len(steps), "month": month})
+                           "gated": gated, "steps_left": len(steps), "month": month,
+                           "spent_month_usd": spent_month_usd,
+                           "month_ceiling_usd": month_ceiling_usd,
+                           "last_refusal": last_refusal})
     out = []
     if steps:
         out += [messages.say("first.run"), "Steps left:"] + steps
@@ -795,6 +818,8 @@ def status(roots, lane, parts, *, as_json=False):
             messages.cents(month["pace_usd"]), ", over its pace" if month["over_pace"] else ""))
     for f in live:
         out.append("live fan-out: %s, pid %s" % (f["fanout"], f["pid"]))
+    if last_refusal:
+        out.append("last refusal: %s at %s" % (last_refusal["reason"], last_refusal["at"]))
     if not gated:
         out.append(messages.say("gates.note", config=roots.config, gates=gates))
     return "\n".join(out)

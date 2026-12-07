@@ -678,7 +678,7 @@ def api_lane(rows: list, roots=None):
         sys.path.insert(0, lib)
     keep, sys.dont_write_bytecode = sys.dont_write_bytecode, True    # nothing written beside it
     try:
-        from apilane import config, ledger, paths
+        from apilane import config, ledger, paths, report
     finally:
         sys.dont_write_bytecode = keep
     roots = paths.account() if roots is None else roots
@@ -686,6 +686,8 @@ def api_lane(rows: list, roots=None):
     if not lane.enabled:
         return None
     day = ledger.day(roots)
+    month_usd = round(float(ledger.month(roots).get("sum_usd") or 0.0), 6)
+    month_ceil = getattr(lane, "max_month_usd", None)
     names, fanouts = [], set()
     for r in rows:
         what, rid = r.get("what") or "", r.get("id") or ""
@@ -698,7 +700,10 @@ def api_lane(rows: list, roots=None):
     by_type = dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))  # the lane's own order
     return {"running": len(rows), "by_type": by_type, "fanouts": len(fanouts),
             "spent_today_usd": round(float(day.get("sum_usd") or 0.0), 6),
-            "day_ceiling_usd": float(lane.max_day_usd)}
+            "day_ceiling_usd": float(lane.max_day_usd),
+            "spent_month_usd": month_usd,
+            "month_ceiling_usd": float(month_ceil) if month_ceil is not None else None,
+            "last_refusal": report.last_refusal(roots)}
 
 
 def lane_line(lane: dict) -> str:

@@ -798,8 +798,8 @@ class SecretsTest(World):
 
 class RecordTest(World):
     START = {"schema", "id", "pid", "pid_started", "type", "model", "label", "session",
-             "fanout", "grant_usd", "started", "state"}
-    END = START | {"rc", "ended", "cost_usd"}
+             "fanout", "cwd", "grant_usd", "started", "state"}
+    END = START | {"rc", "ended", "cost_usd", "reason"}
 
     def test_run_json_at_the_start_and_at_the_end(self):
         box = {}

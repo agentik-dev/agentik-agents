@@ -226,7 +226,8 @@ class LaneJsonTest(Tool):
         self.assertEqual(list(on), PIN_KEYS + ["api_lane"])
         self.assertEqual(on["api_lane"], {"running": 2, "by_type": {"explore": 1, "review": 1},
                                           "fanouts": 1, "spent_today_usd": 15.74,
-                                          "day_ceiling_usd": 100.0})
+                                          "day_ceiling_usd": 100.0, "spent_month_usd": 15.74,
+                                          "month_ceiling_usd": None, "last_refusal": None})
         strip = lambda rows: [dict(r, elapsed_s=None) for r in rows]
         self.assertEqual(strip(on["agents"]), strip(off["agents"]))
 

@@ -32,7 +32,8 @@ alone commits in a worktree, and sets two cells of a build record that may be in
 
 The six records:
 1. The merge message, written to the file your brief names (default
-   `${TMPDIR:-/tmp}/agentik-scribe/<row>/merge.txt`). The subject is `merge <row>: <what landed>`.
+   `${TMPDIR:-/tmp}/agentik-scribe/<row>/merge.txt`). The subject is `Merge <branch>: <what landed>`,
+   followed by a blank second line before the body facts.
    Then the facts, in the order the repo's last five merge messages use (read them with
    `git -C <repo> log --merges -5 --format=%B`): the acts and their shas, the amendments,
    the refuter's round and its counts, the check's line and the sha it ran on. You do not
