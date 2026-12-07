@@ -9,7 +9,10 @@ home. Stdlib, 3.9.
 """
 import json
 import os
+import pty
+import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -18,10 +21,13 @@ import unittest
 
 REPO = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 LIB = os.path.join(REPO, "plugin", "lib")
+sys.path.insert(0, LIB)
+from agentik_term import term  # noqa: E402
 DISPATCH = os.path.join(LIB, "agentik-agents")
 RUNNER = os.path.join(LIB, "agentik-agents.py")
 PY = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable
 VERBS = "verbs: local status rig route doctor describe install-cli fanout api help"
+VERBS_LIST = "local status rig route doctor describe install-cli fanout api help"
 OLD = ("claude-local", "claude-agents", "localrig", "agentroute")
 
 
@@ -49,21 +55,24 @@ class Home(unittest.TestCase):
 
 
 class UnknownVerb(Home):
-    """R1: the word named, every verb listed, exit 2."""
+    """R1: the word named, every verb listed, exit 2 through refusal_card / welcome."""
 
     def test_nosuchverb(self):
         p = self.sh("nosuchverb")
         self.assertEqual(p.returncode, 2)
         self.assertEqual(p.stdout, "")
         lines = p.stderr.splitlines()
-        self.assertEqual(lines[0], "agentik agents: no verb 'nosuchverb'")
-        self.assertIn(VERBS, lines)
+        self.assertIn("verb", lines[0])
+        self.assertIn('"nosuchverb" is unknown', lines[0])
+        self.assertIn(VERBS_LIST, p.stderr)
+        self.assertIn("agentik agents help", p.stderr)
 
     def test_no_verb_lists_every_verb(self):
         p = self.sh()
         self.assertEqual(p.returncode, 2)
-        self.assertTrue(p.stderr.startswith("usage: agentik agents"), p.stderr)
-        self.assertIn(VERBS, p.stderr.splitlines())
+        self.assertEqual(p.stdout, "")
+        self.assertTrue(p.stderr.startswith("agentik agents "), p.stderr)
+        self.assertIn("Every command: agentik agents help", p.stderr)
 
 
 class UsageNames(Home):
@@ -86,8 +95,8 @@ class UsageNames(Home):
         self.assertTrue(p.stdout.startswith("usage: agentik agents install-cli"), p.stdout[:200])
         p = self.sh("install-cli", "--bogus")
         self.assertEqual(p.returncode, 2)
-        self.assertTrue(p.stderr.startswith("usage: agentik agents install-cli"), p.stderr)
-        self.assertIn("agentik agents install-cli: error:", p.stderr)
+        self.assertIn("agentik agents install-cli", p.stderr)
+        self.assertIn("unrecognized arguments: --bogus", p.stderr)
 
     def test_rig_usage_errors(self):
         """Review 1's F3: rig's usage errors open with `agentik agents rig`, never `localrig:`."""
@@ -103,7 +112,8 @@ class UsageNames(Home):
     def test_bad_flag(self):
         p = self.sh("status", "--bogus")
         self.assertEqual(p.returncode, 2)
-        self.assertTrue(p.stderr.startswith("usage: agentik agents"), p.stderr)
+        self.assertIn("agentik agents", p.stderr)
+        self.assertIn("unrecognized arguments: --bogus", p.stderr)
         for old in OLD:
             self.assertNotIn(old, p.stderr)
 
@@ -190,7 +200,7 @@ class ClosedPipe(Home):
             rc, err = self.closed([PY, RUNNER] + argv)
             if argv == ["nosuchverb"]:
                 self.assertEqual(rc, 2)
-                self.assertIn("no verb 'nosuchverb'", err)
+                self.assertIn("nosuchverb", err)
                 continue
             self.assertEqual(err, "", argv)
             self.assertIn(rc, (0, 141, -13), argv)
@@ -240,6 +250,195 @@ class ClosedFd(Home):
         self.assertEqual(rc, 0, err[-300:])
         self.assertTrue(os.path.exists(os.path.join(prefix, "bin", "agentik")),
                         os.listdir(prefix) if os.path.isdir(prefix) else prefix)
+
+
+class Ux15SurfaceTests(Home):
+    """UX-15 conformance: global flags, refusal cards, exit codes 0/1/2/3, Visible==NO_COLOR, DEC 2026."""
+
+    def pty_run(self, argv, env_extra=None, timeout=15):
+        master, slave = pty.openpty()
+        env = dict(self.env, TERM="xterm-256color")
+        if env_extra:
+            env.update(env_extra)
+        proc = subprocess.Popen(
+            argv, stdin=slave, stdout=slave, stderr=slave, env=env, cwd=self.home, close_fds=True,
+        )
+        os.close(slave)
+        chunks = []
+        deadline = time.time() + timeout
+        try:
+            while time.time() < deadline:
+                r, _, _ = select.select([master], [], [], 0.1)
+                if r:
+                    try:
+                        data = os.read(master, 4096)
+                    except OSError:
+                        break
+                    if not data:
+                        break
+                    chunks.append(data)
+                elif proc.poll() is not None:
+                    break
+            proc.wait(timeout=5)
+        finally:
+            try:
+                os.close(master)
+            except OSError:
+                pass
+        return proc.returncode, b"".join(chunks).decode("utf-8", "replace")
+
+    def test_plain_json_refused_with_card(self):
+        for argv in (["--plain", "--json", "doctor"], ["doctor", "--plain", "--json"],
+                     ["status", "--plain", "--json"], ["route", "--check", "--plain", "--json"],
+                     ["describe", "--json", "--plain"]):
+            with self.subTest(argv=argv):
+                p = self.sh(*argv)
+                self.assertEqual(p.returncode, 2)
+                self.assertEqual(p.stdout, "")
+                self.assertIn("--plain and --json", p.stderr)
+
+    def test_global_flags_and_zero_io_version(self):
+        for flag in ("--plain", "--color", "--no-color", "--ascii", "--accessible", "--no-input"):
+            p = self.sh(flag, "help")
+            self.assertEqual(p.returncode, 0, (flag, p.stderr))
+            self.assertIn("usage: agentik agents", p.stdout)
+        pv = self.sh("version")
+        pv2 = self.sh("--version")
+        self.assertEqual(pv.returncode, 0)
+        self.assertEqual(pv.stdout, pv2.stdout)
+        self.assertTrue(pv.stdout.startswith("agentik-agents "))
+
+    def test_screen_refusal_card_rail_and_copy_safe_fix(self):
+        rc, out = self.pty_run(["/bin/sh", DISPATCH, "nosuchverb"], {"LC_ALL": "en_US.UTF-8"})
+        self.assertEqual(rc, 2)
+        self.assertIn("\u2502", out)
+        self.assertIn("\n    agentik agents help\r\n" if "\r\n" in out else "\n    agentik agents help", out)
+        vis = term.visible(out)
+        for line in vis.splitlines():
+            self.assertFalse(line.rstrip().endswith("\u2502"), line)
+
+    def test_visible_screen_equals_no_color(self):
+        for argv in (["doctor", "--all"], ["help"], ["status"]):
+            with self.subTest(argv=argv):
+                _, screen = self.pty_run(["/bin/sh", DISPATCH] + argv, {"LC_ALL": "en_US.UTF-8"})
+                _, nocolor = self.pty_run(["/bin/sh", DISPATCH] + argv, {"LC_ALL": "en_US.UTF-8", "NO_COLOR": "1"})
+                self.assertEqual(term.visible(screen), nocolor)
+
+    def test_unknown_exit_3_and_json_parity(self):
+        import io
+        import agents_plug
+        buf = io.StringIO()
+        t = term.Term(no_color=False, env={"TERM": "xterm-256color"}, out=buf, err=io.StringIO())
+        t.out.tty = True
+        t.out.mode = term.choose_mode(stdout_tty=True, env={"TERM": "xterm-256color"})
+        t.out.colour = t.out.mode.color
+        doc = {"checks": [
+            {"name": "python3", "status": "ok", "detail": "3.12.7", "remedy": None},
+            {"name": "probe", "status": "unknown", "detail": "timed out", "remedy": "agentik agents route --check"},
+        ]}
+        rc = agents_plug._render_doctor(t, doc)
+        self.assertEqual(rc, 3)
+        out = buf.getvalue()
+        self.assertIn(term.fg_escape(t.out.mode, term.TokenUnknown) + "?", out)
+        self.assertNotIn("FAIL", out)
+        self.assertNotIn("NOT ON PATH", out)
+        # --json parity for exit 3
+        jbuf = io.StringIO()
+        from unittest import mock
+        with mock.patch.object(agents_plug, "doctor", return_value={"schema": "agentik.doctor/1", "ok": True, "tool": "agents", "failed": 0, "warned": 0, "unknown": 1, "checks": doc["checks"]}):
+            jrc = agents_plug.main(["1.16.0", "doctor", "--json"], out=jbuf, err=io.StringIO())
+        self.assertEqual(jrc, 3)
+        self.assertEqual(json.loads(jbuf.getvalue())["unknown"], 1)
+
+    def test_watch_dec2026_and_degraded_modes(self):
+        sdir = os.path.join(self.home, "sessions")
+        os.makedirs(sdir)
+        claude_agents = os.path.join(LIB, "claude-agents")
+        # 1. PTY with redraw: emits DEC 2026 + hide/show cursor
+        master, slave = pty.openpty()
+        env = dict(self.env, TERM="xterm-256color", LC_ALL="en_US.UTF-8", CLAUDE_AGENTS_SESSIONS_DIR=sdir)
+        proc = subprocess.Popen(
+            [PY, claude_agents, "status", "--watch", "1"],
+            stdin=slave, stdout=slave, stderr=slave, env=env, cwd=self.home, close_fds=True,
+        )
+        os.close(slave)
+        chunks = []
+        deadline = time.time() + 10
+        try:
+            while time.time() < deadline:
+                r, _, _ = select.select([master], [], [], 0.2)
+                if r:
+                    chunks.append(os.read(master, 4096))
+                    if b"\x1b[?2026h" in b"".join(chunks):
+                        break
+            proc.send_signal(signal.SIGINT)
+            while time.time() < deadline:
+                r, _, _ = select.select([master], [], [], 0.2)
+                if r:
+                    try:
+                        data = os.read(master, 4096)
+                    except OSError:
+                        break
+                    if not data:
+                        break
+                    chunks.append(data)
+                elif proc.poll() is not None:
+                    break
+            proc.wait(timeout=5)
+        finally:
+            try:
+                os.close(master)
+            except OSError:
+                pass
+        raw = b"".join(chunks).decode("utf-8", "replace")
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("\033[?2026h", raw)
+        self.assertIn("\033[?2026l", raw)
+        self.assertIn("\033[?25l", raw)
+        self.assertIn("\033[?25h", raw)
+
+        # 2. Degraded modes stop redraws (no DEC 2026 / no cursor hide)
+        for label, extra_args, extra_env in (
+            ("plain", ["--plain"], {}),
+            ("dumb", [], {"TERM": "dumb"}),
+            ("ci", [], {"CI": "1"}),
+            ("accessible", ["--accessible"], {}),
+        ):
+            with self.subTest(mode=label):
+                master, slave = pty.openpty()
+                e2 = dict(env, **extra_env)
+                p2 = subprocess.Popen(
+                    [PY, claude_agents, "status", "--watch", "1"] + extra_args,
+                    stdin=slave, stdout=slave, stderr=slave, env=e2, cwd=self.home, close_fds=True,
+                )
+                os.close(slave)
+                time.sleep(0.8)
+                p2.send_signal(signal.SIGINT)
+                out_chunks = []
+                end = time.time() + 5
+                try:
+                    while time.time() < end:
+                        r, _, _ = select.select([master], [], [], 0.1)
+                        if r:
+                            try:
+                                d = os.read(master, 4096)
+                            except OSError:
+                                break
+                            if not d:
+                                break
+                            out_chunks.append(d)
+                        elif p2.poll() is not None:
+                            break
+                    p2.wait(timeout=5)
+                finally:
+                    try:
+                        os.close(master)
+                    except OSError:
+                        pass
+                got = b"".join(out_chunks).decode("utf-8", "replace")
+                self.assertEqual(p2.returncode, 0)
+                self.assertNotIn("\033[?2026h", got)
+                self.assertNotIn("\033[?25l", got)
 
 
 if __name__ == "__main__":

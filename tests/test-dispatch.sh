@@ -204,7 +204,7 @@ got="$(PATH="$D/bin:/usr/bin:/bin" "$A" doctor)"; code=$?
 if [ "$code" = 0 ] && ! printf '%s\n' "$got" | grep -q 'API lane' \
    && printf '%s\n' "$got" | grep -q '^    1:--check$' \
    && printf '%s\n' "$got" | grep -q "^  agentik-agents  *$D/bin/agentik-agents$" \
-   && printf '%s\n' "$got" | grep -q '^  agentik  *NOT ON PATH$'; then
+   && printf '%s\n' "$got" | grep -q '^  agentik  *not on PATH$'; then
   pass=$((pass + 1))
 else
   fail=$((fail + 1)); printf 'FAIL doctor: exit %s\n%s\n' "$code" "$got"
@@ -239,7 +239,7 @@ expect_row "3.8.12 under the pin" "$D/py-3.8.12/python3 3.8.12 (below 3.9; the g
 expect_row "3.12.7 under the pin" "$D/py-3.12.7/python3 3.12.7 (3.9 or later)" pin "$D/py-3.12.7:/usr/bin:/bin"
 expect_row "the pin's comment form" "$D/py-3.8.12/python3 3.8.12 (below 3.9; the gate pins 3.12.7)" pin-comment "$D/py-3.8.12:/usr/bin:/bin"
 expect_row "does not run" "$D/py-bad/python3 does not run" nopin "$D/py-bad:/usr/bin:/bin"
-expect_row "not on PATH" "NOT ON PATH" nopin "$D/nopy"
+expect_row "not on PATH" "not on PATH" nopin "$D/nopy"
 # the dispatcher is POSIX sh
 if sh -n "$REPO/plugin/lib/agentik-agents"; then pass=$((pass + 1)); else fail=$((fail + 1)); echo "FAIL sh -n"; fi
 # the plugin's edges (a-s6): plugin/ ships alone and reaches the tools through this dispatcher,

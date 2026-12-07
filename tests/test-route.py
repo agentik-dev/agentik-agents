@@ -501,7 +501,7 @@ def main() -> int:
     check(r2.returncode == 1 and "missing on default: missing:model" in r2.stdout, "--check fails closed when the model is not served", r2.stdout)
     dead = json.dumps({"mlx": {"url": f"http://127.0.0.1:{free_port()}", "model": "x"}})
     r4 = subprocess.run([PY, str(ROUTER), "--check"], env=dict(env, AGENTROUTE_BACKENDS=dead), capture_output=True, text=True)
-    check(r4.returncode == 0 and "warn  backend mlx" in r4.stdout and "optional backend" in r4.stdout,
+    check(r4.returncode == 0 and "! backend mlx" in r4.stdout and "optional backend" in r4.stdout,
           "--check only warns when a NON-default backend is down", r4.stdout)
     # backends file: used when the env var is absent; a "default" key overrides LOCAL_URL/LOCAL_MODEL
     bf = tmp / "backends.json"

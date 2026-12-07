@@ -28,8 +28,12 @@ import os
 import re
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+_HERE = os.path.dirname(os.path.realpath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
 import agentik_install  # noqa: E402
+import agents_cli  # noqa: E402
 
 OLD = ("agentroute", "claude-agents", "claude-local", "localrig")
 UNTIL = "2026-12-31"
@@ -182,64 +186,72 @@ def link_old(bin_dir, tree, err, names=OLD, held=()):
 
 
 def main(argv=None, out=sys.stdout, err=sys.stderr, lane=None):
-    parser = argparse.ArgumentParser(prog="agentik agents install-cli",
-                                     description="Freeze this plugin's lib/, write the launcher, "
-                                     "the agentik door and the old names' links.")
+    raw_argv = sys.argv[1:] if argv is None else list(argv)
+    try:
+        flags, rest = agents_cli.parse_flags(raw_argv)
+    except ValueError as exc:
+        t = agents_cli.make_term(out=out, err=err)
+        agents_cli.refuse(t, label="surface", thing="--plain and --json", state="cannot be combined",
+                          why=str(exc), fix="agentik agents install-cli")
+        return 2
+    t = agents_cli.make_term(flags, out=out, err=err)
+    if flags.get("json_mode"):
+        agents_cli.refuse(t, label="usage", thing="agentik agents install-cli",
+                          state="--json is not supported", fix="agentik agents install-cli --help")
+        return 2
+    if rest in (["--version"], ["version"]):
+        t.out.write(agents_cli.plugin_version(_HERE))
+        t.flush()
+        return 0
+    if rest == ["help"]:
+        rest = ["--help"]
+    parser = agents_cli.RefusalParser(
+        prog="agentik agents install-cli",
+        description="Freeze this plugin's lib/, write the launcher, the agentik door and the old names' links.",
+        term_obj=t,
+        version=agents_cli.plugin_version(_HERE),
+        tool_name="agentik agents install-cli",
+        fix_cmd="agentik agents install-cli --help",
+    )
     parser.add_argument("--prefix", help="the install's root (default ~/.local)")
     parser.add_argument("--force", action="store_true",
                         help="place this plugin's command over a newer one install-cli placed")
-    args = parser.parse_args(argv)
+    agents_cli.add_global_flags(parser)
+    args = parser.parse_args(rest)
     try:
         done = agentik_install.install(args.prefix, force=args.force)
     except (OSError, KeyError, ValueError) as e:
-        print("install-cli: %s" % e, file=err)
+        agents_cli.refuse(t, label="install-cli", state=str(e), fix="agentik agents install-cli --help")
         return 1
     if done["kept"]:
         # a newer command stands: nothing was written and no old name's link moves (row sy3-sync
         # R3); the line is agentik_install.install_cli's for that case, its words and its format
-        print(KEPT % (agentik_install.shown(done["launcher"]), done["kept"], done["version"]),
-              file=out)
+        t.out.write(KEPT % (agentik_install.shown(done["launcher"]), done["kept"], done["version"]))
+        t.flush()
         return 0
-    print("installed %s -> %s (%s); %s" % (done["launcher"], done["tree"], done["version"],
-                                          done["door"]), file=out)
+    t.out.write("installed %s -> %s (%s); %s" % (done["launcher"], done["tree"], done["version"],
+                                                 done["door"]))
     for line in done["pruned"]:
-        print(line, file=out)
+        t.out.write(line)
     bin_dir = os.path.dirname(done["launcher"])
     names = OLD + (FORWARD,) if (lane_on(err) if lane is None else lane) else OLD
     held = held_old(bin_dir, os.path.dirname(done["tree"]), names)
     linked, left, passed, mine = link_old(bin_dir, done["tree"], err, names, held)
     if held:
-        print("kept %s in %s -> its tree: a running process started by that name runs from it; "
-              "an install after it ends moves it" % (", ".join(n for n in names if n in held), bin_dir),
-              file=out)
+        t.out.write("kept %s in %s -> its tree: a running process started by that name runs from it; "
+                    "an install after it ends moves it" % (", ".join(n for n in names if n in held), bin_dir))
     if passed:
-        print("install-cli: left %s in %s as it is: not a link, so no old name's to refresh"
-              % (", ".join(passed), agentik_install.shown(bin_dir)), file=err)
+        t.err.write("install-cli: left %s in %s as it is: not a link, so no old name's to refresh"
+                    % (", ".join(passed), agentik_install.shown(bin_dir)))
     if mine:
-        print("install-cli: left %s in %s as it is: a link of your own, not ours to refresh"
-              % (", ".join(mine), agentik_install.shown(bin_dir)), file=err)
+        t.err.write("install-cli: left %s in %s as it is: a link of your own, not ours to refresh"
+                    % (", ".join(mine), agentik_install.shown(bin_dir)))
     if linked:
-        print("linked %s in %s -> the tree (the old names, until %s)"
-              % (", ".join(linked), bin_dir, UNTIL), file=out)
+        t.out.write("linked %s in %s -> the tree (the old names, until %s)"
+                    % (", ".join(linked), bin_dir, UNTIL))
+    t.flush()
     return 1 if left else 0
 
 
-def closed_pipe(run):
-    """`run()`'s code, or 141, the shell's code for a closed pipe, where stdout's reader has left
-    (packet ux12-agents-verbs R3): stdout then points at the null device, so the exit's flush
-    says nothing. A stdout closed at start (`>&-`) is None, left as Python leaves it, so the
-    entry's own code stands (review 1's F1). No traceback; SIGPIPE keeps Python's ignore, so a
-    socket's closed peer stays an exception."""
-    try:
-        try:
-            return run()
-        finally:
-            if sys.stdout is not None:      # None where fd 1 was closed at start (`>&-`)
-                sys.stdout.flush()
-    except BrokenPipeError:
-        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
-        return 141
-
-
 if __name__ == "__main__":
-    sys.exit(closed_pipe(main))
+    sys.exit(agents_cli.closed_pipe(main))
