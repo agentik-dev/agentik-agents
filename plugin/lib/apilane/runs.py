@@ -9,7 +9,8 @@ exclusive mkdir under the folder's lock, so no run starts in a folder that holds
 ID against the job's id pattern before they join it to a path. The sweep prunes old folders and
 records once at a fan-out's start. Nothing here prints: a verb returns what its caller prints, or
 raises a RunError with a `code` (`run.unknown`, `run.none`, `run.two`, `run.path`, `run.starting`,
-`run.record`, `job.long`, `id.used`, `id.taken`, `run.unseen`), whose sentence is `messages.py`'s.
+`run.record`, `job.long`, `id.used`, `id.taken`, `run.unseen`, and `diff`'s four, `diff.none`,
+`diff.read`, `diff.commit`, `diff.git`), whose sentence is `messages.py`'s.
 """
 import contextlib
 import fcntl
@@ -17,6 +18,7 @@ import io
 import json
 import math
 import os
+import shlex
 import shutil
 import signal
 import time
@@ -401,6 +403,79 @@ def by_type(rows):
         for item in r["running"]:
             counts[item["type"]] = counts.get(item["type"], 0) + 1
     return counts
+
+
+# al19 D1: the paths a reviewer reads before running a check on a lane's branch, since the check
+# runs them outside the wall (docs/landing.md item 6): a build file by its name, or anything in a
+# folder of scripts, hooks or tool settings.
+INSPECT_NAMES = ("Makefile", "setup")
+INSPECT_DIRS = ("scripts", "hooks", ".claude", ".github")
+
+
+def inspect(path):
+    """True where `path`, relative to the worktree, is one to read before a check runs it."""
+    parts = path.split("/")
+    name = parts[-1]
+    return (name in INSPECT_NAMES or name.startswith("setup.")
+            or any(p in INSPECT_DIRS for p in parts[:-1]))
+
+
+def _write_shards(roots, run):
+    """[(label, type, write record)] of a run's writing shards: its end's, else its shard's
+    run.json while the run has none."""
+    out = [(s.get("label"), s.get("type"), s["write"]) for s in (run["end"] or {}).get("shards") or []
+           if isinstance(s, dict) and isinstance(s.get("write"), dict)]
+    if not out and not run["end"]:
+        rec = _write_rec(roots, run["id"])
+        if rec is not None:
+            out = [(rec.get("label"), rec.get("type"), rec)]
+    return out
+
+
+def diff(roots, word, *, session, alive=None):
+    """`fanout diff` (al19 D1): each writing shard of the run `word` names, else of this session's
+    newest run that has one: its base and head, the files it changed, the `git diff --stat` lines,
+    those of them to read before a check, and the gate's command. A shard whose `commit` is not
+    `ok` raises `diff.commit`."""
+    from apilane import write as _write
+    if word is not None:
+        run = read(roots, check(word))
+        if run is None:
+            raise RunError("run.unknown", id=word)
+    else:
+        mine = [r for r in every(roots) if _session(r) == session and _write_shards(roots, r)]
+        if not mine:
+            raise RunError("diff.none")
+        order = _settles(roots)
+        run = max(mine, key=lambda r: _ending(r, order))
+    shards = _write_shards(roots, run)
+    if not shards:
+        raise RunError("diff.read", id=run["id"])
+    for label, _kind, w in shards:
+        if w.get("commit") != "ok":
+            raise RunError("diff.commit", id=run["id"], label=label or "-",
+                           commit=w.get("commit") or "none")
+    out = []
+    for label, kind, w in shards:
+        tree, base, head = w.get("worktree"), w.get("from_sha"), w.get("head")
+        where = tree if isinstance(tree, str) and os.path.isdir(tree) else w.get("repo")
+        span = "%s..%s" % (base, head)
+        if not isinstance(where, str) or not isinstance(base, str) or not isinstance(head, str):
+            raise RunError("diff.git", base=base, head=head, path=tree, why="the record names none")
+        rc, names, why = _write.git(where, "diff", "--no-ext-diff", "--no-textconv",
+                                     "--name-only", "-z", span)
+        rc2, stat, why2 = (rc, b"", why) if rc else _write.git(
+            where, "diff", "--no-ext-diff", "--no-textconv", "--stat", span)
+        if rc or rc2:
+            raise RunError("diff.git", base=base, head=head, path=where,
+                           why=_write._first(why or why2) or "exit %d" % (rc or rc2))
+        files = [n for n in names.decode("utf-8", "replace").split("\0") if n]
+        out.append({"label": label, "type": kind, "worktree": tree, "branch": w.get("branch"),
+                    "base": base, "head": head, "files": files,
+                    "stat": stat.decode("utf-8", "replace").splitlines(),
+                    "inspect_before_check": [f for f in files if inspect(f)],
+                    "gate": "agentik session gate run %s --check" % shlex.quote(tree)})
+    return run["id"], out
 
 
 def _settles(roots):

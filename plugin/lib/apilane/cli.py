@@ -2,12 +2,14 @@
 
     fanout JOB | <the short form> [--dry-run] [--yes] [--detach] [--json]
     fanout wait [ID] [--timeout SEC] [--json] | fanout status [ID | --all] [--json] | fanout stop [ID]
+    fanout diff [ID] [--json]
     api status [--json] | api probe | api key set [--recipient R] | api key remove
 
 and three the dispatcher alone calls: `unwalled` (exit 2 with one line where the file says on or
 is refused, 0 in silence where it says off), `help-lines` and `doctor-block` (printed only while
 the file says on). Off, every verb prints one line on stderr and exits 2; where no wall is proved
-every verb refuses with the platform's line. `wait`, `status` and `stop` (packet al7) are answered
+every verb refuses with the platform's line. `wait`, `status`, `stop` (packet al7) and `diff` (al19
+D1) are answered
 before the file is read, since they spend and start nothing. Every other row is reached through one `parts`
 object, imported here when none is handed in.
 """
@@ -39,7 +41,7 @@ SESSION = re.compile(r"[A-Za-z0-9-]{1,128}\Z")
 SESSION_ENV = ("CLAUDE_CODE_SESSION_ID", "AGENTIK_PARENT_SID", "ANTIGRAVITY_CONVERSATION_ID")
 VERB_FLAGS = ("--dry-run", "--yes", "--json")
 DETACH = "--detach"
-RUN_VERBS = ("wait", "status", "stop")
+RUN_VERBS = ("wait", "status", "stop", "diff")
 RUNS_SCHEMA = "agentik.agents.fanout/1"
 PARTS = {
     "parse": ("job", "parse"), "plan": ("fanout", "plan"), "run": ("fanout", "run"),
@@ -580,7 +582,8 @@ def _write_lost_lines(found):
 
 
 def run_verbs(picked, roots, parts, stdout, err):
-    """`fanout wait`, `status` and `stop` (R3 to R5), answered whatever the lane's file says."""
+    """`fanout wait`, `status`, `stop` (R3 to R5) and `diff` (al19 D1), answered whatever the
+    lane's file says."""
     from apilane import messages, runs
     verb, args, as_json = picked
     word, timeout, every = None, float(runs.WAIT_SEC), False
@@ -610,6 +613,8 @@ def run_verbs(picked, roots, parts, stdout, err):
     if verb == "status" and every and word is not None:
         raise Usage()
     session = session_id()
+    if verb == "diff":
+        return show_diff(roots, word, session, as_json, stdout, err)
     try:
         if verb == "status":
             rows = runs.status(roots, word, every_run=every, session=session, alive=parts.alive)
@@ -641,6 +646,32 @@ def run_verbs(picked, roots, parts, stdout, err):
             err(text)
         return 124 if e.code == "run.starting" else 2
     return show(verb, res, as_json, timeout, stdout, err)
+
+
+def show_diff(roots, word, session, as_json, stdout, err):
+    """`fanout diff` (al19 D1): 0 with each writing shard's diff, 1 where a shard's commit is not
+    ok, 2 where no run or no writing shard is named or git cannot diff."""
+    from apilane import messages, runs
+    try:
+        fid, shards = runs.diff(roots, word, session=session)
+    except runs.RunError as e:
+        err(messages.say(e.code, **e.fields))
+        return 1 if e.code == "diff.commit" else 2
+    if as_json:
+        stdout.write(json.dumps({"schema": RUNS_SCHEMA, "ok": True, "tool": "agents", "id": fid,
+                                 "shards": shards}) + "\n")
+    else:
+        for s in shards:
+            stdout.write("%s %s (%s): %s, branch %s, %s..%s\n" % (
+                fid, s["label"], s["type"], s["worktree"], s["branch"], s["base"][:12],
+                s["head"][:12]))
+            for line in s["stat"]:
+                stdout.write(line + "\n")
+            if s["inspect_before_check"]:
+                stdout.write("inspect_before_check: %s\n" % ", ".join(s["inspect_before_check"]))
+            stdout.write("gate: %s\n" % s["gate"])
+    stdout.flush()
+    return 0
 
 
 def _live_rows(roots, parts, stdout):

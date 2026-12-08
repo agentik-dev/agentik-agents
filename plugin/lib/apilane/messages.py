@@ -137,6 +137,15 @@ TEXTS = {
     "run.two": "%s fanout: two runs of this session are running, {ids}; name one." % DOOR,
     "run.path": "%s fanout: {word} is not a run's id: a run is named by the id --detach printed; "
                 "%s lists every run." % (DOOR, '"agentik agents fanout status --all"'),
+    # al19 D1: fanout diff
+    "diff.none": "%s fanout diff: no run of this session wrote a worktree; name one: %s lists "
+                 "every run." % (DOOR, '"agentik agents fanout status --all"'),
+    "diff.read": "%s fanout diff: run {id} has no writing shard, so there is no worktree to diff."
+                 % DOOR,
+    "diff.commit": "%s fanout diff: run {id}'s shard {label} has commit {commit}, not ok, so "
+                   "there is nothing to check; %s shows the run." % (
+                       DOOR, '"agentik agents fanout status {id}"'),
+    "diff.git": "%s fanout diff: git could not diff {base}..{head} in {path}: {why}" % DOOR,
     "log.fault": "%s: the day's log {path} cannot be read at line {line}. Nothing ran; mend or "
                  "move that line." % DOOR,
     # al4
