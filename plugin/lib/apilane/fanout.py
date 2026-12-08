@@ -127,6 +127,7 @@ def plan(job, *, lane, roots, models=None, check_dirs=None, now=None):
     from apilane import write as _write
     if _write.writing(job):
         w = _write.plan(job, lane, roots)     # write.* before the money checks (design/32 A4)
+        w = w[0] if len(w) == 1 else w        # al20 R4: one record a shard, the one as it was
     if check_dirs is None:
         from apilane import wall
         check_dirs = wall.check_dirs
@@ -183,6 +184,28 @@ def plan(job, *, lane, roots, models=None, check_dirs=None, now=None):
     return out
 
 
+def writes_of(p):
+    """A plan's write records as a list in shard order, or None for a reading job (al20 R4)."""
+    w = p.get("write")
+    if w is None:
+        return None
+    return list(w) if isinstance(w, list) else [w]
+
+
+def writer_types(job):
+    """The job's writing types, each once, in the order its shards name them (al20 R7)."""
+    from apilane import job as _job
+    out = []
+    for s in job.shards:
+        if _job.writes(s.type) and s.type not in out:
+            out.append(s.type)
+    return out
+
+
+def _state(raw, error):
+    return "failed" if error is not None else (getattr(raw, "state", None) or "failed")
+
+
 class _Slot(object):
     def __init__(self, number, shard, run, model):
         self.number = number
@@ -196,6 +219,14 @@ class _Slot(object):
         self.signalled = None
         self.thread = None
         self.why = None
+        self.w = None           # a writing shard's record of its worktree and branch (al20)
+        self.held = False       # its branch was made at the reservation
+        self.exclude = None
+        self.wrec = None        # its settled record
+        self.settling = False
+        self.hold_why = None
+        self.made = False       # the lane's `worktree add` made its worktree
+        self.roots_state = None
 
 
 class _Run(object):
@@ -218,6 +249,7 @@ class _Run(object):
         self.closed = False
         self.last_write = 0.0
         self.prepare = None     # a writing job's worktree step: None when made, else a reason
+        self.settle_one = None  # a writing shard's screen and commit, on its own thread (al20 R5)
         folder = os.path.join(roots.state, "live", session)
         self.live = os.path.join(folder, job.id + ".json")
 
@@ -444,12 +476,20 @@ class _Run(object):
 
     def _work(self, slot, run_shard, kwargs):
         raw = error = None
+        if slot.w is not None:
+            kwargs = dict(kwargs, write=slot.w)
         try:
             raw = run_shard(slot.shard, grant_usd=slot.grant, fanout=self.job.id,
                             number=slot.number, **kwargs)
         except Exception as e:  # a shard that raises is a failed shard
             error = e
+        with self.cond:
+            stopped = slot.booked           # a stop booked it failed, as a single stop does
         self.finish(slot, raw, error)
+        if slot.w is not None and self.settle_one is not None:
+            # al20 R5: the screen and the commit on this shard's own thread, once its process
+            # has ended; the record's `empty` or `leak` reaches the result at the job's end
+            self.settle_one(slot, "failed" if stopped else _state(raw, error))
 
     def on_signal(self, signum, _frame):
         try:
@@ -461,15 +501,17 @@ class _Run(object):
             self.cond.notify_all()
 
 
-def _write_end(slot, w, value, roots, settle):
-    """The lane's commit for a writing job's one shard, once its process has ended (R10, R11):
-    the record, written into the shard's run.json too."""
+def _write_end(slot, settle_one):
+    """A writing shard's record once the fan-out is over (R10, R11, al20 R5, R6): the one its
+    own thread settled; for a shard that never started, the base it was given and whether the
+    lane made its branch or its worktree, which it leaves."""
     from apilane import run as _run
-    path = os.path.join(roots.state, "runs", slot.run, "run.json")
+    path = os.path.join(slot.roots_state, "runs", slot.run, "run.json")
+    w = slot.w
     if slot.result is None or slot.result.state == "skipped":
         rec = dict(w, head=w["from_sha"], paths=[], ignored=[], commit="none", refused=[],
                    state="skipped", error=slot.why)
-        if os.path.lexists(w["worktree"]):
+        if slot.made:
             # The worktree step refused after `worktree add` made it (the wall's check, or a
             # `.git` that is no regular file): the record names the worktree and the branch
             # left, and the lane removes neither.
@@ -479,20 +521,16 @@ def _write_end(slot, w, value, roots, settle):
                 _run._write_json(path, dict(rec, id=slot.run, type=slot.shard.type))
             except OSError:
                 pass
+        if slot.held:
+            rec["branch_left"] = True       # made at the reservation, at the base (al20 R4)
         return rec
     if slot.thread is not None:
         slot.thread.join(60)
-    rec = settle(w, state=slot.result.state, label=slot.shard.label, run=slot.run, key=value,
-                 home=roots.home, kind=slot.shard.type)
-    if rec["state"] != slot.result.state:
+    if slot.wrec is None:       # a thread that did not settle in time: this one does
+        settle_one(slot, slot.result.state)
+    rec = slot.wrec
+    if rec is not None and rec["state"] != slot.result.state:
         slot.result = slot.result._replace(state=rec["state"])
-    try:
-        with open(path) as fh:
-            run_rec = json.load(fh)
-        run_rec.update(rec)
-        _run._write_json(path, run_rec)
-    except (OSError, ValueError):
-        pass
     return rec
 
 
@@ -509,15 +547,18 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
     if wrap is None:
         from apilane import wall
         wrap = wall.wrap
-    w = p.get("write")
+    ws = writes_of(p)
     if ensure_probe is None:
         from apilane import probe
 
         def ensure_probe(c):
-            if w is not None:     # a writing job spends nothing before a writer's pass (C12)
-                from apilane import types as _types
-                return probe.ensure(claude=c, roots=roots, wrap=wrap, emit=emit, writer=True,
-                                    writer_type=_types.TYPES[job.shards[0].type])
+            if ws is not None:    # a writing job spends nothing before a writer's pass (C12),
+                from apilane import types as _types     # one a writing type it holds (al20 R7)
+                rec = None
+                for name in writer_types(job):
+                    rec = probe.ensure(claude=c, roots=roots, wrap=wrap, emit=emit, writer=True,
+                                       writer_type=_types.TYPES[name])
+                return rec
             return probe.ensure(claude=c, roots=roots, wrap=wrap, emit=emit)
     record = ensure_probe(claude) or {}
     restricted = record.get("restricted") is not None
@@ -552,7 +593,7 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
          day_sum_usd=ledger.day(roots, now=now)["sum_usd"], **({"warn": warned} if warned else {}),
          **({"late": late} if late else {}))
 
-    cwd = _runs.cwd_for((w or {}).get("repo") or getattr(job, "repo", None),
+    cwd = _runs.cwd_for((ws or [{}])[0].get("repo") or getattr(job, "repo", None),
                         p.get("dirs") or getattr(job, "dirs", None))
     state = _Run(job, lane, roots, session, emit, now, started, pid_started, cwd=cwd)
     slots = [_Slot(n, s, "%s-%02d" % (job.id, n), p["shards"][n - 1]["model"])
@@ -560,15 +601,53 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
     kwargs = dict(session=session, roots=roots, lane=lane, claude=claude,
                   dirs=p["dirs"], timeout_sec=job.timeout_sec, restricted=restricted,
                   wrap=wrap, key=lambda: value)
-    wrec = None
-    if w is not None:
-        from apilane import write as _write
+    wrecs = excl = None
+    if ws is not None:
+        from apilane import run as _run, write as _write
         if check_dirs is None:
             from apilane import wall
             check_dirs = wall.check_dirs
-        state.prepare = lambda slot: _write.make(w, check_dirs, roots.home)
         settle_write = settle_write or _write.settle
-        kwargs["write"] = w
+        lock = threading.Lock()     # every git call that writes in the repo (al20 R5)
+        for slot, w in zip(slots, ws):
+            slot.w, slot.roots_state = w, roots.state
+            why = _write.hold(w, lock)      # each branch held from the reservation (al20 R4)
+            slot.held, slot.hold_why = why is None, why
+
+        def prepare(slot):
+            if slot.hold_why:
+                return slot.hold_why
+            before = os.path.lexists(slot.w["worktree"])
+            why = _write.make(slot.w, check_dirs, roots.home, lock=lock, held=True)
+            slot.made = not before and os.path.lexists(slot.w["worktree"])
+            slot.exclude = slot.w.pop("exclude", None)  # the done line's, never a record's (al9e)
+            return why
+
+        def settle_one(slot, shard_state):
+            with state.cond:
+                if slot.settling:
+                    return
+                slot.settling = True
+            try:
+                rec = settle_write(slot.w, state=shard_state, label=slot.shard.label,
+                                   run=slot.run, key=value, home=roots.home,
+                                   kind=slot.shard.type, lock=lock)
+            except Exception as e:   # noqa: BLE001 -- the record says it; the others go on
+                rec = dict(slot.w, head=slot.w["from_sha"], paths=[], ignored=[],
+                           commit="refused:git", refused=[], state=shard_state,
+                           error="error:%s" % type(e).__name__)
+            path = os.path.join(roots.state, "runs", slot.run, "run.json")
+            try:
+                with open(path) as fh:
+                    run_rec = json.load(fh)
+                run_rec.update(rec)
+                _run._write_json(path, run_rec)
+            except (OSError, ValueError):
+                pass
+            slot.wrec = rec
+            emit("write.end", run=slot.run, write=rec)
+
+        state.prepare, state.settle_one = prepare, settle_one
     previous = {}
     if threading.current_thread() is threading.main_thread():
         for name in STOP_SIGNALS:
@@ -576,10 +655,9 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
             previous[sig] = signal.signal(sig, state.on_signal)
     try:
         state.go(slots, run_shard, kwargs)
-        if w is not None:
-            excl = w.pop("exclude", None)   # the done line's, never a record's (al9e)
-            wrec = _write_end(slots[0], w, value, roots, settle_write)
-            emit("write.end", run=slots[0].run, write=wrec)
+        if ws is not None:
+            wrecs = [_write_end(slot, settle_one) for slot in slots]
+            excl = next((s.exclude for s in slots if s.exclude), None)
         spent = round(state.pool.settled, 6)
         ledger.settle(roots, fanout=job.id, spent_usd=spent, now=now,
                       max_month_usd=getattr(lane, "max_month_usd", None))
@@ -590,6 +668,7 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
     shards = [s.result for s in slots]
     ok = sum(1 for r in shards if r.state == "ok")
     emit("done", fanout=job.id, ok=ok, failed=len(shards) - ok, spent_usd=spent,
-         budget_usd=job.budget_usd, **({"exclude": excl} if w is not None and excl else {}))
-    rc = 0 if ok == len(shards) and (wrec is None or wrec["commit"] == "ok") else 1
-    return FanoutResult(job.id, rc, spent, job.budget_usd, shards, wrec)
+         budget_usd=job.budget_usd, **({"exclude": excl} if excl else {}))
+    # al20 R6: 0 only where every shard ended ok and every commit is ok
+    rc = 0 if ok == len(shards) and all(r["commit"] == "ok" for r in wrecs or []) else 1
+    return FanoutResult(job.id, rc, spent, job.budget_usd, shards, wrecs)

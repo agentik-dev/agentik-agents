@@ -207,14 +207,14 @@ class MendJob(al9b.World):
 class MendCommitTest(MendJob):
     def test_the_lane_commits_a_mend_and_names_it(self):
         res = self.fan(self.job(), writes=lambda tree: al9b.put(os.path.join(tree, "new.txt")))
-        self.assertEqual(res.write["commit"], "ok", res.write)
+        self.assertEqual(res.write[0]["commit"], "ok", res.write[0])
         self.assertEqual(self.git("log", "-1", "--format=%B", "w1"),
                          "w1: fix\n\napi lane mend, run w1-01, state ok")
 
     def test_an_implement_commit_is_as_it_was(self):
         res = self.fan(self.job(kind="implement"),
                        writes=lambda tree: al9b.put(os.path.join(tree, "new.txt")))
-        self.assertEqual(res.write["commit"], "ok", res.write)
+        self.assertEqual(res.write[0]["commit"], "ok", res.write[0])
         self.assertEqual(self.git("log", "-1", "--format=%B", "w1"),
                          "w1: fix\n\napi lane implement, run w1-01, state ok")
 
@@ -252,9 +252,9 @@ class DiffTest(MendJob):
             al9b.put(os.path.join(tree, "scripts", "build.sh"), "#!/bin/sh\n")
             al9b.put(os.path.join(tree, "src", "a.txt"), "two\n")
         res = self.fan(self.job(id=fid), writes=writes)
-        self.assertEqual(res.write["commit"], "ok", res.write)
-        self.plant(fid, [{"label": "fix", "type": "mend", "state": "ok", "write": res.write}])
-        return res.write
+        self.assertEqual(res.write[0]["commit"], "ok", res.write[0])
+        self.plant(fid, [{"label": "fix", "type": "mend", "state": "ok", "write": res.write[0]}])
+        return res.write[0]
 
     def cli(self, *argv):
         out, err = io.StringIO(), io.StringIO()
