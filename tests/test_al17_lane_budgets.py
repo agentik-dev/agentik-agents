@@ -74,7 +74,7 @@ def code_of(fn, *a, **kw):
 class FloorTest(unittest.TestCase):
     def test_the_table(self):
         self.assertEqual(T.FLOORS, {"explore": 5.0, "review": 10.0, "analyze": 10.0,
-                                    "implement": 10.0, "design": 10.0})
+                                    "implement": 10.0, "design": 10.0, "mend": 3.0})   # al19 M1
         self.assertEqual(T.floor("design", True), 20.0)
         self.assertEqual(T.floor("review", False), 10.0)
 
@@ -409,7 +409,8 @@ class DocsTest(unittest.TestCase):
             self.assertIn(words, h)
         for kind in ("explore", "review", "analyze", "design", "implement"):   # the figures are the code's
             self.assertIn("%s $%d" % (kind, T.FLOORS[kind]) if kind == "explore" else kind, h)
-        self.assertEqual({T.FLOORS[k] for k in T.FLOORS if k != "explore"}, {10.0})
+        self.assertIn("mend $%d" % T.FLOORS["mend"], h)   # al19 M1
+        self.assertEqual({T.FLOORS[k] for k in T.FLOORS if k not in ("explore", "mend")}, {10.0})
 
     def test_the_readme_carries_the_figures(self):
         text = readme()

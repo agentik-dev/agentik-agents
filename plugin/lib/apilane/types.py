@@ -1,9 +1,9 @@
-"""The shard types: the old wrapper's three read-only profiles (design/21 item 3), and one
-writing type, `implement` (design/32 A1, G23).
+"""The shard types: the old wrapper's three read-only profiles (design/21 item 3), and two
+writing types, `implement` (design/32 A1, G23) and `mend` (al19 M1).
 
-Each type's model is a row of the status tool's PRICES, the newest Sonnet for explore and the
-newest Opus for review, analyze and implement (al16 T1); a test fails a type the table does not
-price.
+Each type's model is a row of the status tool's PRICES, the newest Sonnet for explore and mend
+and the newest Opus for review, analyze and implement (al16 T1); a test fails a type the table
+does not price.
 The three read types' role prompts and efforts are the old wrapper's, as they were. A type
 with `writes` edits one new git worktree of a repo the user file's `api.write_repos` lists,
 with Read and Edit and no shell, the two file tools the CLI offers under `--bare`, an Edit of
@@ -89,6 +89,10 @@ file under hooks/: the lane refuses the whole change if you do. Keep it to one c
 fifty lines. Do not commit; the lane commits what you wrote. End with a short summary of what
 changed and which test proves it.'''
 
+# al19 M1: the second writing type, the first on Sonnet, for small fixes; its role is its own
+# entry, with implement's text, so either may change without the other.
+ROLES["mend"] = ROLES["implement"]
+
 # al16 T2: the design type, read-only like the three profiles.
 ROLES["design"] = '''You are producing a design read-only. Produce a design for the question asked,
 from the files you read: the problem as found, citing file:line; two or three options, each with
@@ -97,21 +101,22 @@ against it; and what is not known. Do not edit anything and do not write code be
 sketch inside the design.''' + TOOL_LIMITS
 
 EFFORT = {"review": "medium", "explore": "low", "analyze": "high", "implement": "high",
-          "design": "high"}
+          "design": "high", "mend": "high"}
 
 # al17 B1: each type's floor, the least a shard of it is granted, in dollars; a shard with
 # `"fable": true` has twice its type's. A job under its floors is raised to them, never refused.
-FLOORS = {"explore": 5.0, "review": 10.0, "analyze": 10.0, "implement": 10.0, "design": 10.0}
+FLOORS = {"explore": 5.0, "review": 10.0, "analyze": 10.0, "implement": 10.0, "design": 10.0,
+          "mend": 3.0}
 
 # The two file tools the CLI offers under --bare; --tools only narrows what it offers (al9c W1).
 WRITE_TOOLS = ("Read", "Edit")
 
 # al16 T3: a shard's request for Fable. `"fable": true` runs the shard on the newest Fable in
-# PRICES, at its type's effort or xhigh where that is high; explore stays on Sonnet. The model is
-# still decided by a closed key, never a free name, so each shard's price is known before the
-# budget is reserved, and the CLI holds its dollar ceiling at Fable's rates.
+# PRICES, at its type's effort or xhigh where that is high; explore and mend stay on Sonnet. The
+# model is still decided by a closed key, never a free name, so each shard's price is known before
+# the budget is reserved, and the CLI holds its dollar ceiling at Fable's rates.
 FABLE = "claude-fable-5-2"      # the newest Fable in PRICES
-NO_FABLE = ("explore",)
+NO_FABLE = ("explore", "mend")
 FABLE_EFFORT = {"high": "xhigh"}
 
 
@@ -137,4 +142,5 @@ TYPES = {
     "analyze": Type("analyze", OPUS, TOOLS, None),
     "implement": Type("implement", OPUS, WRITE_TOOLS, None, writes=True),
     "design": Type("design", OPUS, TOOLS, None),
+    "mend": Type("mend", SONNET, WRITE_TOOLS, None, writes=True),
 }

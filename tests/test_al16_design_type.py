@@ -80,7 +80,7 @@ class ModelsTest(unittest.TestCase):
     def test_each_types_model(self):
         got = {n: t.model for n, t in T.TYPES.items()}
         self.assertEqual(got, {"review": OPUS, "explore": SONNET, "analyze": OPUS,
-                               "implement": OPUS, "design": OPUS})
+                               "implement": OPUS, "design": OPUS, "mend": SONNET})   # al19 M1
 
     def test_newest_of_each_family(self):
         prices = al1.load_prices()
@@ -90,11 +90,12 @@ class ModelsTest(unittest.TestCase):
         self.assertEqual(T.FABLE, FABLE)
         for name in ("review", "analyze", "implement", "design"):
             self.assertEqual(T.TYPES[name].model, newest(prices, "opus"), name)
-        self.assertEqual(T.TYPES["explore"].model, newest(prices, "sonnet"))
+        for name in ("explore", "mend"):
+            self.assertEqual(T.TYPES[name].model, newest(prices, "sonnet"), name)
 
     def test_efforts_unchanged(self):
         self.assertEqual(T.EFFORT, {"review": "medium", "explore": "low", "analyze": "high",
-                                    "implement": "high", "design": "high"})
+                                    "implement": "high", "design": "high", "mend": "high"})
 
     def test_argv_carries_the_model(self):
         for name, model, effort in (("review", OPUS, "medium"), ("implement", OPUS, "high"),
@@ -208,7 +209,7 @@ class FableTest(unittest.TestCase):
             self.assertEqual((T.model(kind, True), T.effort(kind, True)), (FABLE, effort), kind)
             self.assertEqual((T.model(kind), T.effort(kind)),
                              (T.TYPES[kind].model, T.EFFORT[kind]), kind)
-        self.assertEqual(T.NO_FABLE, ("explore",))
+        self.assertEqual(T.NO_FABLE, ("explore", "mend"))   # al19 M1
 
     def test_argv(self):
         for kind, effort in (("review", "medium"), ("design", "xhigh"), ("analyze", "xhigh"),

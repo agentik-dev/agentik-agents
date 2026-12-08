@@ -891,7 +891,8 @@ def status(roots, lane, parts, *, as_json=False):
 
 def _writer_verdict(probe):
     """The writer's pass in the probe's record for the CLI it proved, by the lane's own rule
-    (`probe.writer_verdict`, the table's `implement`; design/32 C12, al9c X1)."""
+    (`probe.writer_verdict`, of the writing type the pass is of, `implement` or `mend`;
+    design/32 C12, al9c X1, al19 M3)."""
     from apilane import probe as _probe
     if not isinstance(probe, dict):
         return None
