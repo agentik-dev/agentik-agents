@@ -125,6 +125,8 @@ SUMMARIES = {
     "api.console_limit_usd": "The spend limit set in the key's console, in US dollars, as you state it.",
     "api.proxy": "The proxy each agent's requests go through, if any.",
     "api.ca_file": "A certificate file each agent trusts beside the system's, if any.",
+    "api.check_wall_sec": "The most seconds of wall clock one check command of a writing job may run.",
+    "api.check_memory_mb": "The most resident memory, in MB, one check command of a writing job may use.",
     "route.log": "The file the router writes one line a request to: sizes and names, never content.",
     "backends.*.url": "Where this backend answers.",
     "backends.*.model": "The model this backend serves when a request names none.",
@@ -508,7 +510,7 @@ def read_backends(row, route, state):
 
 API_NOTE = "The file is edited by hand; no verb writes it, and a running fan-out keeps what it read."
 API_TYPES = {"enabled": "boolean", "proxy": "string", "ca_file": "path",
-             "write_repos": "list"}   # of absolute paths; the suite's type words
+             "write_repos": "list", "check_wall_sec": "integer", "check_memory_mb": "integer"}   # of absolute paths; the suite's type words
 
 
 def api_roots(roots=None):
