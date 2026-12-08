@@ -1,0 +1,520 @@
+#!/usr/bin/python3
+"""The API lane's check runner: one named command at a time, inside the sandbox, capped (row al21).
+
+`run(commands, ...)` runs a writing job's check commands in a helper's worktree and returns one
+record a command, `{argv, exit, seconds, cut, tail, log}`; the list stops at the first command
+that exits other than 0 or is cut. Every refusal is raised before anything runs, as
+`CheckError`: `check.command` (an empty argv, an argument that is no string, a relative
+`argv[0]` that holds a slash, a miss on the lane's `PATH`, a file that is no executable regular
+file, a command whose folder the wall cannot guard), `check.env` (a name that is not
+`[A-Za-z_][A-Za-z0-9_]*`, a value that is no string or holds a NUL) and `check.folder` (the
+check's folder is there at round 1, or is no real folder at a later round).
+
+The resolution, outside the sandbox: an absolute `argv[0]` is taken by its real path; a bare name
+is searched on the lane's own `PATH`, absolute entries only. The process is `nice -n 10` (by
+absolute path), then `wall.wrap(..., net="none")` of a lane-written argv with no `env` word: the
+launcher's interpreter with a fixed `-c` body that takes the variables as words, sets them, and
+`exec`s the resolved argv; where the `exec` fails the body prints one line and exits 127 (not
+found) or 126 (found, not runnable). Its `cwd` is the worktree, its `read` the job's `dirs` and the
+command's folder, its `write` the worktree and `<run>/check`, its standard input `/dev/null`, and
+the `Popen` gets `PATH` alone, never the lane's environment, so the sandbox's wrapper holds no
+secret. Inside, the variables are `PATH`, `HOME`, `TMPDIR`, `XDG_CACHE_HOME`, `GOCACHE`,
+`PYTHONPYCACHEPREFIX` (each a folder under `<run>/check`), `LANG=C.UTF-8`, then the caller's.
+
+The folders (the refuter's B1): `<run>/check` holds only what the check owns; the lane makes it
+and its folders once, mode 0700, at round 1 before the first command, and after that never makes,
+chmods or opens a path under it. The lane's logs are in `<run>/log/`, which no sandbox writes;
+each is written by a new name and one rename.
+
+The caps: past `wall_sec` on the monotonic clock the lane sends TERM to the command's process
+group, then KILL after the shard's grace (`cut` `wall`); a thread samples once a second the
+resident memory of the command's process tree (`/proc` on Linux, `ps` elsewhere) and ends it past
+`memory_mb` (`cut` `memory`), a sampled cap against an accident and no kernel limit; a caller's
+`stop` ends it (`cut` `stopped`). Every end, a command's own exit included, ends what is left of
+its process group. A process that leaves the group (`setsid`) is out of reach on macOS; on
+Linux the wrapper's end ends its whole process namespace.
+
+The output: stdout and stderr merged and read to their end, whatever the size. The first
+megabyte is kept for the log `<run>/log/round-<k>-<n>.log`, the last 16 KB or 200 lines, the
+smaller, for the record's `tail`, cut on a byte bound and decoded as UTF-8 with replacement.
+Both pass the lane's key scan (`classify.holds_secret`, with the key where the caller gives it)
+before either is written or returned; on a hit the record reads `cut` `leak`, with no tail and no
+log.
+"""
+
+import errno
+import os
+import pwd
+import re
+import select
+import signal
+import stat
+import subprocess
+import sys
+import threading
+import time
+
+CUTS = ("wall", "memory", "stopped", "leak")
+# The check's own folders under `<run>/check`, and the variable each is.
+FOLDERS = (("HOME", "home"), ("TMPDIR", "tmp"), ("XDG_CACHE_HOME", "cache"),
+           ("GOCACHE", "go-build"), ("PYTHONPYCACHEPREFIX", "pycache"))
+CHECK = "check"
+LOG = "log"
+LOG_CAP = 1 << 20
+TAIL_BYTES = 16 << 10
+TAIL_LINES = 200
+SAMPLE_SEC = 1.0
+NICE = next((p for p in ("/usr/bin/nice", "/bin/nice") if os.access(p, os.X_OK)), "/usr/bin/nice")
+NICENESS = "10"
+PS = next((p for p in ("/bin/ps", "/usr/bin/ps") if os.access(p, os.X_OK)), "/bin/ps")
+NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+LANG = "C.UTF-8"
+# The body the interpreter runs inside the sandbox, as `<python> -I -S -B -c BODY <n> <name>
+# <value>... <argv>...`: no `env` word, so a path holding `=` is a path (the refuter's N11).
+BODY = ("import os,sys\n"
+        "a=sys.argv[1:];n=int(a[0]);e={}\n"
+        "for i in range(n):e[a[1+2*i]]=a[2+2*i]\n"
+        "c=a[1+2*n:]\n"
+        "try:os.execve(c[0],c,e)\n"
+        "except OSError as x:\n"
+        " sys.stderr.write('check: %s: %s\\n'%(c[0],x.strerror or x));sys.stderr.flush()\n"
+        " os._exit(127 if x.errno in (2,20) else 126)\n")
+_READ = 1 << 16
+
+
+class CheckError(Exception):
+    """An error a user may see: `code` and `fields`; `str()` is the code."""
+
+    def __init__(self, code, **fields):
+        super().__init__(code)
+        self.code = code
+        self.fields = fields
+
+    def __str__(self):
+        return self.code
+
+
+# -- the plan, before anything runs ------------------------------------------------------------
+
+def lane_path(path=None):
+    """The lane's own `PATH`, its absolute entries alone, each once, in order."""
+    raw = os.environ.get("PATH", "") if path is None else path
+    out = []
+    for entry in raw.split(os.pathsep):
+        if entry and os.path.isabs(entry) and entry not in out:
+            out.append(entry)
+    return out
+
+
+def _shown(argv):
+    try:
+        return " ".join(str(a) for a in argv)
+    except TypeError:
+        return repr(argv)
+
+
+def _runnable(real):
+    try:
+        st = os.stat(real)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and os.access(real, os.X_OK)
+
+
+def resolve(argv, path, home):
+    """`argv` with its first word resolved, and the folder that joins `read`; `check.command`."""
+    if not isinstance(argv, (list, tuple)) or not argv:
+        raise CheckError("check.command", command=_shown(argv) if argv else "[]",
+                         why="an empty command")
+    for a in argv:
+        if not isinstance(a, str):
+            raise CheckError("check.command", command=_shown(argv),
+                             why="an argument that is no string")
+        if "\0" in a:
+            raise CheckError("check.command", command=_shown(argv),
+                             why="an argument that holds a NUL")
+    first = argv[0]
+    if not first:
+        raise CheckError("check.command", command=_shown(argv), why="an empty first word")
+    if os.path.isabs(first):
+        real = os.path.realpath(first)
+        if not _runnable(real):
+            raise CheckError("check.command", command=_shown(argv),
+                             why="not an executable regular file")
+    elif "/" in first:
+        raise CheckError("check.command", command=_shown(argv),
+                         why="a relative path; name an absolute path or a bare name")
+    else:
+        real = None
+        for entry in path:
+            cand = os.path.join(entry, first)
+            if _runnable(cand):
+                real = os.path.realpath(cand)
+                break
+        if real is None:
+            raise CheckError("check.command", command=_shown(argv),
+                             why="not found on the lane's PATH")
+    from apilane import wall
+    try:
+        folder = wall.check_dirs([os.path.dirname(real)], home=home)[0]
+    except wall.WallError as e:
+        raise CheckError("check.command", command=_shown(argv),
+                         why="its folder %s" % (e.fields.get("why") or e.code))
+    return [real] + list(argv[1:]), folder
+
+
+def pairs(env):
+    """The caller's variables as (name, value) pairs, in order; `check.env`."""
+    items = list(env.items()) if isinstance(env, dict) else list(env or ())
+    out = []
+    for item in items:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            raise CheckError("check.env", name=repr(item), why="not a name and a value")
+        name, value = item
+        if not isinstance(name, str) or not NAME.match(name):
+            raise CheckError("check.env", name=str(name), why="not a name [A-Za-z_][A-Za-z0-9_]*")
+        if not isinstance(value, str) or "\0" in value:
+            raise CheckError("check.env", name=name, why="a value that is no string or holds a NUL")
+        out.append((name, value))
+    return out
+
+
+def variables(check_dir, path, extra=()):
+    """The variables inside: PATH, the folders, LANG, then the caller's pairs."""
+    out = [("PATH", ":".join(path))]
+    out += [(name, os.path.join(check_dir, leaf)) for name, leaf in FOLDERS]
+    out.append(("LANG", LANG))
+    return out + list(extra)
+
+
+def _make_folders(check_dir):
+    """`<run>/check` and its folders, new, mode 0700; `check.folder` where it is there."""
+    try:
+        os.mkdir(check_dir, 0o700)
+    except FileExistsError:
+        raise CheckError("check.folder", path=check_dir, why="there before the first round")
+    except OSError as e:
+        raise CheckError("check.folder", path=check_dir, why=e.strerror or str(e))
+    os.chmod(check_dir, 0o700)
+    for _name, leaf in FOLDERS:
+        p = os.path.join(check_dir, leaf)
+        os.mkdir(p, 0o700)
+        os.chmod(p, 0o700)
+
+
+def _real_folder(path, why):
+    """`path` is a real folder of this account, read by `lstat`, never followed."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        raise CheckError("check.folder", path=path, why=why + ", and it is gone")
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        raise CheckError("check.folder", path=path, why=why + ", and it is no real folder")
+
+
+# -- one command ----------------------------------------------------------------------------------
+
+class _Sink:
+    """The output's first megabyte and last 16 KB, and its size."""
+
+    def __init__(self):
+        self.head = bytearray()
+        self.tail = bytearray()
+        self.size = 0
+
+    def add(self, data):
+        self.size += len(data)
+        room = LOG_CAP - len(self.head)
+        if room > 0:
+            self.head += data[:room]
+        self.tail += data
+        if len(self.tail) > TAIL_BYTES:
+            del self.tail[:len(self.tail) - TAIL_BYTES]
+
+
+def _drain(fd, sink, quit_):
+    """Read `fd` to its end; stop early only where `quit_` is set (a process outside the group
+    holds the pipe)."""
+    while not quit_.is_set():
+        try:
+            ready, _, _ = select.select([fd], [], [], 0.2)
+        except (OSError, ValueError):
+            return
+        if not ready:
+            continue
+        try:
+            data = os.read(fd, _READ)
+        except OSError:
+            return
+        if not data:
+            return
+        sink.add(data)
+
+
+def last_lines(data, n=TAIL_LINES):
+    """The last `n` lines of `data`, a final newline not counted as a line."""
+    end = len(data) - 1 if data.endswith(b"\n") else len(data)
+    pos = end
+    for _ in range(n):
+        pos = data.rfind(b"\n", 0, pos)
+        if pos < 0:
+            return bytes(data)
+    return bytes(data[pos + 1:])
+
+
+def tail_text(data):
+    """The record's tail: the last 16 KB or 200 lines, the smaller, decoded with replacement; a
+    character the byte cut split is dropped, not shown as a replacement."""
+    data = last_lines(bytes(data[-TAIL_BYTES:]))
+    if len(data) == TAIL_BYTES:
+        i = 0
+        while i < 3 and i < len(data) and 0x80 <= data[i] <= 0xBF:
+            i += 1
+        data = data[i:]
+    return data.decode("utf-8", "replace")
+
+
+def _group_alive(pg):
+    try:
+        os.killpg(pg, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return False   # macOS answers EPERM for a group of zombies alone
+    return True
+
+
+def end_group(pg, proc, grace):
+    """TERM to the group, then KILL after `grace` where any of it is left; reaps `proc`."""
+    try:
+        os.killpg(pg, signal.SIGTERM)
+    except OSError:
+        pass
+    end = time.monotonic() + grace
+    while time.monotonic() < end:
+        proc.poll()
+        if not _group_alive(pg):
+            break
+        time.sleep(0.05)
+    else:
+        try:
+            os.killpg(pg, signal.SIGKILL)
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        try:
+            os.kill(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        proc.wait()
+
+
+def _proc_tree_kb(root, pg):
+    """The resident memory, in KB, of `root`'s descendants and `pg`'s members, from `/proc`."""
+    page_kb = os.sysconf("SC_PAGE_SIZE") // 1024
+    rows = {}
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            with open("/proc/%s/stat" % name, "rb") as fh:
+                fields = fh.read().rsplit(b")", 1)[1].split()
+            with open("/proc/%s/statm" % name, "rb") as fh:
+                rss = int(fh.read().split()[1]) * page_kb
+        except (OSError, IndexError, ValueError):
+            continue
+        rows[int(name)] = (int(fields[1]), int(fields[2]), rss)
+    return _sum_tree(rows, root, pg)
+
+
+def _ps_tree_kb(root, pg):
+    """The same from `ps`, by its absolute path."""
+    try:
+        done = subprocess.run([PS, "-A", "-o", "pid=,ppid=,pgid=,rss="], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              env={"PATH": "/bin:/usr/bin", "LC_ALL": "C"}, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return 0
+    rows = {}
+    for line in done.stdout.decode("ascii", "replace").splitlines():
+        w = line.split()
+        if len(w) == 4 and all(x.isdigit() for x in w):
+            rows[int(w[0])] = (int(w[1]), int(w[2]), int(w[3]))
+    return _sum_tree(rows, root, pg)
+
+
+def _sum_tree(rows, root, pg):
+    """Sum the resident KB of `root`, its descendants and the members of group `pg`."""
+    kids = {}
+    for pid, (ppid, _g, _r) in rows.items():
+        kids.setdefault(ppid, []).append(pid)
+    seen, todo = set(), [root] + [p for p, (_pp, g, _r) in rows.items() if g == pg]
+    while todo:
+        p = todo.pop()
+        if p in seen:
+            continue
+        seen.add(p)
+        todo += kids.get(p, [])
+    return sum(rows[p][2] for p in seen if p in rows)
+
+
+def tree_kb(root, pg):
+    if sys.platform.startswith("linux") and os.path.isdir("/proc/self"):
+        return _proc_tree_kb(root, pg)
+    return _ps_tree_kb(root, pg)
+
+
+def _sample(proc, pg, limit_kb, over, done, every):
+    while not done.wait(every):
+        if proc.poll() is not None:
+            return
+        if tree_kb(proc.pid, pg) > limit_kb:
+            over.set()
+            return
+
+
+def read_regular(path, cap):
+    """The bytes of a regular file a sandbox may have written, at most `cap`, else None: opened
+    `O_NOFOLLOW|O_NONBLOCK`, so a link or a FIFO is never followed nor waited on, then `fstat`."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > cap:
+            return None
+        return os.read(fd, cap + 1)[:cap]
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _write_log(path, data):
+    """`data` to `path` by a new name and one rename, mode 0600; never through a link."""
+    tmp = "%s.tmp.%d.%d" % (path, os.getpid(), threading.get_ident())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        view = memoryview(bytes(data))
+        while view:
+            n = os.write(fd, view)
+            view = view[n:]
+    finally:
+        os.close(fd)
+    try:
+        os.replace(tmp, path)
+    except OSError:
+        os.unlink(tmp)
+        raise
+
+
+def _one(argv, *, cmd, worktree, log_path, wall_sec, memory_mb, key, stop, grace, sample_sec,
+         popen_env):
+    from apilane import classify
+    t0 = time.monotonic()
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, cwd=worktree, env=popen_env,
+                            start_new_session=True, close_fds=True)
+    pg = proc.pid
+    sink, quit_, done, over = _Sink(), threading.Event(), threading.Event(), threading.Event()
+    reader = threading.Thread(target=_drain, args=(proc.stdout.fileno(), sink, quit_), daemon=True)
+    sampler = threading.Thread(target=_sample, args=(proc, pg, int(memory_mb) * 1024, over, done,
+                                                     sample_sec), daemon=True)
+    reader.start()
+    sampler.start()
+    cut = None
+    deadline = t0 + float(wall_sec)
+    try:
+        while True:
+            try:
+                proc.wait(timeout=0.05)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+            if stop is not None and stop.is_set():
+                cut = "stopped"
+            elif over.is_set():
+                cut = "memory"
+            elif time.monotonic() >= deadline:
+                cut = "wall"
+            if cut:
+                break
+    finally:
+        # every end, the command's own exit included, ends what is left of its group
+        end_group(pg, proc, grace)
+        done.set()
+        reader.join(grace)
+        quit_.set()
+        reader.join()
+        sampler.join()
+        proc.stdout.close()
+    seconds = round(time.monotonic() - t0, 3)
+    rc = proc.returncode
+    if rc is not None and rc < 0:
+        rc = 128 - rc
+    head = bytes(sink.head)
+    tail = tail_text(sink.tail)
+    if classify.holds_secret(head.decode("utf-8", "replace"), key) \
+            or classify.holds_secret(tail, key):
+        return {"argv": argv, "exit": None, "seconds": seconds, "cut": "leak", "tail": None,
+                "log": None}
+    _write_log(log_path, head)
+    return {"argv": argv, "exit": None if cut else rc, "seconds": seconds, "cut": cut,
+            "tail": tail, "log": log_path}
+
+
+# -- the runner -----------------------------------------------------------------------------------
+
+def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round_no, key=None,
+        wrap=None, stop=None, home=None, path=None, grace_sec=None, sample_sec=SAMPLE_SEC,
+        python=None):
+    """Run `commands` in order in `worktree`, each inside the sandbox; the list of records."""
+    from apilane import probe, run as _run, wall
+    if wrap is None:
+        wrap = wall.wrap
+    if home is None:
+        home = pwd.getpwuid(os.getuid()).pw_dir
+    grace = _run.GRACE_SEC if grace_sec is None else grace_sec
+    for name, v in (("wall_sec", wall_sec), ("memory_mb", memory_mb), ("round_no", round_no)):
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not v > 0:
+            raise ValueError("check.run: %s is a number above 0, not %r" % (name, v))
+    entries = lane_path(path)
+    if not isinstance(commands, (list, tuple)) or not commands:
+        raise CheckError("check.command", command="[]", why="no command")
+    plan = [resolve(argv, entries, home) for argv in commands]
+    extra = pairs(env)
+    worktree = os.path.realpath(worktree)
+    run_dir = os.path.realpath(run_dir)
+    reads = wall.check_dirs(list(dirs or ()), home=home)
+    check_dir = os.path.join(run_dir, CHECK)
+    log_dir = os.path.join(run_dir, LOG)
+    _real_folder(worktree, "the worktree")
+    if int(round_no) == 1:
+        _make_folders(check_dir)
+    else:
+        _real_folder(check_dir, "the check's folder at round %d" % round_no)
+    os.makedirs(log_dir, mode=0o700, exist_ok=True)
+    _real_folder(log_dir, "the log folder")
+    words = []
+    for name, value in variables(check_dir, entries, extra):
+        words += [name, value]
+    py = python or probe._launch_python()
+    popen_env = {"PATH": ":".join(entries) or "/usr/bin:/bin"}
+    out = []
+    for n, (argv, folder) in enumerate(plan, 1):
+        inner = [py, "-I", "-S", "-B", "-c", BODY, str(len(words) // 2)] + words + argv
+        rd = list(reads) + ([folder] if folder not in reads else [])
+        cmd = [NICE, "-n", NICENESS] + list(wrap(inner, read=rd, write=[worktree, check_dir],
+                                                 net="none", home=home))
+        rec = _one(argv, cmd=cmd, worktree=worktree,
+                   log_path=os.path.join(log_dir, "round-%d-%d.log" % (int(round_no), n)),
+                   wall_sec=wall_sec, memory_mb=memory_mb, key=key, stop=stop, grace=grace,
+                   sample_sec=sample_sec, popen_env=popen_env)
+        out.append(rec)
+        if rec["cut"] or rec["exit"] != 0:
+            break
+    return out
