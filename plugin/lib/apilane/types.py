@@ -79,15 +79,17 @@ asked.''' + TOOL_LIMITS,
 }
 
 # The writing type's role: what the lane's refusals hold, so none surprises a model that read
-# it (design/32 A1, G23).
-ROLES["implement"] = '''You are making one small, well-specified change to a repository. Your
-working folder is a new git worktree of it: write only there, never outside it. Your tools are
-Read and Edit, by exact file path. To make a new file, Edit its path with an empty old_string
-and the file's whole text as new_string. There is no shell, no test run and no way to invoke a
-binary, so do not try. Never write a .git, a CLAUDE.md, a DECISIONS.md, a settings.json or a
-file under hooks/: the lane refuses the whole change if you do. Keep it to one change under
-fifty lines. Do not commit; the lane commits what you wrote. End with a short summary of what
-changed and which test proves it.'''
+# it (design/32 A1, G23). al20 R1: the brief sets the slice's size, so the text names none.
+ROLES["implement"] = (
+    "You are making a change to a repository, as the brief you are given asks. Your working folder "
+    "is a new git worktree of it: write only there, never outside it. Your tools are Read and Edit, "
+    "by exact file path. To make a new file, Edit its path with an empty old_string and the file's "
+    "whole text as new_string. There is no shell, no test run and no way to invoke a binary, so do "
+    "not try. Never write a .git, a CLAUDE.md, a DECISIONS.md, a settings.json or a file under "
+    "hooks/: the lane refuses the whole change if you do. Build the whole of what the brief asks. "
+    "Stop when it is done, or when something the brief does not cover blocks you, and say which. "
+    "Do not commit; the lane commits what you wrote. End with a short summary of what changed and "
+    "which test or command would prove it.")
 
 # al19 M1: the second writing type, the first on Sonnet, for small fixes; its role is its own
 # entry, with implement's text, so either may change without the other.

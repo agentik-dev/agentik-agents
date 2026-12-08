@@ -52,7 +52,7 @@ TEXTS = {
     "job.shape": "%s: the job's {field} is wrong: {why}. Nothing ran; %s gives the job form."
                  % (DOOR, '"agentik agents fanout --help"'),
     "job.id": "%s: the job's id {id} is not a letter or digit then at most 63 letters, digits or "
-              "dashes. Nothing ran." % DOOR,
+              "dashes{writers}. Nothing ran." % DOOR,
     "job.flag": "%s: {flag} is not a flag of the fan-out. Nothing ran; %s gives the job form."
                 % (DOOR, '"agentik agents fanout --help"'),
     "job.type": "%s: {type} is not a shard type; the types are review, explore, analyze, design, "
@@ -64,8 +64,11 @@ TEXTS = {
     # al9b: the writing type's refusals, each before anything is reserved
     "write.off": "%s: the writing type is off: {config} lists no repo under write_repos in its "
                  "api block. Nothing ran." % DOOR,
-    "write.shape": "%s: a writing job holds exactly one shard, of a writing type; this one holds "
-                   "{shards}. Nothing ran." % DOOR,
+    "write.shape": "%s: a writing job's shards are each of a writing type, implement or mend; this "
+                   "one also holds a reading type, {type}. Nothing ran; give the reading work a job "
+                   "of its own." % DOOR,
+    "write.branch": "%s: {branch} is not a name git takes for a branch. Nothing ran; give another "
+                    "id." % DOOR,
     "write.repo": "%s: {repo} is not a repo the writing type may write ({why}); api.write_repos "
                   "lists each by its top. Nothing ran." % DOOR,
     "write.from": "%s: {from} is not a local branch of {repo}. Nothing ran; name one in the "
@@ -269,9 +272,13 @@ def _texts(fields):
     return out
 
 
+# A field a sentence names only where a refusal gives it: missing, it reads as nothing (al20 R3).
+OPTIONAL = ("writers",)
+
+
 class _Fields(dict):
     def __missing__(self, key):
-        return "?"
+        return "" if key in OPTIONAL else "?"
 
 
 def say(code, **fields):

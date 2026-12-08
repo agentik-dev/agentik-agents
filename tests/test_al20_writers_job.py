@@ -184,8 +184,10 @@ class ShapeTest(unittest.TestCase):
                          "job.id")
         self.assertIsNone(code_of(J.from_obj, obj_of(("implement", "mend"), id="a" * 55))[0])
         self.assertIsNone(code_of(J.from_obj, obj_of(("implement",), id="a" * 56))[0])
-        self.assertIn("55", M.say("job.id", id="x", most=54, why=", as a job of several writers"))
-        self.assertIn("63", M.say("job.id", id="x", most=63, why=""))
+        code, fields = code_of(J.from_obj, obj_of(("implement", "mend"), id="a" * 56))
+        self.assertIn("at most 55 characters in all", M.say(code, **fields))
+        self.assertEqual(M.say("job.id", id="x"), "agentik agents: the job's id x is not a letter "
+                         "or digit then at most 63 letters, digits or dashes. Nothing ran.")
 
 
 # -- 3 to 6: a job of three writers -------------------------------------------------------------

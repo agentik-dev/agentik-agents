@@ -216,7 +216,8 @@ class TypeTest(unittest.TestCase):
         self.assertEqual(T.EFFORT["implement"], "high")
         role = T.ROLES["implement"]
         for words in ("working folder", "no shell", ".git", "CLAUDE.md", "DECISIONS.md",
-                      "settings.json", "hooks/", "fifty lines", "which test proves it",
+                      "settings.json", "hooks/", "Build the whole of what the brief asks",
+                      "which test or command would prove it",
                       "Read and Edit", "empty old_string", "new_string"):
             self.assertIn(words, role)
 
@@ -349,8 +350,9 @@ class JobRefusedTest(World):
         self.assertEqual(self.tree_of(self.repo), before)
 
     def test_shape(self):
-        with self.assertRaises(J.JobError) as cm:
-            J.from_obj(self.obj(shards=[{"type": "implement", "prompt": "p"}] * 2))
+        with self.assertRaises(J.JobError) as cm:   # al20 R2: several writers are one job
+            J.from_obj(self.obj(shards=[{"type": "explore", "prompt": "p"},
+                                        {"type": "implement", "prompt": "p"}]))
         self.assertEqual(cm.exception.code, "write.shape")
         with self.assertRaises(J.JobError) as cm:
             J.from_obj(self.obj(shards=[{"type": "implement", "prompt": "p"},

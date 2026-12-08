@@ -23,6 +23,7 @@ KEYS = ("schema", "id", "budget_usd", "dirs", "shards", "max_shard_usd", "jobs",
         "timeout_sec", "tag", "repo", "from")
 # The keys only a writing job holds (design/32 A4); `from` is `from_branch` on the Job.
 WRITE_KEYS = ("repo", "from")
+WRITERS_ID_MAX = 55     # al20 R3: a job of several writers names `<id>-NN` branches
 DEFAULT_FROM = "main"
 SHARD_KEYS = ("label", "type", "prompt", "fable")
 # The old fan-out's flags that the lane does not take, each refused by name.
@@ -155,8 +156,15 @@ def from_obj(obj, *, types=None):
         shards.append(Shard(label, kind, prompt, fable))
     repo = from_branch = None
     if any(writes(s.type) for s in shards):
-        if len(shards) != 1:
-            raise JobError("write.shape", shards=len(shards))
+        # al20 R2, R3: one or more shards, every one of a writing type; several writers name
+        # their branches `<id>-NN`, so the id leaves room for the suffix
+        readers = [s.type for s in shards if not writes(s.type)]
+        if readers:
+            raise JobError("write.shape", shards=len(shards), type=readers[0])
+        if len(shards) > 1 and len(jid) > WRITERS_ID_MAX:
+            raise JobError("job.id", id=jid, writers="; a job of several writers names its "
+                           "branches <id>-NN, so its id is at most %d characters in all"
+                           % WRITERS_ID_MAX)
         repo = obj.get("repo")
         if not isinstance(repo, str) or not repo:
             raise _shape("repo", "kind" if "repo" in obj else "missing")

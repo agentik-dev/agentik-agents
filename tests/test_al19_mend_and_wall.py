@@ -136,8 +136,8 @@ class MendTypeTest(unittest.TestCase):
         self.assertEqual(code_of(J.from_obj, job_obj([{"type": "mend", "prompt": "p"}])),
                          ("job.shape", {"field": "repo", "why": "missing"}))
         self.assertEqual(code_of(J.from_obj, job_obj([{"type": "mend", "prompt": "p"},
-                                                      {"type": "mend", "prompt": "q"}], repo="/x")),
-                         ("write.shape", {"shards": 2}))
+                                                      {"type": "review", "prompt": "q"}], repo="/x")),
+                         ("write.shape", {"shards": 2, "type": "review"}))   # al20 R2
         self.assertEqual(code_of(J.from_argv, ["--budget-usd", "1", "--profile", "mend", "p"]),
                          ("write.short", {"profile": "mend"}))
         j = J.from_obj(job_obj([{"type": "mend", "prompt": "p"}], repo="/x"))
