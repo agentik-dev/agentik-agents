@@ -1,0 +1,490 @@
+#!/usr/bin/python3
+"""Packet al20-writers-job: several writing shards in one job, each in its own worktree and branch
+(rulings 2 to 9), the role text with no size (1), the edit-gates list opened without following a
+link or blocking on a FIFO (10), and `fanout diff`'s check list, state and gate line (11).
+
+Run as `python3 tests/test_al20_writers_job.py [Class]`, or with `--pin OUT` to write the
+one-shard record this checkout makes (the golden `tests/al20-one-shard.json` was taken so at the
+pin). No test starts the real claude: every repo is a throwaway in a temp folder, every shard a
+stand-in, every run a record under a temp state root, every key made up, the wall a list's copy.
+Stdlib, 3.9.
+"""
+import io
+import json
+import os
+import signal
+import sys
+import threading
+import time
+import unittest
+from unittest import mock
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, HERE)
+# The commits a test makes are the same at every run: the golden holds their shas.
+os.environ.update(GIT_AUTHOR_DATE="2026-01-01T00:00:00Z", GIT_COMMITTER_DATE="2026-01-01T00:00:00Z")
+import test_al9b_implement as al9b  # noqa: E402  (its throwaway repo and its stand-ins)
+from apilane import cli as CLI  # noqa: E402
+from apilane import fanout as F  # noqa: E402
+from apilane import job as J  # noqa: E402
+from apilane import messages as M  # noqa: E402
+from apilane import run as RUN  # noqa: E402
+from apilane import runs as RUNS  # noqa: E402
+from apilane import types as T  # noqa: E402
+from apilane import write as W  # noqa: E402
+
+GOLDEN = os.path.join(HERE, "al20-one-shard.json")
+SESSION = "s-al20-made-up"
+ROLE = ("You are making a change to a repository, as the brief you are given asks. Your working "
+        "folder is a new git worktree of it: write only there, never outside it. Your tools are "
+        "Read and Edit, by exact file path. To make a new file, Edit its path with an empty "
+        "old_string and the file's whole text as new_string. There is no shell, no test run and "
+        "no way to invoke a binary, so do not try. Never write a .git, a CLAUDE.md, a "
+        "DECISIONS.md, a settings.json or a file under hooks/: the lane refuses the whole change "
+        "if you do. Build the whole of what the brief asks. Stop when it is done, or when "
+        "something the brief does not cover blocks you, and say which. Do not commit; the lane "
+        "commits what you wrote. End with a short summary of what changed and which test or "
+        "command would prove it.")
+
+
+def code_of(fn, *a, **k):
+    try:
+        fn(*a, **k)
+    except Exception as e:   # noqa: BLE001 -- the code is the answer
+        return getattr(e, "code", type(e).__name__), getattr(e, "fields", {})
+    return None, {}
+
+
+def obj_of(shards, **kw):
+    obj = {"schema": J.SCHEMA, "id": "w1", "budget_usd": 3.0, "repo": "/nowhere",
+           "shards": [{"label": "s%d" % n, "type": t, "prompt": "do it"}
+                      for n, t in enumerate(shards, 1)]}
+    obj.update(kw)
+    return obj
+
+
+def result_obj(res, session):
+    """The record `fanout` writes as fanout.json, as this checkout's CLI builds it."""
+    if hasattr(CLI, "result_obj"):
+        return CLI.result_obj(res, session)
+    obj = {"schema": "agentik.fanout/1", "id": res.id, "rc": res.rc, "session": session,
+           "spent_usd": res.spent_usd, "budget_usd": res.budget_usd,
+           "shards": [CLI._as_dict(s) for s in res.shards]}
+    if res.write is not None and obj["shards"]:
+        obj["shards"][0]["write"] = res.write   # the pin's form: one record, on the first shard
+    return obj
+
+
+class Writers(al9b.World):
+    """The World of al9b with a fan-out whose stand-in shards each know their own number."""
+
+    def job(self, id="w1", label="fix", repo=None, frm="main", shards=None, kinds=None):
+        if kinds:
+            shards = tuple(J.Shard("s%d" % n, k, "do it") for n, k in enumerate(kinds, 1))
+        return J.Job(id, 3.0, (), shards or (J.Shard(label, "implement", "make it so"),), None, 4,
+                     900, None, repo or self.repo, frm)
+
+    def fan(self, job, writes=None, state="ok", lane=None, after=None, **kw):
+        """`writes(worktree, n)` is shard n's work; `after(n)` runs once it is done."""
+        self.calls, self.trees = [], {}
+
+        def run_shard(shard, **k):
+            n = k["number"]
+            run = "%s-%02d" % (k["fanout"], n)
+            self.calls.append(("shard", n))
+            run_dir = os.path.join(self.roots.state, "runs", run)
+            os.makedirs(run_dir, exist_ok=True)
+            RUN._write_json(os.path.join(run_dir, "run.json"), {"id": run, "type": shard.type})
+            self.trees[n] = k["write"]["worktree"]
+            if writes:
+                writes(k["write"]["worktree"], n)
+            if after:
+                after(n)
+            return al9b.ShardResult(shard.label, shard.type, state, 0.01, False, None, None, "m")
+
+        def probe(c):
+            self.calls.append("probe")
+            return {"ok": True, "restricted": None}
+
+        self.events = []
+        args = dict(run_shard=run_shard, wrap=lambda a, **k: list(a), key=lambda: al9b.KEY,
+                    ensure_probe=probe, started=lambda pid: "s",
+                    emit=lambda e, **f: self.events.append((e, f)),
+                    check_dirs=lambda d, home: [os.path.realpath(x) for x in d])
+        args.update(kw)
+        return F.run(job, lane=lane or self.lane(), roots=self.roots, session="sess-1",
+                     claude="/bin/false", **args)
+
+    def writes_of(self, res):
+        """FanoutResult.write as a list, whichever form this checkout returns."""
+        return res.write if isinstance(res.write, list) else [res.write]
+
+    def branches(self):
+        return sorted(self.git("branch", "--list", "--format=%(refname:short)").split())
+
+
+def one_shard_record(world):
+    """Every thing a one-shard job makes and prints, its temp root read as `<root>`."""
+    job = world.job()
+
+    def writes(tree, _n):
+        al9b.put(os.path.join(tree, "new.txt"), "two\n")
+        al9b.put(os.path.join(tree, "src", "a.txt"), "changed\n")
+        al9b.put(os.path.join(tree, "Makefile"), "all:\n")
+        al9b.put(os.path.join(tree, "x.log"), "ignored\n")
+
+    plan = F.plan(job, lane=world.lane(), roots=world.roots,
+                  check_dirs=lambda d, home: list(d))
+    res = world.fan(job, writes=writes)
+    wrec = world.writes_of(res)[0]
+    with open(os.path.join(world.roots.state, "runs", "w1-01", "run.json")) as fh:
+        run_json = json.load(fh)
+    obj = result_obj(res, "sess-1")
+    rec = {"plan_text": M.plan(plan, world.lane()), "plan": plan, "write": wrec,
+           "run_json": run_json, "fanout_json": obj, "rc": res.rc,
+           "lines": [M.shard(s, wrec if n == 0 else None) for n, s in enumerate(res.shards)],
+           "commit": world.git("log", "-1", "--format=%H%n%B", "w1"),
+           "branches": world.branches(),
+           "worktrees": world.git("worktree", "list", "--porcelain"),
+           "events": [e for e, _f in world.events if e != "beat"]}
+    return json.loads(json.dumps(rec, sort_keys=True).replace(world.root, "<root>"))
+
+
+# -- 1: the role text ---------------------------------------------------------------------------
+
+class RoleTest(unittest.TestCase):
+    def test_each_writing_type_reads_the_ruling_and_names_no_size(self):
+        for kind in ("implement", "mend"):
+            with self.subTest(kind):
+                self.assertEqual(T.ROLES[kind], ROLE)
+                self.assertNotIn("fifty", T.ROLES[kind])
+                self.assertNotIn("small", T.ROLES[kind])
+
+
+# -- 2, 3: the job's shape and its id -----------------------------------------------------------
+
+class ShapeTest(unittest.TestCase):
+    def test_a_reader_and_a_writer_are_refused(self):
+        for kinds in (("review", "implement"), ("mend", "explore")):
+            with self.subTest(kinds):
+                code, _f = code_of(J.from_obj, obj_of(kinds))
+                self.assertEqual(code, "write.shape")
+        text = M.say("write.shape", shards=2, type="review")
+        self.assertIn("review", text)
+        self.assertNotIn("exactly one", text)
+
+    def test_several_writers_and_two_writing_types_are_allowed(self):
+        job = J.from_obj(obj_of(("implement", "mend", "implement")))
+        self.assertEqual([s.type for s in job.shards], ["implement", "mend", "implement"])
+        self.assertEqual(job.repo, "/nowhere")
+
+    def test_an_id_of_56_with_two_writers_is_refused_55_is_not(self):
+        self.assertEqual(code_of(J.from_obj, obj_of(("implement", "mend"), id="a" * 56))[0],
+                         "job.id")
+        self.assertIsNone(code_of(J.from_obj, obj_of(("implement", "mend"), id="a" * 55))[0])
+        self.assertIsNone(code_of(J.from_obj, obj_of(("implement",), id="a" * 56))[0])
+        self.assertIn("55", M.say("job.id", id="x", most=54, why=", as a job of several writers"))
+        self.assertIn("63", M.say("job.id", id="x", most=63, why=""))
+
+
+# -- 3 to 6: a job of three writers -------------------------------------------------------------
+
+class ThreeWritersTest(Writers):
+    def test_three_worktrees_three_branches_three_commits_three_lines(self):
+        def writes(tree, n):
+            al9b.put(os.path.join(tree, "f%d.txt" % n), "shard %d\n" % n)
+        res = self.fan(self.job(kinds=("implement", "mend", "implement")), writes=writes)
+        ws = self.writes_of(res)
+        self.assertEqual(res.rc, 0, ws)
+        self.assertEqual(len(ws), 3)
+        top = os.path.join(self.repo, ".claude", "worktrees")
+        for n, w in enumerate(ws, 1):
+            name = "w1-%02d" % n
+            self.assertEqual((w["commit"], w["branch"], w["worktree"], w["paths"]),
+                             ("ok", name, os.path.join(top, name), ["f%d.txt" % n]))
+            self.assertEqual(self.git("log", "-1", "--format=%B", name),
+                             "%s: s%d\n\napi lane %s, run %s, state ok"
+                             % (name, n, ("implement", "mend", "implement")[n - 1], name))
+            self.assertEqual(self.git("rev-parse", name + "~1"), w["from_sha"])
+        self.assertEqual(self.branches(), ["main", "w1-01", "w1-02", "w1-03"])
+        lines = [M.shard(s, w) for s, w in zip(res.shards, ws)]
+        self.assertEqual(len(lines), 3)
+        for n, line in enumerate(lines, 1):
+            self.assertIn("branch w1-%02d at " % n, line)
+        obj = result_obj(res, "sess-1")
+        self.assertEqual([s["write"]["branch"] for s in obj["shards"]], ["w1-01", "w1-02", "w1-03"])
+        for n in (1, 2, 3):   # each shard's run.json names its own worktree (runs.left reads it)
+            with open(os.path.join(self.roots.state, "runs", "w1-%02d" % n, "run.json")) as fh:
+                self.assertEqual(json.load(fh)["worktree"], os.path.join(top, "w1-%02d" % n))
+
+    def test_the_plan_names_each_and_the_dry_run_prints_each(self):
+        p = F.plan(self.job(kinds=("implement", "mend")), lane=self.lane(), roots=self.roots,
+                   check_dirs=lambda d, home: list(d))
+        self.assertEqual([w["branch"] for w in p["write"]], ["w1-01", "w1-02"])
+        text = M.plan(p, self.lane())
+        for name in ("w1-01", "w1-02"):
+            self.assertIn("branch %s from main at" % name, text)
+        self.assertEqual(self.branches(), ["main"])     # the plan makes nothing
+
+    def test_the_second_shards_path_taken_refuses_the_whole_plan(self):
+        os.makedirs(os.path.join(self.repo, ".claude", "worktrees", "w1-02"))
+        code, fields = code_of(self.fan, self.job(kinds=("implement", "implement", "mend")))
+        self.assertEqual(code, "write.taken")
+        self.assertIn("w1-02", fields["path"])
+        self.assertEqual(self.calls, [])                 # no probe, no shard
+        self.assertEqual(self.branches(), ["main"])      # nothing reserved
+
+    def test_the_second_shards_branch_taken_refuses_the_whole_plan(self):
+        self.git("branch", "w1-02", "main")
+        code, fields = code_of(F.plan, self.job(kinds=("implement", "implement")),
+                               lane=self.lane(), roots=self.roots)
+        self.assertEqual((code, fields.get("path")), ("write.taken", "branch w1-02"))
+
+    def test_an_id_of_56_with_two_writers_is_refused_at_the_plan(self):
+        code, _f = code_of(F.plan, self.job(id="a" * 56, kinds=("implement", "implement")),
+                           lane=self.lane(), roots=self.roots)
+        self.assertEqual(code, "job.id")
+
+    def test_a_worktree_that_cannot_be_made_skips_that_shard_alone(self):
+        blocker = os.path.join(self.repo, ".claude", "worktrees", "w1-02")
+
+        def probe(c):     # after the plan, before the reservation: the path is taken under it
+            al9b.put(blocker, "a file where the worktree goes\n")
+            return {"ok": True, "restricted": None}
+
+        res = self.fan(self.job(kinds=("implement", "implement", "implement")),
+                       writes=lambda tree, n: al9b.put(os.path.join(tree, "f.txt"), "%d\n" % n),
+                       ensure_probe=probe)
+        ws = self.writes_of(res)
+        self.assertEqual(res.rc, 1)
+        self.assertEqual([r.state for r in res.shards], ["ok", "skipped", "ok"])
+        self.assertEqual(res.shards[1].reason, "worktree")
+        self.assertEqual([w["commit"] for w in ws], ["ok", "none", "ok"])
+        self.assertTrue(ws[1]["error"].startswith("worktree:"), ws[1])
+        self.assertTrue(ws[1].get("branch_left"), ws[1])     # its branch stays, at the base
+        self.assertEqual(self.git("rev-parse", "w1-02"), ws[1]["from_sha"])
+        self.assertIn("branch w1-02 left at", M.shard(res.shards[1], ws[1]))
+        self.assertAlmostEqual(res.spent_usd, 0.02)          # its grant was freed
+        self.assertEqual(sorted(n for c, n in self.calls if c == "shard"), [1, 3])
+
+    def test_one_shard_that_writes_a_gated_file_is_refused_alone(self):
+        def writes(tree, n):
+            al9b.put(os.path.join(tree, "CLAUDE.md" if n == 2 else "f.txt"), "x\n")
+        res = self.fan(self.job(kinds=("implement", "mend", "implement")), writes=writes)
+        ws = self.writes_of(res)
+        self.assertEqual([w["commit"] for w in ws], ["ok", "refused:gated", "ok"])
+        self.assertEqual(ws[1]["refused"], ["CLAUDE.md"])
+        self.assertEqual(res.rc, 1)
+
+    def test_a_reader_and_a_writer_are_refused_at_the_plan(self):
+        code, _f = code_of(F.plan, self.job(kinds=("implement", "review")), lane=self.lane(),
+                           roots=self.roots)
+        self.assertEqual(code, "write.shape")
+
+    def test_each_settle_runs_on_its_shards_thread_under_the_jobs_one_lock(self):
+        seen = []
+
+        def settle(w, **kw):
+            seen.append((threading.current_thread().name, kw.get("lock")))
+            return W.settle(w, **kw)
+        res = self.fan(self.job(kinds=("implement", "implement")), settle_write=settle,
+                       writes=lambda tree, n: al9b.put(os.path.join(tree, "f.txt"), "x\n"))
+        self.assertEqual(res.rc, 0)
+        self.assertEqual(sorted(t for t, _l in seen), ["shard-w1-01", "shard-w1-02"])
+        locks = {id(lock) for _t, lock in seen}
+        self.assertEqual(len(locks), 1)
+        self.assertIsNotNone(seen[0][1])
+        self.assertEqual(sorted(f["run"] for e, f in self.events if e == "write.end"),
+                         ["w1-01", "w1-02"])
+
+    def test_a_stop_during_three_writers_leaves_three_settled_records(self):
+        started = threading.Barrier(3, timeout=10)
+
+        def writes(tree, n):
+            al9b.put(os.path.join(tree, "f.txt"), "%d\n" % n)
+            started.wait()
+            if n == 3:
+                os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(1.0)
+
+        res = self.fan(self.job(kinds=("implement", "mend", "implement")), writes=writes)
+        ws = self.writes_of(res)
+        self.assertEqual(res.rc, 1)
+        self.assertEqual([r.reason for r in res.shards], ["signal:SIGTERM"] * 3)
+        self.assertEqual([w["commit"] for w in ws], ["ok", "ok", "ok"])
+        for n, w in enumerate(ws, 1):
+            self.assertTrue(self.git("log", "-1", "--format=%B", w["branch"])
+                            .endswith("state failed"), w)
+
+    def test_the_probe_is_asked_for_each_writing_type(self):
+        asked = []
+
+        def ensure(**kw):
+            asked.append(kw.get("writer_type").name if kw.get("writer") else None)
+            return {"ok": True, "restricted": None}
+        from apilane import probe as P
+        with mock.patch.object(P, "ensure", ensure):
+            self.fan(self.job(kinds=("implement", "mend", "implement")), ensure_probe=None)
+        self.assertEqual(asked, ["implement", "mend"])
+        self.assertEqual(F.writer_types(self.job(kinds=("mend", "implement", "mend"))),
+                         ["mend", "implement"])
+
+
+# -- 6: a lost job of several -------------------------------------------------------------------
+
+class LostTest(Writers):
+    def test_fanout_status_reads_each_worktree_with_its_two_lines(self):
+        ws = W.plan(self.job(kinds=("implement", "mend")), self.lane(), self.roots)
+        self.assertIsInstance(ws, list)
+        for n, w in enumerate(ws, 1):
+            self.assertIsNone(W.make(w))
+            al9b.put(os.path.join(w["worktree"], "f%d.txt" % n), "x\n")
+            run_dir = os.path.join(self.roots.state, "runs", w["branch"])
+            os.makedirs(run_dir)
+            RUN._write_json(os.path.join(run_dir, "run.json"),
+                            dict(w, id=w["branch"], type="implement"))
+        d = os.path.join(self.roots.state, "fanouts", "w1")
+        os.makedirs(d)
+        with open(os.path.join(d, "start.json"), "w") as fh:
+            json.dump({"schema": RUNS.START_SCHEMA, "id": "w1", "pid": 999999, "session": SESSION,
+                       "pid_started": "t", "budget_usd": 3.0}, fh)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": SESSION}):
+            CLI.main(["fanout", "status", "w1"], roots=self.roots, stdout=out, stderr=err)
+        text = out.getvalue() + err.getvalue()
+        for n, w in enumerate(ws, 1):
+            self.assertIn("worktree left: %s; changed: f%d.txt" % (w["worktree"], n), text)
+            self.assertIn("commit", text)
+            self.assertIn("worktree remove --force %s" % w["worktree"], text)
+        left = sorted(x["run"] for x in RUNS.left(self.roots, home=self.home))
+        self.assertEqual(left, ["w1-01", "w1-02"])
+
+
+# -- 9: one shard is as it was -------------------------------------------------------------------
+
+class OneShardPinTest(Writers):
+    def test_the_one_shard_record_is_byte_equal_to_the_pins_but_the_role(self):
+        with open(GOLDEN) as fh:
+            pin = json.load(fh)
+        now = one_shard_record(self)
+        self.assertEqual(json.dumps(now, sort_keys=True, indent=1),
+                         json.dumps(pin, sort_keys=True, indent=1))
+
+
+# -- 10: a FIFO at .claude/edit-gates -----------------------------------------------------------
+
+class FifoTest(Writers):
+    def returns(self, fn, *a, **k):
+        box = []
+        t = threading.Thread(target=lambda: box.append(fn(*a, **k)), daemon=True)
+        t.start()
+        t.join(10)
+        self.assertFalse(t.is_alive(), "%s hung on the FIFO" % fn.__name__)
+        return box[0]
+
+    def test_neither_settle_nor_lost_hangs(self):
+        w = self.worktree()
+        al9b.put(os.path.join(w["worktree"], "f.txt"), "x\n")
+        os.makedirs(os.path.join(w["worktree"], ".claude"))
+        fifo = os.path.join(w["worktree"], ".claude", "edit-gates")
+        os.mkfifo(fifo)
+        rec = self.returns(W.lost, dict(w), home=self.home)
+        self.assertTrue(rec["refused"])          # a FIFO is no file the lane commits
+        rec = self.returns(self.settle, dict(w))
+        self.assertEqual(rec["commit"], "refused:kind", rec)
+
+    def test_a_link_reads_as_no_list(self):
+        w = self.worktree()
+        real = al9b.put(os.path.join(self.root, "list"), "f.txt\n")
+        os.makedirs(os.path.join(w["worktree"], ".claude"))
+        os.symlink(real, os.path.join(w["worktree"], ".claude", "edit-gates"))
+        self.assertEqual(W._gate_lines(os.path.join(w["worktree"], ".claude", "edit-gates"),
+                                       follow=False), [])
+        self.assertEqual(W._gate_lines(real), ["f.txt"])
+
+
+# -- 11: fanout diff and the README -------------------------------------------------------------
+
+class DiffTest(Writers):
+    def plant(self, fid, shards):
+        d = os.path.join(self.roots.state, "fanouts", fid)
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "start.json"), "w") as fh:
+            json.dump({"schema": RUNS.START_SCHEMA, "id": fid, "pid": 999999, "session": SESSION,
+                       "pid_started": "t", "budget_usd": 3.0}, fh)
+        with open(os.path.join(d, "fanout.json"), "w") as fh:
+            json.dump({"schema": "agentik.fanout/1", "id": fid, "rc": 0, "session": SESSION,
+                       "spent_usd": 0.1, "budget_usd": 3.0, "shards": shards}, fh)
+
+    def cli(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": SESSION}):
+            rc = CLI.main(["fanout", "diff"] + list(argv), roots=self.roots, stdout=out,
+                          stderr=err)
+        return rc, out.getvalue(), err.getvalue()
+
+    def written(self, state="ok"):
+        def writes(tree, _n):
+            for rel in ("GNUmakefile", "sub/makefile", ".gitattributes", "tests/test_x.py"):
+                al9b.put(os.path.join(tree, rel), "x\n")
+        res = self.fan(self.job(), writes=writes, state=state)
+        w = self.writes_of(res)[0]
+        self.assertEqual(w["commit"], "ok", w)
+        self.plant("w1", [{"label": "fix", "type": "implement", "state": state, "write": w}])
+        return w
+
+    def test_the_check_list_is_the_lanes_own_too(self):
+        self.written()
+        rc, out, err = self.cli("w1", "--json")
+        self.assertEqual(rc, 0, err)
+        s = json.loads(out)["shards"][0]
+        self.assertEqual(s["inspect_before_check"], [".gitattributes", "GNUmakefile", "sub/makefile"])
+        self.assertEqual((s["state"], s["commit"]), ("ok", "ok"))
+
+    def test_a_shard_not_ok_is_not_shown_as_ready(self):
+        w = self.written(state="timeout")
+        rc, out, err = self.cli("w1")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("state timeout, commit ok", out)
+        self.assertNotIn("gate: agentik session gate run", out)
+        rc, out, err = self.cli("w1", "--json")
+        s = json.loads(out)["shards"][0]
+        self.assertEqual((s["state"], s["ready"], s["gate"]), ("timeout", False, None))
+        self.assertTrue(w["worktree"])
+
+    def test_an_ok_shard_is_ready(self):
+        w = self.written()
+        rc, out, _err = self.cli("w1")
+        self.assertIn("state ok, commit ok", out)
+        self.assertIn("gate: agentik session gate run %s --check\n" % w["worktree"], out)
+
+
+class ReadmeAndLinesTest(unittest.TestCase):
+    def test_the_readme_names_mend_fanout_diff_and_a_worktree_a_shard(self):
+        with open(os.path.join(os.path.dirname(HERE), "README.md")) as fh:
+            text = fh.read()
+        self.assertIn("`mend`", text)
+        self.assertIn("fanout diff", text)
+        self.assertIn("one new worktree a shard", text)
+        self.assertNotIn("One type writes", text)
+
+    def test_the_session_line_and_the_help_say_one_worktree_a_shard(self):
+        self.assertIn("one new worktree a shard", M.say("hook.write"))
+        self.assertIn("one new worktree a shard", M.say("fanout.help").replace("\n", " "))
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--pin"]:
+        case = Writers("run")
+        case.run = lambda: None
+        case.setUp()
+        try:
+            rec = one_shard_record(case)
+        finally:
+            case.doCleanups()
+        with open(sys.argv[2], "w") as fh:
+            json.dump(rec, fh, sort_keys=True, indent=1)
+            fh.write("\n")
+        sys.exit(0)
+    unittest.main(verbosity=1)
