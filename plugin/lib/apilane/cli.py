@@ -69,9 +69,10 @@ class Parts:
 
 
 class Shut:
-    """stdout where fd 1 was closed at start (`>&-`), which Python leaves None: each write goes
-    nowhere, so a verb ends with its own code, and `--help` goes to stderr, where Python sends
-    a help while `sys.stdout` is None (packet ab1-brokenpipe R1, its F1)."""
+    """stdout where fd 1 was closed at start (`>&-`), which Python leaves None, and stderr where
+    fd 2 was (`2>&-`, al19 S2): each write goes nowhere, so a verb ends with its own code, and
+    `--help` goes to stderr, where Python sends a help while `sys.stdout` is None (packet
+    ab1-brokenpipe R1, its F1)."""
 
     def write(self, text):
         return len(text)
@@ -107,12 +108,18 @@ def main(argv, *, roots=None, parts=None, stdin=None, stdout=None, stderr=None, 
     stdin = sys.stdin if stdin is None else stdin
     raw_stdout = sys.stdout if stdout is None else stdout
     stdout = Shut() if raw_stdout is None else raw_stdout
-    stderr = sys.stderr if stderr is None else stderr
+    raw_stderr = sys.stderr if stderr is None else stderr
+    # al19 S2 (n117): fd 2 closed at start (`2>&-`) leaves `sys.stderr` None, and a stream may go
+    # later: each line is then dropped and the verb ends with its own code, no traceback
+    stderr = Shut() if raw_stderr is None else raw_stderr
     from apilane import config, messages, paths
 
     def err(text):
-        stderr.write(text + "\n")
-        stderr.flush()
+        try:
+            stderr.write(text + "\n")
+            stderr.flush()
+        except (OSError, ValueError):
+            pass
 
     def _refuse_usage(label="usage", thing="agentik agents", state="invalid arguments",
                       why="", fix="agentik agents fanout --help"):
@@ -125,11 +132,13 @@ def main(argv, *, roots=None, parts=None, stdin=None, stdout=None, stderr=None, 
         try:
             flags, rest = agents_cli.parse_flags(list(argv))
         except ValueError as exc:
-            t_err = agents_cli.make_term(out=None if isinstance(stdout, Shut) else stdout, err=stderr)
+            t_err = agents_cli.make_term(out=None if isinstance(stdout, Shut) else stdout,
+                                         err=None if isinstance(stderr, Shut) else stderr)
             agents_cli.refuse(t_err, label="surface", thing="--plain and --json", state="cannot be combined",
                               why=str(exc), fix="agentik agents fanout status --json")
             return 2
-        t = agents_cli.make_term(flags, out=None if isinstance(stdout, Shut) else stdout, err=stderr)
+        t = agents_cli.make_term(flags, out=None if isinstance(stdout, Shut) else stdout,
+                                 err=None if isinstance(stderr, Shut) else stderr)
         argv = list(rest) + (["--json"] if flags.get("json_mode") else [])
     else:
         t = None
@@ -428,7 +437,8 @@ def detach_run(job, roots, stdout, err, as_json, child=None, started=None, notes
     its start.json holds its pid (0), it is gone (1 reserved, else its own exit), or 120 s (124).
     It records its child's pid and start time in child.json, and removes only the folder it made
     while that holds no start.json (R1-F2, F4). Its --json line carries `notes`, the plan's notices
-    (review 1 F4); the child, run with --yes, prints them to its log and marks the month's."""
+    (review 1 F4); the child, run with --yes, prints them to its log and marks the month's. It
+    carries `start_path` too, the absolute path of the run's start.json (al19 S1, n64)."""
     from apilane import messages, proc, runs
     budget = _raised_usd(job)
     path, made = runs.make(roots, job.id)
@@ -466,7 +476,9 @@ def detach_run(job, roots, stdout, err, as_json, child=None, started=None, notes
             if as_json:
                 stdout.write(json.dumps({"schema": "agentik.fanout/1", "id": job.id, "pid": kid.pid,
                                          "session": start.get("session"), "tag": getattr(job, "tag", None),
-                                         "budget_usd": budget, **(notes or {})}) + "\n")
+                                         "budget_usd": budget,
+                                         "start_path": os.path.abspath(os.path.join(path, "start.json")),
+                                         **(notes or {})}) + "\n")
             else:
                 stdout.write(job.id + "\n")
             stdout.flush()
