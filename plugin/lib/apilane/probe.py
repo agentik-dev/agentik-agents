@@ -158,14 +158,25 @@ def _writer_type(wtype):
     return wtype
 
 
+def _recorded_type(rec):
+    """The writing type the record's writer's pass is of, where the table holds it as one (al19
+    M3: `implement` or `mend`); else the table's `implement`."""
+    from apilane import types as _types
+    w = rec.get("writer") if isinstance(rec, dict) else None
+    name = w.get("type") if isinstance(w, dict) else None
+    t = _types.TYPES.get(name) if isinstance(name, str) else None
+    return t if getattr(t, "writes", False) else _types.TYPES.get("implement")
+
+
 def writer_verdict(rec, version, wtype=_DEFAULT):
     """The writer's pass in the record, by the one rule `passed(..., writer=True)` keeps: True
-    where it passes for this version and this type (by default the table's `implement`),
+    where it passes for this version and this type (by default the writing type the record's
+    pass is of, `implement` or `mend`, else the table's `implement`; al19 M3),
     counted from its checks (each of WRITER_CHECKS once, each true but `restricted`, the type's
     name and tools its own, `ok` true); else, for a record of this version, type, tools and set
     of checks, the name of its first check but `restricted` that failed; else None, a pass owed
     (al9c X1)."""
-    wtype = _writer_type(wtype)
+    wtype = _recorded_type(rec) if wtype is _DEFAULT else wtype
     w = rec.get("writer") if isinstance(rec, dict) else None
     if wtype is None or not isinstance(w, dict):
         return None

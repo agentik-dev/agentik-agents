@@ -2,12 +2,14 @@
 
     fanout JOB | <the short form> [--dry-run] [--yes] [--detach] [--json]
     fanout wait [ID] [--timeout SEC] [--json] | fanout status [ID | --all] [--json] | fanout stop [ID]
+    fanout diff [ID] [--json]
     api status [--json] | api probe | api key set [--recipient R] | api key remove
 
 and three the dispatcher alone calls: `unwalled` (exit 2 with one line where the file says on or
 is refused, 0 in silence where it says off), `help-lines` and `doctor-block` (printed only while
 the file says on). Off, every verb prints one line on stderr and exits 2; where no wall is proved
-every verb refuses with the platform's line. `wait`, `status` and `stop` (packet al7) are answered
+every verb refuses with the platform's line. `wait`, `status`, `stop` (packet al7) and `diff` (al19
+D1) are answered
 before the file is read, since they spend and start nothing. Every other row is reached through one `parts`
 object, imported here when none is handed in.
 """
@@ -39,7 +41,7 @@ SESSION = re.compile(r"[A-Za-z0-9-]{1,128}\Z")
 SESSION_ENV = ("CLAUDE_CODE_SESSION_ID", "AGENTIK_PARENT_SID", "ANTIGRAVITY_CONVERSATION_ID")
 VERB_FLAGS = ("--dry-run", "--yes", "--json")
 DETACH = "--detach"
-RUN_VERBS = ("wait", "status", "stop")
+RUN_VERBS = ("wait", "status", "stop", "diff")
 RUNS_SCHEMA = "agentik.agents.fanout/1"
 PARTS = {
     "parse": ("job", "parse"), "plan": ("fanout", "plan"), "run": ("fanout", "run"),
@@ -67,9 +69,10 @@ class Parts:
 
 
 class Shut:
-    """stdout where fd 1 was closed at start (`>&-`), which Python leaves None: each write goes
-    nowhere, so a verb ends with its own code, and `--help` goes to stderr, where Python sends
-    a help while `sys.stdout` is None (packet ab1-brokenpipe R1, its F1)."""
+    """stdout where fd 1 was closed at start (`>&-`), which Python leaves None, and stderr where
+    fd 2 was (`2>&-`, al19 S2): each write goes nowhere, so a verb ends with its own code, and
+    `--help` goes to stderr, where Python sends a help while `sys.stdout` is None (packet
+    ab1-brokenpipe R1, its F1)."""
 
     def write(self, text):
         return len(text)
@@ -105,12 +108,18 @@ def main(argv, *, roots=None, parts=None, stdin=None, stdout=None, stderr=None, 
     stdin = sys.stdin if stdin is None else stdin
     raw_stdout = sys.stdout if stdout is None else stdout
     stdout = Shut() if raw_stdout is None else raw_stdout
-    stderr = sys.stderr if stderr is None else stderr
+    raw_stderr = sys.stderr if stderr is None else stderr
+    # al19 S2 (n117): fd 2 closed at start (`2>&-`) leaves `sys.stderr` None, and a stream may go
+    # later: each line is then dropped and the verb ends with its own code, no traceback
+    stderr = Shut() if raw_stderr is None else raw_stderr
     from apilane import config, messages, paths
 
     def err(text):
-        stderr.write(text + "\n")
-        stderr.flush()
+        try:
+            stderr.write(text + "\n")
+            stderr.flush()
+        except (OSError, ValueError):
+            pass
 
     def _refuse_usage(label="usage", thing="agentik agents", state="invalid arguments",
                       why="", fix="agentik agents fanout --help"):
@@ -123,11 +132,13 @@ def main(argv, *, roots=None, parts=None, stdin=None, stdout=None, stderr=None, 
         try:
             flags, rest = agents_cli.parse_flags(list(argv))
         except ValueError as exc:
-            t_err = agents_cli.make_term(out=None if isinstance(stdout, Shut) else stdout, err=stderr)
+            t_err = agents_cli.make_term(out=None if isinstance(stdout, Shut) else stdout,
+                                         err=None if isinstance(stderr, Shut) else stderr)
             agents_cli.refuse(t_err, label="surface", thing="--plain and --json", state="cannot be combined",
                               why=str(exc), fix="agentik agents fanout status --json")
             return 2
-        t = agents_cli.make_term(flags, out=None if isinstance(stdout, Shut) else stdout, err=stderr)
+        t = agents_cli.make_term(flags, out=None if isinstance(stdout, Shut) else stdout,
+                                 err=None if isinstance(stderr, Shut) else stderr)
         argv = list(rest) + (["--json"] if flags.get("json_mode") else [])
     else:
         t = None
@@ -426,7 +437,8 @@ def detach_run(job, roots, stdout, err, as_json, child=None, started=None, notes
     its start.json holds its pid (0), it is gone (1 reserved, else its own exit), or 120 s (124).
     It records its child's pid and start time in child.json, and removes only the folder it made
     while that holds no start.json (R1-F2, F4). Its --json line carries `notes`, the plan's notices
-    (review 1 F4); the child, run with --yes, prints them to its log and marks the month's."""
+    (review 1 F4); the child, run with --yes, prints them to its log and marks the month's. It
+    carries `start_path` too, the absolute path of the run's start.json (al19 S1, n64)."""
     from apilane import messages, proc, runs
     budget = _raised_usd(job)
     path, made = runs.make(roots, job.id)
@@ -464,7 +476,9 @@ def detach_run(job, roots, stdout, err, as_json, child=None, started=None, notes
             if as_json:
                 stdout.write(json.dumps({"schema": "agentik.fanout/1", "id": job.id, "pid": kid.pid,
                                          "session": start.get("session"), "tag": getattr(job, "tag", None),
-                                         "budget_usd": budget, **(notes or {})}) + "\n")
+                                         "budget_usd": budget,
+                                         "start_path": os.path.abspath(os.path.join(path, "start.json")),
+                                         **(notes or {})}) + "\n")
             else:
                 stdout.write(job.id + "\n")
             stdout.flush()
@@ -580,7 +594,8 @@ def _write_lost_lines(found):
 
 
 def run_verbs(picked, roots, parts, stdout, err):
-    """`fanout wait`, `status` and `stop` (R3 to R5), answered whatever the lane's file says."""
+    """`fanout wait`, `status`, `stop` (R3 to R5) and `diff` (al19 D1), answered whatever the
+    lane's file says."""
     from apilane import messages, runs
     verb, args, as_json = picked
     word, timeout, every = None, float(runs.WAIT_SEC), False
@@ -610,6 +625,8 @@ def run_verbs(picked, roots, parts, stdout, err):
     if verb == "status" and every and word is not None:
         raise Usage()
     session = session_id()
+    if verb == "diff":
+        return show_diff(roots, word, session, as_json, stdout, err)
     try:
         if verb == "status":
             rows = runs.status(roots, word, every_run=every, session=session, alive=parts.alive)
@@ -641,6 +658,32 @@ def run_verbs(picked, roots, parts, stdout, err):
             err(text)
         return 124 if e.code == "run.starting" else 2
     return show(verb, res, as_json, timeout, stdout, err)
+
+
+def show_diff(roots, word, session, as_json, stdout, err):
+    """`fanout diff` (al19 D1): 0 with each writing shard's diff, 1 where a shard's commit is not
+    ok, 2 where no run or no writing shard is named or git cannot diff."""
+    from apilane import messages, runs
+    try:
+        fid, shards = runs.diff(roots, word, session=session)
+    except runs.RunError as e:
+        err(messages.say(e.code, **e.fields))
+        return 1 if e.code == "diff.commit" else 2
+    if as_json:
+        stdout.write(json.dumps({"schema": RUNS_SCHEMA, "ok": True, "tool": "agents", "id": fid,
+                                 "shards": shards}) + "\n")
+    else:
+        for s in shards:
+            stdout.write("%s %s (%s): %s, branch %s, %s..%s\n" % (
+                fid, s["label"], s["type"], s["worktree"], s["branch"], s["base"][:12],
+                s["head"][:12]))
+            for line in s["stat"]:
+                stdout.write(line + "\n")
+            if s["inspect_before_check"]:
+                stdout.write("inspect_before_check: %s\n" % ", ".join(s["inspect_before_check"]))
+            stdout.write("gate: %s\n" % s["gate"])
+    stdout.flush()
+    return 0
 
 
 def _live_rows(roots, parts, stdout):
@@ -891,7 +934,8 @@ def status(roots, lane, parts, *, as_json=False):
 
 def _writer_verdict(probe):
     """The writer's pass in the probe's record for the CLI it proved, by the lane's own rule
-    (`probe.writer_verdict`, the table's `implement`; design/32 C12, al9c X1)."""
+    (`probe.writer_verdict`, of the writing type the pass is of, `implement` or `mend`;
+    design/32 C12, al9c X1, al19 M3)."""
     from apilane import probe as _probe
     if not isinstance(probe, dict):
         return None

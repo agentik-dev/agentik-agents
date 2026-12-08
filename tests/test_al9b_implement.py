@@ -435,8 +435,8 @@ class HookTest(World):
         self.assertEqual(self.line("api:\n  enabled: true\n"), on)
         self.assertEqual(self.line("api:\n  enabled: true\n  write_repos: []\n"), on)
         self.assertEqual(self.line("api:\n  enabled: true\n  write_repos: [%s]\n" % self.repo),
-                         on + " A writing type, implement, edits one new worktree of a listed "
-                         "repo and the lane commits it on a branch of the job's id; it has no "
+                         on + " A writing type, implement on Opus or mend on Sonnet, "   # al19 M2
+                         "edits one new worktree of a listed repo and the lane commits it on a branch of the job's id; it has no "
                          "shell and never pushes.")
 
 

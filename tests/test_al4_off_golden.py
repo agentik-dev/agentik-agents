@@ -177,6 +177,8 @@ class OffGolden(unittest.TestCase):
         text = re.sub(r"\b[0-9a-f]{40}\b", "<HASH>", text)
         # al6: a version bump is no change of surface; install-cli names the version in brackets
         text = re.sub(r"\(\d+\.\d+\.\d+\)", "(<VERSION>)", text)
+        # al19: ux15's help header names it after the tool's name, as `agentik agents 1.16.0`
+        text = re.sub(r"\b(agentik agents) \d+\.\d+\.\d+\b", r"\1 <VERSION>", text)
         text = re.sub(r'"generated": "[^"]*"', '"generated": "<GENERATED>"', text)
         return re.sub(r'"elapsed_s": \d+', '"elapsed_s": <ELAPSED>', text)
 

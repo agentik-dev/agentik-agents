@@ -1,4 +1,4 @@
-"""The lane's git for its writing type, `implement` (design/32 B6, B7, E15, F19 to F22).
+"""The lane's git for its writing types, `implement` and `mend` (design/32 B6, B7, E15, F19 to F22).
 
 A writing job names one repo the user file's `api.write_repos` lists and a local branch to
 start from. The plan checks both and that the worktree's path and the job id's branch are
@@ -473,16 +473,16 @@ def committed(tree):
     return sorted(os.fsdecode(p) for p in out.split(b"\0") if p) if rc == 0 else []
 
 
-def settle(w, *, state, label, run, key=None, home=None, commit_step=None):
+def settle(w, *, state, label, run, key=None, home=None, commit_step=None, kind="implement"):
     """After the shard (R10, R11): the record R12 names. A refused run commits nothing and
     leaves the worktree as it is; the shard's `state` stands but for `empty` and `leak`. A
     changed or ignored path holding a control character is `refused:kind`, and every path the
-    record names is `shown`."""
+    record names is `shown`. `kind`, the shard's type, is named in the commit's body (al19 M3)."""
     return _shown_rec(_settle(w, state=state, label=label, run=run, key=key, home=home,
-                              commit_step=commit_step))
+                              commit_step=commit_step, shard_type=kind))
 
 
-def _settle(w, *, state, label, run, key, home, commit_step):
+def _settle(w, *, state, label, run, key, home, commit_step, shard_type="implement"):
     rec = dict(w, head=w.get("from_sha"), paths=[], ignored=[], commit="none", refused=[],
                state=state)
     tree = w["worktree"]
@@ -521,7 +521,7 @@ def _settle(w, *, state, label, run, key, home, commit_step):
             rec["state"] = "empty"
         return rec
     message = ("%s: %s" % (w["branch"], label),
-               "api lane implement, run %s, state %s" % (run, state))
+               "api lane %s, run %s, state %s" % (shard_type, run, state))
     ok, err = (commit_step or commit_paths)(tree, sorted(changed), message)
     if not ok:
         rec.update(commit="refused:git", error=err)

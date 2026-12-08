@@ -483,7 +483,7 @@ def _write_end(slot, w, value, roots, settle):
     if slot.thread is not None:
         slot.thread.join(60)
     rec = settle(w, state=slot.result.state, label=slot.shard.label, run=slot.run, key=value,
-                 home=roots.home)
+                 home=roots.home, kind=slot.shard.type)
     if rec["state"] != slot.result.state:
         slot.result = slot.result._replace(state=rec["state"])
     try:
