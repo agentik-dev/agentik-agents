@@ -362,11 +362,14 @@ def _foreground(job, roots, lane, parts, stdout, err, as_json):
             err(messages.say("done", **fields))
 
     def ensure_probe(path):
-        if getattr(job, "repo", None):   # a writing job waits on a writer's pass (design/32 C12)
-            from apilane import types as _types
-            return parts.probe_ensure(claude=path, roots=roots, build_argv=parts.build_argv,
-                                      build_env=parts.build_env, wrap=parts.wrap, emit=emit,
-                                      writer=True, writer_type=_types.TYPES[job.shards[0].type])
+        if getattr(job, "repo", None):   # a writing job waits on a writer's pass (design/32 C12),
+            from apilane import types as _types     # one a writing type it holds (al20 R7)
+            rec = None
+            for name in _fanout.writer_types(job):
+                rec = parts.probe_ensure(claude=path, roots=roots, build_argv=parts.build_argv,
+                                         build_env=parts.build_env, wrap=parts.wrap, emit=emit,
+                                         writer=True, writer_type=_types.TYPES[name])
+            return rec
         return parts.probe_ensure(claude=path, roots=roots, build_argv=parts.build_argv,
                                   build_env=parts.build_env, wrap=parts.wrap, emit=emit)
 
@@ -374,12 +377,8 @@ def _foreground(job, roots, lane, parts, stdout, err, as_json):
                        key=lambda: parts.key_load(roots), ensure_probe=ensure_probe,
                        started=parts.started, emit=emit, **({"mark": False} if as_json else {}))
     shards = list(result.shards or [])
-    obj = {"schema": "agentik.fanout/1", "id": result.id, "rc": result.rc,
-           "session": session, "spent_usd": result.spent_usd,
-           "budget_usd": result.budget_usd, "shards": [_as_dict(s) for s in shards]}
-    wrec = getattr(result, "write", None)
-    if wrec is not None and obj["shards"]:
-        obj["shards"][0]["write"] = wrec
+    obj = result_obj(result, session)
+    wrecs = getattr(result, "write", None) or [None] * len(shards)
     try:
         # the done line's note rides in the record too, so a detached run's `wait` says it (ab1 R2)
         note = {"exclude": held["exclude"]} if held.get("exclude") else {}
@@ -398,10 +397,22 @@ def _foreground(job, roots, lane, parts, stdout, err, as_json):
         stdout.flush()
         _month.mark(roots, _fanout.levels(held.get("plan") or {}))
     else:
-        for n, s in enumerate(shards):
-            stdout.write(messages.shard(s, wrec if n == 0 else None) + "\n")
+        for s, w in zip(shards, wrecs):
+            stdout.write(messages.shard(s, w) + "\n")
     stdout.flush()
     return result.rc
+
+
+def result_obj(result, session):
+    """The fan-out's record, fanout.json's and `--json`'s: each writing shard carries its own
+    `write` record (al20 R6)."""
+    obj = {"schema": "agentik.fanout/1", "id": result.id, "rc": result.rc,
+           "session": session, "spent_usd": result.spent_usd,
+           "budget_usd": result.budget_usd, "shards": [_as_dict(s) for s in result.shards or []]}
+    for s, w in zip(obj["shards"], getattr(result, "write", None) or []):
+        if w is not None:
+            s["write"] = w
+    return obj
 
 
 def default_child(env=None):
@@ -579,6 +590,11 @@ def status_line(row, now=None):
     return line
 
 
+def _founds(found):
+    """A lost run's found records: one, or a list for several writers (al20 R6)."""
+    return found if isinstance(found, list) else [found] if found else []
+
+
 def _shard(s):
     return types.SimpleNamespace(state=s.get("state"), cost_usd=s.get("cost_usd"),
                                  estimated=s.get("estimated"), result_path=s.get("result_path"),
@@ -586,11 +602,15 @@ def _shard(s):
 
 
 def _write_lost_lines(found):
-    """A lost writing run's worktree, its changed paths and the lines a person runs (F19)."""
+    """A lost writing run's worktrees, each one's changed paths and the lines a person runs
+    (F19), for each writing shard (al20 R6)."""
     from apilane import messages
-    return [messages.say("write.left", worktree=found["worktree"],
-                         paths=", ".join(found["paths"]) or "none")] + [
-        "  " + line for line in found["lines"]]
+    out = []
+    for f in _founds(found):
+        out += [messages.say("write.left", worktree=f["worktree"],
+                             paths=", ".join(f["paths"]) or "none")] + [
+            "  " + line for line in f["lines"]]
+    return out
 
 
 def run_verbs(picked, roots, parts, stdout, err):
@@ -674,14 +694,15 @@ def show_diff(roots, word, session, as_json, stdout, err):
                                  "shards": shards}) + "\n")
     else:
         for s in shards:
-            stdout.write("%s %s (%s): %s, branch %s, %s..%s\n" % (
+            stdout.write("%s %s (%s): %s, branch %s, %s..%s, state %s, commit %s\n" % (
                 fid, s["label"], s["type"], s["worktree"], s["branch"], s["base"][:12],
-                s["head"][:12]))
+                s["head"][:12], s["state"], s["commit"]))
             for line in s["stat"]:
                 stdout.write(line + "\n")
             if s["inspect_before_check"]:
                 stdout.write("inspect_before_check: %s\n" % ", ".join(s["inspect_before_check"]))
-            stdout.write("gate: %s\n" % s["gate"])
+            stdout.write("gate: %s\n" % (s["gate"] or "none: the shard ended %s, not ok; read "
+                                          "its branch before any check" % s["state"]))
     stdout.flush()
     return 0
 
