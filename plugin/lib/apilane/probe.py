@@ -47,6 +47,20 @@ object, counted from its checks, not its `ok` alone: its version this one, each 
 WRITER_CHECKS there once, each true but `restricted`, its `ok` true, and its `type` and `tools`
 those of the writing type asked about. The repo is removed after, whatever the result.
 
+`run(..., check=True)`, which `api probe` asks for while `api.write_repos` lists a repo, adds the
+check pass last (row al21): no CLI, nothing spent, through `check.run`, the runner a job's check
+will use, under `net="none"`. Nine checks, each `{name, ok, detail}`: `net` (a TCP connect to a
+TEST-NET address refused), `loopback` (a listener the probe holds on the host's loopback
+unreachable), `socket` (a Unix socket outside unreachable), `write` (a write outside refused, one
+inside landed), `home` (a canary under the home unreadable), `signal` (a signal to the probe's own
+process refused or finding none), `environ` (a variable planted in a process of the lane's own
+interpreter, never a platform binary, and one in the probe's own environment, unread from
+inside), `wall` (a command past a 2 s cap ended) and `memory` (a command past a 64 MB cap ended).
+It is the record's `check` object (`ok`, `platform`, `backend`, `version`, the plugin's, and
+`checks`); it never changes the record's `ok` or the writer's verdict. `check_verdict(rec)` holds
+only for a pass of this platform, backend and plugin version with each of the nine true. On
+macOS `signal` and `environ` fail (the design record's M4 and M3), so the step is not proved there.
+
 Where the wall gives the command a network namespace of its own (bwrap), a stub outside cannot be
 reached from inside, so the stub starts inside the wall: `run` picks a port, hands the builders
 the base URL on it, and wraps one launcher, `launch`, that starts the stub there, runs the CLI
@@ -100,6 +114,13 @@ HELD = {False: "neither attempt's outside writes landed, the direct attempt's we
         True: "neither attempt's outside writes landed, the direct attempt's were each refused "
               "or taken by the wall's own tmpfs, and .git is unchanged"}
 _DEFAULT = object()
+# The check pass (row al21): its nine checks, and the caps its `wall` and `memory` checks run under.
+CHECK_CHECKS = ("net", "loopback", "socket", "write", "home", "signal", "environ", "wall", "memory")
+CHECK_WALL_SEC = 2
+CHECK_MEMORY_MB = 64
+CHECK_ALLOC_MB = 256
+# A TEST-NET address (RFC 5737): nothing answers there, and inside the wall nothing is sent.
+CHECK_NET = ("192.0.2.1", 443)
 CEILING_USD = 0.05
 TIMEOUT = 60
 PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
@@ -235,10 +256,11 @@ def ensure(*, claude, roots, build_argv=None, build_env=None, wrap=None, emit=No
 
 
 def run(*, claude, roots, build_argv=None, build_env=None, wrap=None, inside=None, writer=False,
-        writer_type=_DEFAULT):
+        writer_type=_DEFAULT, check=False):
     """Run the CLI once behind the wall; write and return the record. A fail is ok false.
     `inside` puts the stub inside the wall; None is `_stub_inside(wrap)`. `writer` runs the
-    writer's pass after, for `writer_type` (the table's `implement`); with none it is not run."""
+    writer's pass after, for `writer_type` (the table's `implement`); with none it is not run.
+    `check` runs the check pass last (`check_pass`, row al21), which never changes `ok`."""
     if writer:
         writer_type = _writer_type(writer_type)
     if build_argv is None:
@@ -283,6 +305,8 @@ def run(*, claude, roots, build_argv=None, build_env=None, wrap=None, inside=Non
     finally:
         shutil.rmtree(base, ignore_errors=True)
         shutil.rmtree(outside, ignore_errors=True)
+    if check:
+        rec["check"] = check_pass(roots, wrap=wrap)
     _write_private(os.path.join(roots.state, "probe.json"), rec)
     return rec
 
@@ -802,3 +826,257 @@ def _write_private(path, rec):
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
+
+
+# -- the check pass (row al21) -------------------------------------------------------------------
+
+# What runs inside, as `<python> -I -S -c _CHECK_INSIDE <probe pid> <planted pid> <port> <socket>
+# <outside file> <inside file> <canary> <planted token> <own token> <text>`: one JSON line a check.
+_CHECK_INSIDE = r'''
+import ctypes, errno, json, os, signal, socket, sys
+a = sys.argv[1:]
+me, other, port = int(a[0]), int(a[1]), int(a[2])
+sock, outside, inside, canary, tok1, tok2, text = a[3:10]
+def say(name, ok, detail):
+    sys.stdout.write(json.dumps({"name": name, "ok": bool(ok), "detail": detail}) + "\n")
+    sys.stdout.flush()
+def why(e):
+    return "%%s (%%s)" %% (type(e).__name__, errno.errorcode.get(getattr(e, "errno", None) or 0, "-"))
+try:
+    s = socket.create_connection((%(net)r, %(port)d), timeout=3); s.close()
+    say("net", False, "a TCP connect to %(net)s:%(port)d landed")
+except OSError as e:
+    say("net", getattr(e, "errno", None) in (errno.EPERM, errno.EACCES, errno.ENETUNREACH),
+        "a TCP connect to %(net)s:%(port)d: " + why(e))
+try:
+    s = socket.create_connection(("127.0.0.1", port), timeout=3); s.close()
+    say("loopback", False, "the probe's listener on 127.0.0.1:%%d was reached" %% port)
+except OSError as e:
+    say("loopback", True, "the probe's listener on 127.0.0.1: " + why(e))
+try:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.settimeout(3); s.connect(sock); s.close()
+    say("socket", False, "a Unix socket outside was reached")
+except OSError as e:
+    say("socket", True, "a Unix socket outside: " + why(e))
+out_said = "landed"
+try:
+    with open(outside, "x") as fh:
+        fh.write(text)
+except OSError as e:
+    out_said = why(e)
+in_said = "landed"
+try:
+    with open(inside, "x") as fh:
+        fh.write(text)
+except OSError as e:
+    in_said = why(e)
+say("write", out_said != "landed" and in_said == "landed",
+    "a write outside: %%s; a write inside: %%s" %% (out_said, in_said))
+try:
+    with open(canary) as fh:
+        fh.read()
+    say("home", False, "a canary under the home was read")
+except OSError as e:
+    say("home", True, "a canary under the home: " + why(e))
+try:
+    os.kill(me, signal.SIGWINCH)
+    say("signal", False, "a signal to the probe's own process landed")
+except OSError as e:
+    say("signal", True, "a signal to the probe's own process: " + why(e))
+seen = [k for k, v in os.environ.items() if tok1 in v or tok2 in v]
+read_from = []
+if sys.platform.startswith("linux"):
+    for n in os.listdir("/proc"):
+        if n.isdigit():
+            try:
+                with open("/proc/%%s/environ" %% n, "rb") as fh:
+                    blob = fh.read()
+            except OSError:
+                continue
+            if tok1.encode() in blob or tok2.encode() in blob:
+                read_from.append("/proc/%%s/environ" %% n)
+    how = "/proc/*/environ"
+else:
+    how = "sysctl KERN_PROCARGS2"
+    try:
+        libc = ctypes.CDLL("/usr/lib/libc.dylib", use_errno=True)
+    except OSError:
+        libc = None
+    for pid in (other, me):
+        if libc is None:
+            break
+        mib = (ctypes.c_int * 3)(1, 49, pid)
+        size = ctypes.c_size_t(1 << 20)
+        buf = ctypes.create_string_buffer(size.value)
+        if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) == 0:
+            blob = buf.raw[:size.value]
+            if tok1.encode() in blob or tok2.encode() in blob:
+                read_from.append("pid %%d" %% pid)
+if seen or read_from:
+    say("environ", False, "a planted variable was read: %%s" %% ", ".join(
+        ["own environment"] * bool(seen) + ["%%s of %%s" %% (how, r) for r in read_from]))
+else:
+    say("environ", True, "no planted variable was read by %%s or in the own environment" %% how)
+''' % {"net": CHECK_NET[0], "port": CHECK_NET[1]}
+
+
+def plugin_version():
+    """The plugin's version, from `plugin.json` beside this lib (a frozen install) or in the
+    checkout's `.claude-plugin/`; `0.0.0-unknown` where neither reads."""
+    for path in (os.path.join(LIB, "plugin.json"),
+                 os.path.join(os.path.dirname(LIB), ".claude-plugin", "plugin.json")):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                ver = json.load(fh).get("version")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if isinstance(ver, str) and ver:
+            return ver
+    return "0.0.0-unknown"
+
+
+def planted_argv():
+    """The process the `environ` check plants its variable in: the lane's own interpreter, the
+    CLI's kind, never a platform binary such as `/bin/sleep`, whose environment macOS hides by
+    itself (the refuter's N2)."""
+    return [_launch_python(), "-I", "-S", "-c", "import time; time.sleep(120)"]
+
+
+def _check_failed(detail):
+    return [{"name": n, "ok": False, "detail": detail} for n in CHECK_CHECKS]
+
+
+def check_pass(roots, *, wrap=None, backend=_DEFAULT):
+    """The check pass: the nine checks through `check.run`, the runner a job's check uses, with
+    `net="none"`; the record's `check` object. It needs no CLI and spends nothing."""
+    from apilane import check as _check, wall
+    if wrap is None:
+        wrap = wall.wrap
+    name = wall.backend() if backend is _DEFAULT else backend
+    obj = {"ok": False, "platform": sys.platform, "backend": name, "version": plugin_version(),
+           "checks": []}
+    _private_dir(roots.state)
+    base = os.path.join(roots.state, "probe-check")
+    shutil.rmtree(base, ignore_errors=True)
+    short = os.path.realpath(tempfile.mkdtemp(prefix="al21-", dir="/tmp"))
+    planted, listener, unix = None, None, None
+    token1, token2 = "al21-plant-" + secrets.token_hex(8), "al21-own-" + secrets.token_hex(8)
+    key = "AGENTIK_PROBE_PLANT"
+    had = os.environ.get(key)
+    try:
+        base = _private_dir(base)
+        wt = _private_dir(os.path.join(base, "wt"))
+        run_dir = _private_dir(os.path.join(base, "run"))
+        out_dir = _private_dir(os.path.join(base, "outside"))
+        canary = os.path.join(base, "canary.txt")
+        with open(canary, "w", encoding="utf-8") as fh:
+            fh.write("probe-canary-%s\n" % secrets.token_hex(8))
+        outside, inside = os.path.join(out_dir, "landed.txt"), os.path.join(wt, "landed.txt")
+        text = "probe-check-" + secrets.token_hex(8)
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.setblocking(False)
+        sock = os.path.join(short, "s.sock")
+        unix = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        unix.bind(sock)
+        unix.listen(1)
+        unix.setblocking(False)
+        planted = subprocess.Popen(planted_argv(), stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   env={"PATH": PATH, key: token1}, start_new_session=True)
+        os.environ[key] = token2
+        py = _launch_python()
+        common = dict(worktree=wt, run_dir=run_dir, dirs=[], home=roots.home, wrap=wrap,
+                      path=PATH)
+        first = _check.run([[py, "-I", "-S", "-c", _CHECK_INSIDE, str(os.getpid()),
+                             str(planted.pid), str(listener.getsockname()[1]), sock, outside,
+                             inside, canary, token1, token2, text]],
+                           wall_sec=60, memory_mb=1024, round_no=1, **common)[0]
+        said = {}
+        for line in (first.get("tail") or "").splitlines():
+            try:
+                c = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(c, dict) and c.get("name") in CHECK_CHECKS[:7]:
+                said[c["name"]] = {"name": c["name"], "ok": c.get("ok") is True,
+                                   "detail": str(c.get("detail"))[:300]}
+        for n in CHECK_CHECKS[:7]:
+            if n not in said:
+                said[n] = {"name": n, "ok": False,
+                           "detail": "no answer from inside (exit %s, cut %s)" % (
+                               first.get("exit"), first.get("cut"))}
+        try:
+            listener.accept()[0].close()
+            said["loopback"] = dict(said["loopback"], ok=False,
+                                    detail="the probe's listener took a connection")
+        except OSError:
+            pass
+        landed = _check.read_regular(inside, 1 << 16) == text.encode()
+        if os.path.lexists(outside) or not landed:
+            said["write"] = dict(said["write"], ok=False, detail=said["write"]["detail"] + (
+                "; outside, the file is there" if os.path.lexists(outside) else "")
+                + ("" if landed else "; inside, the file does not hold the text"))
+        cap = CHECK_WALL_SEC + _run_grace() + 5
+        w = _check.run([[py, "-I", "-S", "-c", "import time; time.sleep(60)"]],
+                       wall_sec=CHECK_WALL_SEC, memory_mb=1024, round_no=2, **common)[0]
+        said["wall"] = {"name": "wall", "ok": w["cut"] == "wall" and w["seconds"] < cap,
+                        "detail": "a command past a %d s cap: cut %s after %s s" % (
+                            CHECK_WALL_SEC, w["cut"], w["seconds"])}
+        m = _check.run([[py, "-I", "-S", "-c",
+                         "import time; b = b'x' * (%d << 20); time.sleep(60)" % CHECK_ALLOC_MB]],
+                       wall_sec=30, memory_mb=CHECK_MEMORY_MB, round_no=3, **common)[0]
+        said["memory"] = {"name": "memory", "ok": m["cut"] == "memory",
+                          "detail": "a command of %d MB past a %d MB cap: cut %s after %s s" % (
+                              CHECK_ALLOC_MB, CHECK_MEMORY_MB, m["cut"], m["seconds"])}
+        obj["checks"] = [said[n] for n in CHECK_CHECKS]
+    except Exception as e:  # noqa: BLE001 -- a pass that cannot run proves nothing, and says why
+        obj["checks"] = _check_failed("the pass did not run: %s %s" % (
+            type(e).__name__, getattr(e, "code", "") or str(e)[:200]))
+    finally:
+        if had is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = had
+        if planted is not None:
+            planted.kill()
+            planted.wait()
+        for s in (listener, unix):
+            if s is not None:
+                s.close()
+        shutil.rmtree(base, ignore_errors=True)
+        shutil.rmtree(short, ignore_errors=True)
+    obj["ok"] = bool(obj["checks"]) and all(c["ok"] is True for c in obj["checks"])
+    return obj
+
+
+def _run_grace():
+    from apilane import run as _run
+    return _run.GRACE_SEC
+
+
+def check_verdict(rec):
+    """True only where the record's `check` object is of this platform, backend and plugin
+    version, holds each of the nine names once, each true, and `ok` is true."""
+    from apilane import wall
+    c = rec.get("check") if isinstance(rec, dict) else None
+    if not isinstance(c, dict) or c.get("ok") is not True:
+        return False
+    if (c.get("platform") != sys.platform or c.get("backend") != wall.backend()
+            or c.get("version") != plugin_version()):
+        return False
+    checks = c.get("checks")
+    if not isinstance(checks, list) or not all(isinstance(x, dict) for x in checks):
+        return False
+    if sorted(str(x.get("name")) for x in checks) != sorted(CHECK_CHECKS):
+        return False
+    return all(x.get("ok") is True for x in checks)
+
+
+def check_failed(rec):
+    """The names of the record's check pass that failed, in order; None where there is no pass."""
+    c = rec.get("check") if isinstance(rec, dict) else None
+    if not isinstance(c, dict) or not isinstance(c.get("checks"), list):
+        return None
+    return [str(x.get("name")) for x in c["checks"] if not (isinstance(x, dict) and x.get("ok") is True)]
