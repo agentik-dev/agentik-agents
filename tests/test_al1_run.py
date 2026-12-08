@@ -231,7 +231,7 @@ class TypesTest(unittest.TestCase):
         self.assertIn("investigating a codebase read-only", tmod.ROLES["explore"])
         self.assertIn("analyzing a system read-only", tmod.ROLES["analyze"])
         self.assertEqual(tmod.EFFORT, {"review": "medium", "explore": "low", "analyze": "high",
-                                       "implement": "high", "design": "high"})
+                                       "implement": "high", "design": "high", "mend": "high"})
 
 
 class ArgvTest(World):
