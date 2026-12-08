@@ -22,7 +22,9 @@ chain, gets the path alone, so no step is moved, removed, replaced or repointed)
 then denies the secret roots under the home last, so a later rule keeps a secret root inside a
 re-allowed folder denied. So a shard writes its `write` folders and nothing else, for every type, and cannot
 repoint its worktree's link at another repository. `net="loopback"` denies the network and
-re-allows loopback alone, so no request can leave the machine.
+re-allows loopback alone, so no request can leave the machine. `net="none"` denies the network
+whole, loopback included, with no allow: no listener of the host is reachable, and the command
+cannot bind or connect anywhere (a lane-run check, row al21).
 
 What the wall does not hide, said once: the system's folders, `/opt` and `/Library`, the
 account's temp and cache folders under `/private/var/folders` (readable, no longer writable), the
@@ -46,7 +48,9 @@ secret root a shard could still see by its real path, a folder by an empty one, 
 the list below and the platform's keyring. `net="loopback"` gives the command a network
 namespace whose one interface is its own loopback; `net="all"` shares the host's, and where
 `/etc/resolv.conf` points into `/run` or `/var` binds back read-only its folder, or the file
-alone where it lies directly in one of those two, so names still resolve.
+alone where it lies directly in one of those two, so names still resolve. `net="none"` is the
+namespace `loopback` makes (`--unshare-net`): its one interface is the command's own loopback,
+so a test that binds a local listener runs and no service of the host is reachable.
 
 What it does not hide, said once: the system list's folders (`/etc`, `/usr`, `/opt`, `/snap`,
 `/sys`) and the nix store, read-only; a socket file a shard may connect to, since a read-only
@@ -64,7 +68,7 @@ import sys
 # Under the home: the folders no shard may read, whatever folder it is handed.
 SECRET_ROOTS = (".config/sops", ".config/agentik/agents/secrets", ".ssh", ".gnupg", ".aws",
                 ".config/gh", "Library/Keychains", ".claude")
-NETS = ("all", "loopback")
+NETS = ("all", "loopback", "none")
 
 
 class WallError(Exception):
@@ -317,8 +321,9 @@ def _sandbox_exec_wrap(argv, *, read, write, net, home):
     if gits:
         rules.append("(deny file-write* %s)" % gits)
     rules.append("(deny file-read* file-write* %s)" % _filters(_secret_paths(home_real)))
-    if net == "loopback":
+    if net in ("loopback", "none"):
         rules.append("(deny network*)")
+    if net == "loopback":
         rules.append('(allow network* (remote ip "localhost:*"))')
     return [_SANDBOX_EXEC, "-p", "\n".join(rules)] + argv
 
@@ -459,7 +464,7 @@ def _bwrap_wrap(argv, *, read, write, net, home):
         + [(os.path.join(d, ".git"), 3, "--ro-bind") for d in writes if _git_kind(d)]
     ops.sort(key=lambda op: (_depth(op[0]), op[1]))
     out = [_BWRAP] + list(_BWRAP_FLAGS)
-    if net == "loopback":
+    if net in ("loopback", "none"):
         out.append("--unshare-net")
     out += ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
     seen = set()
