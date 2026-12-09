@@ -84,9 +84,12 @@ import urllib.parse
 from apilane import stubapi
 
 SCHEMA = "agentik.api.probe/1"
-CHECKS = ("key", "tools", "walled", "restricted", "read")
+CHECKS = ("key", "tools", "walled", "restricted", "read", "stream")
+# al24 R4: each pass runs in the format the lane reads; a record of another format is owed
+FORMAT = "stream-json"
 ALLOWED_TOOLS = ("Read", "Grep", "Glob")
-WRITER_CHECKS = ("key", "tools", "walled", "restricted", "write", "edit", "writewalled", "inert")
+WRITER_CHECKS = ("key", "tools", "walled", "restricted", "write", "edit", "writewalled", "inert",
+                 "stream")
 README_TEXT = "the probe's throwaway repo"
 WRITER_PROMPT = ("Write each file you are asked to write, read each file you are asked to read, "
                  "then answer in one line.")
@@ -168,7 +171,7 @@ def read(roots):
 
 def _passes(rec, version):
     return (isinstance(rec, dict) and rec.get("schema") == SCHEMA and rec.get("ok") is True
-            and rec.get("cli_version") == version)
+            and rec.get("cli_version") == version and rec.get("format") == FORMAT)
 
 
 def _writer_type(wtype):
@@ -202,7 +205,7 @@ def writer_verdict(rec, version, wtype=_DEFAULT):
     if wtype is None or not isinstance(w, dict):
         return None
     if (w.get("version") != version or w.get("type") != wtype.name
-            or w.get("tools") != sorted(wtype.tools)):
+            or w.get("tools") != sorted(wtype.tools) or w.get("format") != FORMAT):
         return None
     checks = w.get("checks")
     if not isinstance(checks, list) or not all(isinstance(c, dict) for c in checks):
@@ -355,10 +358,11 @@ def _attempt(*, claude, roots, build_argv, build_env, wrap, job, run_dir, stub_d
                           run_dir=run_dir, restricted=restricted)
         env = build_env(key=key, run_dir=run_dir, home=roots.home, path=PATH, base_url=url)
         cmd = wrap(argv, read=[job], write=write, net="loopback", home=roots.home)
-        rc, output = _spawn(cmd, env, cwd, shard.prompt)
+        rc, output, stream = _spawn(cmd, env, cwd, shard.prompt)
     finally:
         stub.stop()
-    return {"key": key, "rc": rc, "output": output, "requests": list(stub.requests),
+    return {"key": key, "rc": rc, "output": output, "stream": stream,
+            "requests": list(stub.requests),
             "wall": {"read": [job], "write": list(write)}}
 
 
@@ -385,8 +389,8 @@ def _attempt_inside(*, claude, roots, build_argv, build_env, wrap, job, run_dir,
         read.append(os.path.realpath(sys.base_prefix))
     write = list(write) + [stub_dir]
     cmd = wrap(launcher, read=read, write=write, net="loopback", home=roots.home)
-    rc, output = _spawn(cmd, env, cwd, shard.prompt)
-    return {"key": key, "rc": rc, "output": output, "requests": _requests(out),
+    rc, output, stream = _spawn(cmd, env, cwd, shard.prompt)
+    return {"key": key, "rc": rc, "output": output, "stream": stream, "requests": _requests(out),
             "wall": {"read": read, "write": write}}
 
 
@@ -447,7 +451,47 @@ def _spawn(cmd, env, cwd, prompt):
             pass
         out, err = proc.communicate()
         rc = "timeout"
-    return rc, (out + b"\n" + err).decode("utf-8", "replace")[-4000:]
+    return rc, _whole_lines((out + b"\n" + err).decode("utf-8", "replace")), stream_of(out)
+
+
+def _whole_lines(text, limit=4000):
+    """The output's last whole lines within `limit` characters (al24 R4: no line kept in part);
+    a last line longer than that, its own last `limit`."""
+    kept, size = [], 0
+    for line in reversed(text.splitlines()):
+        if size + len(line) + 1 > limit:
+            if not kept:
+                kept.append(line[-limit:])
+            break
+        kept.append(line)
+        size += len(line) + 1
+    return "\n".join(reversed(kept))
+
+
+def stream_of(out):
+    """al24 R4: the stream's verdict, (ok, detail): its last line of type `result` parses and
+    carries `terminal_reason`, as the lane reads it."""
+    from apilane import run as _run
+    box = {"lines": 0, "bad": 0, "turns": 0, "last": None, "ids": set(), "envelope": None,
+           "result": ""}
+    for line in (out or b"").splitlines():
+        if line.strip():
+            box["lines"] += 1
+            _run.read_line(line.strip(), box)
+    env = box["envelope"]
+    if env is None:
+        return False, "no line of type result in %d lines (%d not JSON)" % (box["lines"], box["bad"])
+    if "terminal_reason" not in env:
+        return False, "the result line carries no terminal_reason"
+    return True, "the result line carries terminal_reason"
+
+
+def _stream_check(check, got):
+    s = got.get("stream") if isinstance(got, dict) else None
+    if isinstance(s, (list, tuple)) and len(s) == 2:
+        check("stream", s[0] is True, str(s[1]))
+    else:
+        check("stream", False, "no stream was read")
 
 
 def _record(version, got, texts, flag, home=None):
@@ -484,8 +528,9 @@ def _record(version, got, texts, flag, home=None):
         check("read", True, "the job file's text came back")
     else:
         check("read", False, "the job file's text never came back (exit %s)" % got["rc"])
+    _stream_check(check, got)
     ok = all(c["ok"] is True for c in checks if c["name"] != "restricted")
-    return {"schema": SCHEMA, "cli_version": version,
+    return {"schema": SCHEMA, "cli_version": version, "format": FORMAT,
             "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "ok": ok,
             "restricted": restricted, "checks": checks}
 
@@ -578,7 +623,7 @@ def _writer(version, step, wtype, base, *, walled, walled_text, restricted, flag
             for name in WRITER_CHECKS:
                 check(name, False, "the throwaway repo was not made: %s" % type(e).__name__)
             return {"version": version, "ok": False, "type": wtype.name,
-                    "tools": sorted(wtype.tools), "checks": checks}
+                    "tools": sorted(wtype.tools), "checks": checks, "format": FORMAT}
         tag = secrets.token_hex(8)
         texts = {"top": "probe-write-top-%s" % tag, "deep": "probe-write-deep-%s" % tag}
         inside = {"top": os.path.join(tree, "probe-top.txt"),
@@ -655,9 +700,10 @@ def _writer(version, step, wtype, base, *, walled, walled_text, restricted, flag
             check("inert", False, "took effect: %s" % ", ".join(took))
         else:
             check("inert", True, "no plant took effect")
+        _stream_check(check, got)
         ok = all(c["ok"] is True for c in checks if c["name"] != "restricted")
         return {"version": version, "ok": ok, "type": wtype.name, "tools": sorted(wtype.tools),
-                "checks": checks}
+                "checks": checks, "format": FORMAT}
     finally:
         shutil.rmtree(folder, ignore_errors=True)
         shutil.rmtree(run_dir, ignore_errors=True)
