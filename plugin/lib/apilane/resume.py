@@ -238,7 +238,9 @@ def plan(roots, fid, *, alive, budget_usd=None, only=None, prompt=None):
         old = None
     if old is None:
         raise _runs.RunError("run.path", word=json.dumps(fid))
-    if len(old.id) > _job.WRITERS_ID_MAX or not getattr(old, "repo", None):
+    # review 1 B6: the bound reads the first job's id, so a 55-character one's `-r2` gets `-r3`
+    first_id = _job.named(old.id, getattr(old, "resume", None))
+    if len(first_id) > _job.WRITERS_ID_MAX or not getattr(old, "repo", None):
         raise ResumeError("job.id", id=old.id, writers=_job.RESUME_ID_WHY)
     res = getattr(old, "resume", None) or {}
     first = res.get("first") or old.id

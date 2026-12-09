@@ -862,6 +862,22 @@ class IdTest(Resume):
             self.plan(jid)
         self.assertEqual(e.exception.code, "job.id")
 
+    def test_a_first_id_of_55_resumes_as_r2_then_r3_and_56_is_job_id(self):
+        """Review 1 B6: the bound reads the first job's id (`job.named`), as ruling 4's `-r3`."""
+        jid = "k" * 55
+        self.first(id=jid)
+        new, _i = self.plan(jid)
+        self.assertEqual(new["id"], jid + "-r2")
+        self.lost(new["id"], new)
+        nxt, _i = self.plan(new["id"])
+        self.assertEqual((nxt["id"], nxt["resume"]["first"]), (jid + "-r3", jid))
+        far = "j" * 56
+        res = {"from": far, "first": far, "base": "0" * 40, "kept": []}
+        self.lost(far + "-r2", dict(obj(None, repo=self.repo, id=far + "-r2", resume=res)))
+        with self.assertRaises(RES.ResumeError) as e:
+            self.plan(far + "-r2")
+        self.assertEqual(e.exception.code, "job.id")
+
     def test_an_id_ending_rN_of_another_job_is_refused_but_its_own_resume(self):
         self.first()
         mine = J.from_obj(obj(None, repo=self.repo, id="c1-r2"))
