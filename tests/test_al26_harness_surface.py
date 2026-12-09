@@ -132,7 +132,10 @@ class YesTest(World):
                 ((path, "--detach", "--json"), None, "plan %s --detach --json" % path),
                 (("-", "--json"), io.StringIO(json.dumps(READER)), "plan JOB --json"),
                 (("-", "--detach", "--json"), io.StringIO(json.dumps(READER)),
-                 "plan JOB --detach --json")):
+                 "plan JOB --detach --json"),
+                # review 2 note 7: a prompt word `-` of the short form stays as given
+                (("--budget-usd", "1", "--add-dir", self.home, "-", "--json"), None,
+                 "plan --budget-usd 1 --add-dir %s - --json" % self.home)):
             rc, out, err = self.fan(*argv, stdin=stdin)
             obj = json.loads(out)
             self.assertEqual((rc, obj["code"]), (2, "yes.need"), argv)

@@ -583,9 +583,10 @@ def _run_job(job, roots, lane, parts, stdin, stdout, err, child, dry, yes, as_js
         # the caller's words where they join to at most 200 bytes, else JOB (a long prompt)
         # review 1 note 7: `--detach` kept where the caller gave it; a job on stdin is JOB
         # review 2 B2: a resume's line is the caller's own resume words, over 200 bytes its id
-        # and OPTIONS
-        said = " ".join("JOB" if a == "-" and not resumed else shlex.quote(a)
-                        for a in words or ())
+        # and OPTIONS; note 7: only a job argument `-` alone is JOB, a prompt word `-` stays
+        words = list(words or ())
+        said = "JOB" if words == ["-"] and not resumed else " ".join(
+            shlex.quote(a) for a in words)
         short = said and len(said.encode("utf-8")) <= 200
         tail = " --detach --json" if detach else " --json"
         seen = (("agentik agents fanout resume %s --dry-run" % (
