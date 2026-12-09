@@ -351,7 +351,7 @@ def example(args, stdout, err):
                          fix="agentik agents fanout example " + sorted(_types.ROLES)[0])
         err(messages.say("example.type", **fields))
         return 2
-    stdout.write(json.dumps(example_obj(kind), indent=2) + "\n")
+    stdout.write(json.dumps(example_obj(kind), indent=None if as_json else 2) + "\n")
     stdout.flush()
     return 0
 
@@ -436,8 +436,8 @@ def _ends(job, lane, plan, rounds, sec):
 def plan_json(job, roots, lane, parts, stdout, err, detach, resumed=None):
     """al26 R1: `fanout plan JOB --json` and `fanout JOB --dry-run --json`, one object: the plan,
     with `probes` and `bound`, and `refusals`, every refusal the run would make in the order it
-    meets them, each al24's error object (a missing key is the plan's `key`, a note, as at
-    1.25.0). Nothing is reserved, run or written. Exit 0 with no
+    meets them, each al24's error object (a missing key is `key.none`, last, and the plan's
+    `key`). Nothing is reserved, run or written. Exit 0 with no
     refusal, else the first's (2)."""
     from apilane import fanout as _fanout, job as _jobs, key as _key, messages, runs
     refs = []
@@ -468,8 +468,10 @@ def plan_json(job, roots, lane, parts, stdout, err, detach, resumed=None):
     except runs.RunError as e:
         if detach and e.code not in [getattr(r, "code", None) for r in refs]:
             refs.append(e)
-    # the missing key stays the dry run's note, exit 0, as al17 pins it: `key` says it
+    # al26 build 2: the run refuses with no key, so the plan lists it, last; `key` stays
     missing = _key.missing(roots)
+    if missing:
+        refs.append(_key.KeyStoreError("key.none", store=roots.store))
     if plan is not None:
         plan = dict(plan, probes=_fanout.probes_on_file(roots, job, check), bound=bound,
                     key="missing" if missing else "present")
@@ -482,8 +484,6 @@ def plan_json(job, roots, lane, parts, stdout, err, detach, resumed=None):
         err(messages.say("check.owed"))
     for o in objs:
         err(o["text"])
-    if missing:
-        err(messages.say("dry.key", none=messages.say("key.none", store=roots.store)))
     return 2 if objs else 0
 
 

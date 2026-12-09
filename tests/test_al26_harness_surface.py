@@ -136,9 +136,28 @@ class PlanTest(World):
         with mock.patch.object(F, "check_on_file", return_value=["landlock"]):
             rc, out, _err = self.fan("plan", self.wfile(), "--json")
         obj = json.loads(out)
-        self.assertEqual(([r["code"] for r in obj["refusals"]], rc), (["check.unproved"], 2))
+        self.assertEqual(([r["code"] for r in obj["refusals"]], rc),
+                         (["check.unproved", "key.none"], 2))
         self.assertEqual(obj["plan"]["key"], "missing")
         self.assertEqual(obj["plan"]["probes"]["check"], "failed")
+
+    def test_the_missing_key_alone_is_the_last_refusal_and_the_exit(self):
+        os.unlink(self.roots.store)
+        path = self.file(READER)
+        for argv in (("plan", path, "--json"), (path, "--dry-run", "--json")):
+            rc, out, err = self.fan(*argv)
+            obj = json.loads(out)
+            self.assertEqual((rc, [r["code"] for r in obj["refusals"]]), (2, ["key.none"]), argv)
+            ref = obj["refusals"][0]
+            self.assertEqual(ref["fields"], {"store": self.roots.store})
+            self.assertEqual(ref["text"], messages.say("key.none", store=self.roots.store))
+            self.assertEqual(obj["plan"]["key"], "missing")
+            self.assertIn(ref["text"], err)
+        # without --json nothing moves: the dry run's stderr line and exit 0
+        rc, out, err = self.fan(path, "--dry-run")
+        self.assertEqual(rc, 0)
+        self.assertIn(messages.say("dry.key", none=messages.say("key.none",
+                                                                store=self.roots.store)), err)
 
     def test_a_clean_writing_job_names_what_it_would_run_and_reserves_nothing(self):
         path = self.wfile()
@@ -236,6 +255,13 @@ class ExampleTest(unittest.TestCase):
         self.assertEqual(err, obj["text"] + "\n")
         rc, out, err = self.main("nope")
         self.assertEqual((rc, out), (2, ""))
+
+    def test_json_is_one_line_and_without_it_indented(self):
+        rc, out, _err = self.main("implement", "--json")
+        self.assertEqual((rc, len(out.splitlines())), (0, 1))
+        rc2, out2, _err = self.main("implement")
+        self.assertGreater(len(out2.splitlines()), 1)
+        self.assertEqual(json.loads(out), json.loads(out2))
 
     def test_the_help_names_both_verbs(self):
         text = messages.say("fanout.help")

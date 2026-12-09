@@ -652,7 +652,9 @@ class JsonTest(unittest.TestCase):
             ln = self.seeded(tmp)
             rc, out, _errs, roots = cli_run(tmp, {"budget_usd": 1.0, "shards": [sh("review", "a")]},
                                             ln, ["--dry-run", "--json"])
-            self.assertEqual(rc, 0)
+            # al26 build 2: with no key the plan lists the run's `key.none` refusal and exits 2
+            self.assertEqual((rc, [r["code"] for r in json.loads(out)["refusals"]]),
+                             (2, ["key.none"]))
             self.assertIn("month", json.loads(out)["plan"])
             self.assertEqual([f["level"] for c, f in month.notices(roots, ln) if c == "month.level"], [80])
 

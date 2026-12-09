@@ -624,7 +624,20 @@ class CliOnTest(Home):
         line = messages.say("dry.key", none=messages.say("key.none", store=self.roots.store))
         for argv in (["fanout", "j", "--dry-run"], ["fanout", "j", "--dry-run", "--json"]):
             rc, out, err = cli_run(argv, self.roots, on_parts())
-            self.assertEqual((rc, err), (0, line + "\n"))
+            if "--json" in argv:    # al26 build 2: under --json the run's `key.none` refusal, last
+                text = messages.say("key.none", store=self.roots.store)
+                self.assertEqual((rc, err), (2, text + "\n"))
+                self.assertEqual([r["code"] for r in json.loads(out)["refusals"]], ["key.none"])
+                was = json.loads(out)
+                self.stored()
+                rc, out, err = cli_run(argv, self.roots, on_parts())
+                self.assertEqual((rc, err, json.loads(out)["refusals"]), (0, "", []))
+                self.assertEqual(dict(json.loads(out)["plan"], key="missing", bound=None),
+                                 dict(was["plan"], bound=None))     # ends_by is the clock's
+                os.unlink(self.roots.store)
+                continue
+            else:
+                self.assertEqual((rc, err), (0, line + "\n"))
             self.stored()
             self.assertEqual(cli_run(argv, self.roots, on_parts()), (0, out, ""))
             os.unlink(self.roots.store)
@@ -685,6 +698,7 @@ class CliOnTest(Home):
         self.assertEqual(obj["schema"], "agentik.fanout/1")
         self.assertEqual(len(obj["shards"]), 2)
         self.assertNotIn("made-up-not-a-key", out + err)
+        self.stored()       # al26 build 2: with no key the dry run under --json refuses
         rc, out, _ = cli_run(["fanout", "job.json", "--dry-run", "--json"], self.roots, on_parts())
         self.assertEqual((rc, json.loads(out)["schema"]), (0, "agentik.fanout/1"))
 
