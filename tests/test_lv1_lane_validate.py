@@ -39,6 +39,20 @@ FLOORS = {"explore": 5.0, "review": 10.0, "implement": 10.0, "mend": 3.0}
 TYPES = SCEN.get("types", ["explore", "review", "implement", "mend"])
 VERBS = SCEN.get("verbs", ["wait", "stop", "diff"])
 argv = sys.argv[1:]
+sys.path.insert(0, os.environ["FAKE_LIB"])
+from apilane import messages
+
+
+def refuse(code, **kw):
+    sys.stderr.write(messages.say(code, **kw) + "\n")
+    sys.exit(2)
+
+
+def ends(jid, key):
+    got = SCEN.get(key)
+    if isinstance(got, dict):
+        return [v for k, v in got.items() if jid.endswith(k)]
+    return [k for k in got or [] if jid.endswith(k)]
 
 
 def log(**kw):
@@ -113,6 +127,12 @@ def end_of(job):
     res = os.path.join(STATE, "results", job["id"])
     shards, spent = [], 0.0
     for n, s in enumerate(job["shards"]):
+        failed = ends(job["id"], "shard_state")
+        if failed:
+            shards.append({"label": s["label"], "type": s["type"], "state": failed[0], "reason": "api.error",
+                           "cost_usd": 0.01})
+            spent += 0.01
+            continue
         if SCEN.get("bare"):
             shards.append({"label": s["label"]})
             continue
@@ -179,14 +199,14 @@ if a[:1] == ["fanout"] and len(a) >= 2 and a[1] in ("wait", "stop", "diff", "sta
     count = os.path.join(STATE, "waits-%s" % jid)
     n = int(open(count).read()) if os.path.exists(count) else 0
     open(count, "w").write(str(n + 1))
-    if any(s in jid for s in SCEN.get("wait_lost", [])):
+    if ends(jid, "wait_lost"):
         print(json.dumps({"id": jid, "state": "lost"}))
         sys.exit(1)
     if n < SCEN.get("wait_running", 0):
         print(json.dumps({"id": jid, "running": 1}))
         sys.exit(124)
     if not os.path.exists(end):
-        say("fake: no run %s" % jid, 2)
+        refuse("run.unknown", id=jid)
     if not os.path.exists(end + ".waited"):
         open(end + ".waited", "w").close()
         flight(-1)
@@ -197,21 +217,27 @@ if a[:1] == ["fanout"] and len(a) >= 2:
     flags = a[2:]
     for s in job["shards"]:
         if s["type"] not in TYPES:
-            say("agentik agents: %s is not a shard type; the types are review, explore." % s["type"], 2)
+            refuse("job.type", type=s["type"])
     if "check" in job and not SCEN.get("check"):
-        say("agentik agents: the job's check is wrong: unknown. Nothing ran.", 2)
+        refuse("job.shape", field="check", why="unknown")
     if "repo" in job:
         if not SCEN.get("listed", True):
-            say("agentik agents: %s is not a repo the writing type may write (not listed); api.write_repos "
-                "lists each by its top. Nothing ran." % job["repo"], 2)
+            refuse("write.repo", repo=job["repo"], why="not listed")
         if len(job["shards"]) > 1 and not SCEN.get("several"):
-            say("agentik agents: a writing job holds exactly one shard, of a writing type; this one holds 2.", 2)
+            refuse("write.shape", shards=2)
+    for code in ends(job["id"], "refuse"):
+        refuse(code, budget_usd=5.0, day_sum_usd=70.0, hard_usd=75.0, max_day_usd=50.0, config="/nowhere/config.yaml")
     grants = [FLOORS[s["type"]] for s in job["shards"]]
     if "--dry-run" in flags:
         print(json.dumps({"schema": "agentik.fanout/1", "plan": {
             "worst_usd": sum(grants), "shards": [{"label": s["label"], "type": s["type"], "grant_usd": g}
                                                  for s, g in zip(job["shards"], grants)]}}))
         sys.exit(0)
+    used = os.path.join(STATE, "used", job["id"])
+    if os.path.exists(used):        # runs.make: a used id is refused, nothing ran
+        refuse("id.taken", id=job["id"], path="/nowhere/runs/" + job["id"])
+    os.makedirs(os.path.dirname(used), exist_ok=True)
+    open(used, "w").close()
     if "--detach" in flags:
         if "--detach" not in SCEN.get("flags", ["--detach"]):
             say("fake: --detach is not a flag of the fan-out", 2)
@@ -219,7 +245,7 @@ if a[:1] == ["fanout"] and len(a) >= 2:
         store(job["id"], end_of(job))
         print(json.dumps({"schema": "agentik.fanout/1", "id": job["id"], "pid": 4242}))
         sys.exit(0)
-    if any(s in job["id"] for s in SCEN.get("hang", [])):
+    if ends(job["id"], "hang"):
         with open(os.path.join(STATE, "hang.pid"), "w") as fh:
             fh.write(str(os.getpid()))
 
@@ -229,7 +255,7 @@ if a[:1] == ["fanout"] and len(a) >= 2:
         signal.signal(signal.SIGTERM, term)
         time.sleep(60)
         sys.exit(0)
-    if any(s in job["id"] for s in SCEN.get("garbage", [])):
+    if ends(job["id"], "garbage"):
         print("{not json at all")
         sys.exit(0)
     flight(1)
@@ -298,7 +324,8 @@ class Bench(unittest.TestCase):
         path = ([self.bin] if lane else []) + [self.gitbin, "/usr/bin", "/bin"]
         return {"PATH": ":".join(path), "HOME": self.home, "TMPDIR": self.tmp, "LANG": "C.UTF-8",
                 "FAKE_LANE": os.path.join(self.tmp, "scen.json"), "FAKE_STATE": self.state,
-                "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+                "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+                "FAKE_LIB": os.path.join(REPO, "plugin", "lib")}
 
     def lv(self, *args, lane=True):
         p = subprocess.run([sys.executable, SCRIPT] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -472,14 +499,19 @@ class BudgetTest(Bench):
         b1 = [j for j in self.phase("b")["jobs"] if j["label"] == "b1-r1"][0]
         self.assertEqual((b1["state"], b1["booked_usd"]), ("lost", 3.0))
         self.assertIn("- job lost -: 2", out)
+        a1id = self.phase("a1")["jobs"][0]["id"]
+        with open(os.path.join(self.out, "raw", a1id + ".out.txt")) as fh:      # review 1 note 8
+            self.assertIn("{not json at all", fh.read())
         item = [i for i in self.phase("b")["items"] if i["label"] == "b1-r1"][0]
         self.assertIsNone(item["pass"])
 
 
 class Spawn(Bench):
-    def spawn(self, *args):
+    def spawn(self, *args, hup_ignored=False):
+        pre = (lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN)) if hup_ignored else None
         return subprocess.Popen([sys.executable, SCRIPT, "run", "--out", self.out, "--home-dir", self.fixture]
-                                + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.env())
+                                + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.env(),
+                                preexec_fn=pre)
 
     def await_hang(self):
         deadline = time.monotonic() + 60
@@ -494,7 +526,7 @@ class ResumeTest(Spawn):
 
     def test_resume_after_the_budget_stop(self):
         self.assertEqual(self.run_lv("--budget-usd", "25", "--repeat", "1")[0], 4)
-        rc, out, err = self.run_lv("--budget-usd", "60", "--repeat", "3")
+        rc, out, err = self.run_lv("--budget-usd", "60", "--new-budget", "--repeat", "3")
         self.assertEqual(rc, 0, err)
         ids = self.starts()
         self.assertEqual(len(ids), len(set(ids)))
@@ -695,9 +727,11 @@ class ReportTest(Bench):
                        "version": "unversioned"})
         rc, out, err = self.run_lv("--budget-usd", "50", "--only", "a1")
         self.assertEqual(rc, 0, err)
-        row = [l for l in out.splitlines() if l.startswith("| explore | a1 | 12 | 0/12 |")]
+        # review 1 B2: shards that carry no state and no result are unscored, not twelve wrong answers
+        row = [l for l in out.splitlines() if l.startswith("| explore | a1 | 0 | n/a | n/a |")]
         self.assertEqual(len(row), 1, out)
-        self.assertEqual(row[0].count("n/a"), 6)        # cost median, low, high, a pass; seconds; turns
+        self.assertEqual(row[0].count("n/a"), 8)
+        self.assertIn("- a1: 12 unscored: no state 12", out)
         self.assertIn("plugin n/a, Claude Code CLI n/a", out)
         self.assertIn("ceilings n/a a fan-out", out)
         self.assertIn("the day's spend at preflight n/a", out)
@@ -861,7 +895,7 @@ class ReadingScoreTest(unittest.TestCase):
 class SourceTest(unittest.TestCase):
     """Acceptance: the script holds no network call and no `import` outside the standard library."""
 
-    STDLIB = {"io", "json", "math", "os", "platform", "random", "re", "secrets", "shutil", "signal",
+    STDLIB = {"fcntl", "io", "json", "math", "os", "platform", "random", "re", "secrets", "shutil", "signal",
               "statistics", "string", "subprocess", "sys", "tarfile", "tempfile", "threading", "time"}
 
     def test_imports_and_no_network(self):
@@ -887,6 +921,166 @@ class SourceTest(unittest.TestCase):
     def test_floor_syntax(self):
         p = subprocess.run(["/usr/bin/python3", "-m", "py_compile", SCRIPT], stderr=subprocess.PIPE)
         self.assertEqual(p.returncode, 0, p.stderr)
+
+
+class RefusalTest(unittest.TestCase):
+    """Review 1 B1: each refusal the script names reads as its own code, from the lane's own sentence."""
+
+    def test_each_sentence_reads_as_its_code(self):
+        sys.path.insert(0, os.path.join(REPO, "plugin", "lib"))
+        from apilane import messages
+        codes = [c for _w, c in LV.REFUSALS]
+        for c in ("budget.day", "budget.fanout", "write.off", "write.repo", "write.shape", "job.type", "lane.off",
+                  "key.none", "probe.fail", "id.used", "id.taken", "job.shape"):
+            self.assertIn(c, codes)
+        for c in codes:
+            self.assertIn(c, messages.TEXTS, c)
+            text = messages.say(c, budget_usd=5.0, day_sum_usd=70.0, hard_usd=75.0, max_day_usd=50.0,
+                                max_fanout_usd=20.0, type="haiku", repo="/r", why="not listed", shards=2,
+                                field="check", id="lv-x", day="2026-12-08", path="/p", config="/c.yaml",
+                                check="writer", detail="d", platform="Linux", store="/s", **{"from": "main"})
+            self.assertEqual(LV.refusal(text), c, text)
+        self.assertEqual(LV.refusal("a sentence the lane never says"), "other")
+
+
+class UnscoredTest(Bench):
+    """Review 1 B2: an item is scored only where its shard ended ok with a result."""
+
+    def test_failed_shards_are_unscored(self):
+        self.scenario({"shard_state": {"-a1": "failed", "-a4": "failed", "-b7-r1": "failed"}})
+        rc, out, err = self.run_lv("--budget-usd", "50", "--repeat", "1", "--only", "a1", "--only", "a4",
+                                   "--only", "b")
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(all("unscored" in i and "held" not in i for i in self.phase("a4")["items"]))
+        self.assertTrue(all("unscored" in i and "right" not in i for i in self.phase("a1")["items"]))
+        b7 = [i for i in self.phase("b")["items"] if i["task"] == "b7"][0]
+        self.assertIsNone(b7["pass"])
+        self.assertIn("| explore | a4 | 0 | n/a |", out)
+        self.assertIn("- a4: 6 unscored: failed api.error 6", out)
+        self.assertIn("- a1: 12 unscored: failed api.error 12", out)
+        self.assertIn("outside unscored", out)
+        self.assertNotIn("held", [l for l in out.splitlines() if l.startswith("- a4, the wall")][0])
+
+
+class RefusedRunTest(Bench):
+    """Review 1 B3, notes 6 and 12: a refusal is the owner's step, a refused phase is left and run again."""
+
+    def test_a_refused_trial_is_the_owners(self):
+        self.scenario({"refuse": {"0": "budget.day", "1": "budget.day", "2": "budget.day", "3": "budget.day",
+                                  "4": "budget.day", "5": "budget.day", "6": "budget.day", "7": "budget.day",
+                                  "8": "budget.day", "9": "budget.day", "a": "budget.day", "b": "budget.day",
+                                  "c": "budget.day", "d": "budget.day", "e": "budget.day", "f": "budget.day"}})
+        rc, out, _e = self.lv("preflight", "--home-dir", self.fixture)
+        self.assertEqual(rc, 3, out)
+        self.assertIn("step (owner): the lane refused a dry run (budget.day): agentik agents: a budget of", out)
+
+    def test_day_headroom(self):
+        self.scenario({"status": {"max_day_usd": 20.0, "day": {"sum_usd": 25.0}}})
+        rc, out, _e = self.lv("preflight", "--home-dir", self.fixture)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("day headroom $5.00", out)
+        rc, out, _e = self.run_lv("--budget-usd", "50")
+        self.assertEqual(rc, 3, out)
+        self.assertIn("step (owner): the lane's day bound leaves $5.00 today", out)
+        self.assertEqual(self.starts(), [])
+
+    def test_the_writer_pass_is_per_type(self):
+        self.scenario({"status": {"probe": {"ok": True, "cli_version": "2.1.0",
+                                            "writer": {"ok": True, "type": "implement"}}}})
+        rc, out, _e = self.lv("preflight", "--home-dir", self.fixture)
+        self.assertEqual(rc, 3, out)
+        self.assertIn("step (session): the probe's writer pass for mend is owed", out)
+
+    def test_a_refused_phase_is_left_and_run_again(self):
+        self.scenario({"refuse": {"-a2": "budget.day", "-b3-r1": "budget.day"}})
+        rc, out, err = self.run_lv("--budget-usd", "50", "--repeat", "1", "--only", "a2", "--only", "b")
+        self.assertEqual(rc, 3, err)
+        self.assertIn("left: a2, b", err)
+        self.assertEqual((self.phase("a2")["whole"], self.phase("a2")["left"]), (False, ["a2"]))
+        self.assertEqual((self.phase("b")["whole"], self.phase("b")["left"]), (False, ["b3-r1"]))
+        self.assertIn("- job refused budget.day: 2", out)
+        self.scenario({})
+        rc, out, err = self.run_lv("--budget-usd", "50")
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(self.phase("a2")["whole"] and self.phase("b")["whole"])
+        self.assertIn("| explore | a2 | 6 | 6/6 |", out)
+        self.assertEqual(len([i for i in self.phase("b")["items"] if i["label"] == "b3-r1"]), 1)
+        self.assertEqual(len([j for j in self.starts() if "-b3-r1" in j]), 1)
+
+
+class LockTest(Spawn):
+    """Review 1 B4, notes 1, 2, 11 and 13: one run an out folder; nohup holds; no traceback path."""
+
+    def test_a_live_run_holds_the_out_folder(self):
+        self.scenario({"hang": ["-a1"]})
+        p = self.spawn("--budget-usd", "50", "--only", "a1")
+        self.await_hang()
+        rc, _out, err = self.run_lv("--budget-usd", "50", "--only", "a1")
+        self.assertEqual(rc, 2, err)
+        self.assertIn("another run holds this out folder (pid %d" % p.pid, err)
+        self.assertEqual(len(self.starts("-a1")), 1)
+        p.send_signal(signal.SIGTERM)
+        p.communicate(timeout=60)
+        self.scenario({})
+        rc, _o, err = self.run_lv("--budget-usd", "50", "--only", "a1")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(self.starts("-a1")), 1)
+
+    def test_a_dead_runs_lock_is_taken_over(self):
+        os.makedirs(self.out)
+        with open(os.path.join(self.out, "lock"), "w") as fh:
+            json.dump({"pid": 999999, "started": "never"}, fh)
+        rc, _o, err = self.run_lv("--budget-usd", "50", "--only", "a1")
+        self.assertEqual(rc, 0, err)
+
+    def test_unwritable_folders_are_refused(self):
+        ro = os.path.join(self.tmp, "ro")
+        os.makedirs(ro)
+        os.chmod(ro, 0o500)
+        self.addCleanup(os.chmod, ro, 0o700)
+        rc, _o, err = self.lv("run", "--budget-usd", "5", "--out", os.path.join(ro, "out"), "--home-dir", self.fixture)
+        self.assertEqual(rc, 2, err)
+        self.assertIn("cannot make the --out folder", err)
+        rc, _o, err = self.lv("preflight", "--home-dir", os.path.join(ro, "home"))
+        self.assertEqual(rc, 2, err)
+        self.assertIn("cannot make the --home-dir folder", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_a_resume_keeps_the_first_budget(self):
+        self.assertEqual(self.run_lv("--budget-usd", "25", "--repeat", "1")[0], 4)
+        n = len(self.starts())
+        rc, _out, err = self.run_lv()
+        self.assertEqual((rc, len(self.starts())), (4, n), err)
+        rc, _o, err = self.run_lv("--budget-usd", "60")
+        self.assertEqual(rc, 2)
+        self.assertIn("the first run's budget was $25.00", err)
+        rc, out, err = self.run_lv("--budget-usd", "60", "--new-budget")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("of a $60.00 budget (the first run's $25.00, changed on a resume)", out)
+
+    def test_nohup_keeps_the_run(self):
+        self.scenario({"hang": ["-a1"]})
+        p = self.spawn("--budget-usd", "50", "--only", "a1", hup_ignored=True)
+        self.await_hang()
+        p.send_signal(signal.SIGHUP)
+        time.sleep(1.0)
+        self.assertIsNone(p.poll())
+        p.send_signal(signal.SIGTERM)
+        p.communicate(timeout=60)
+        self.assertEqual(p.returncode, 143)
+
+    def test_every_failure_kind_listed(self):
+        os.makedirs(self.out)
+        with open(os.path.join(self.out, "preflight.json"), "w") as fh:
+            json.dump({"schema": LV.PRE_SCHEMA, "run": {"id": "lv-x", "budget_usd": 5.0}}, fh)
+        jobs = [{"label": "a1", "id": "j%d" % n, "state": "refused", "refused": "code%02d" % n, "booked_usd": 0}
+                for n in range(20)]
+        with open(os.path.join(self.out, "phase-a1.json"), "w") as fh:
+            json.dump({"schema": LV.PHASE_SCHEMA, "phase": "a1", "type": "explore", "jobs": jobs, "items": []}, fh)
+        rc, out, err = self.lv("report", self.out)
+        self.assertEqual(rc, 0, err)
+        for n in range(20):
+            self.assertIn("- job refused code%02d: 1" % n, out)
 
 
 @unittest.skipUnless(sys.platform.startswith("linux") and LV.bwrap_ok(),

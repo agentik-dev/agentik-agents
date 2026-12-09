@@ -250,13 +250,22 @@ def dry(path):
     return rc, plan if isinstance(plan, dict) else None, err
 
 
+# each refusal by words that only its own sentence in the lane's messages.py holds, the most specific
+# first: the day's sentence holds "hard bound" too (review 1 B1)
+REFUSALS = (("the day's hard bound", "budget.day"), ("the fan-out's hard bound", "budget.fanout"),
+            ("the writing type is off", "write.off"), ("is not a repo the writing type may write", "write.repo"),
+            ("a writing job holds exactly one shard", "write.shape"), ("is not a local branch of", "write.from"),
+            ("is not a shard type", "job.type"), ("the API lane is off", "lane.off"),
+            ("no wall is proved on", "wall.platform"), ("no API key is stored", "key.none"),
+            ("check failed", "probe.fail"), ("is already in the log for", "id.used"),
+            ("is taken:", "id.taken"), ("is wrong:", "job.shape"))
+
+
 def refusal(err):
-    """A refusal's code, from its stderr text: the lane prints refusals as text."""
+    """A refusal's code, from its stderr text: the lane prints refusals as text, never JSON."""
     t = err or ""
-    for word, c in (("hard bound", "budget.fanout"), ("the day", "budget.day"), ("write_repos", "write.repo"),
-                    ("is not a shard type", "job.type"), ("one shard", "write.shape"), ("is off", "lane.off"),
-                    ("no API key", "key.none"), ("probe", "probe"), ("is wrong", "job.shape")):
-        if word in t:
+    for words, c in REFUSALS:
+        if words in t:
             return c
     return "other"
 
