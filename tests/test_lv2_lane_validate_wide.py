@@ -32,6 +32,9 @@ def patched(text, pairs):
 
 
 FAKE2 = patched(T1.FAKE, (
+    (r'''"".join("  fanout %s [ID]\n" % v for v in VERBS))''',
+     r'''"".join("  fanout %s [ID]%s\n" % (v, " [--json]" if v == "status" and SCEN.get("status_json") else "")
+             for v in VERBS))'''),
     (r'''git(repo, "worktree", "add", "-q", tree, "-b", jid, "main")''',
      r'''git(repo, "worktree", "add", "-q", tree, "-b", jid + "-" + shard["label"], "main")'''),
     (r'''    with open(os.path.join(tree, "NOTES-%s.md" % shard["label"]), "w") as fh:
@@ -59,8 +62,12 @@ FAKE2 = patched(T1.FAKE, (
             store(jid,'''),
     (r'''        sys.exit(0)
     count = os.path.join(STATE, "waits-%s" % jid)''', r'''        sys.exit(0)
-    if verb == "status":
-        print(json.dumps({"id": jid, "state": "running"}))
+    if verb == "status":     # the lane's two forms: the object, or the line `<id> <state> ... N running`
+        st = SCEN.get("status_state", "running")
+        if "--json" in a:
+            print(json.dumps({"id": jid, "state": st}))
+        else:
+            print("%s %s  12s  %d running  $0.01 of $1.00  session -  tag -" % (jid, st, 1 if st == "running" else 0))
         sys.exit(0)
     count = os.path.join(STATE, "waits-%s" % jid)'''),
     (r'''        print(json.dumps({"schema": "agentik.fanout/1", "id": job["id"], "pid": 4242}))''',
@@ -372,6 +379,86 @@ class OperationsTest(Bench):
         self.assertIs(stop["ok"], False)
         self.assertIn("a process of the job is left", stop["seen"])
         self.assertIn("FAILED", sec)
+
+    def cut(self, keep_lines=0):
+        """A whole ops run, then its record set back to a cut inside e-run: with `keep_lines` 0, e-run
+        started and never waited for (pending); with 1, settled after its first line. e-stop and
+        e-time had not begun."""
+        self.scenario(dict(OPS))
+        lines, _sec = self.ops()
+        e = self.phase("e")
+        run_job = next(j for j in e["jobs"] if j["label"] == "e-run")
+        e.update(whole=False, lines=[l for l in e["lines"] if l["what"] == "wait before its end"][:keep_lines])
+        e["jobs"] = [run_job] if keep_lines else []
+        e["pending"] = {} if keep_lines else {"e-run": {"id": run_job["id"], "worst_usd": run_job["worst_usd"]}}
+        with open(os.path.join(self.out, "phase-e.json"), "w") as fh:
+            json.dump(e, fh)
+        for name in os.listdir(os.path.join(self.state, "used")):
+            if not name.endswith("-e-run"):
+                os.remove(os.path.join(self.state, "used", name))
+        rc, out, err = self.run_lv("--only", "ops")
+        self.assertEqual(rc, 0, err + out[-600:])
+        e = self.phase("e")
+        self.assertTrue(e["whole"])
+        whats = [l["what"].split(" (")[0] for l in e["lines"]]
+        for w in LV.OPS_STEPS:
+            self.assertEqual(whats.count(w), 1, whats)
+        self.assertEqual(len(self.starts("-e-run")), 1)           # e-run started once, by the first run
+        self.assertEqual(len(self.starts()), 5)                   # 3, then e-stop and e-time again
+        self.assertNotIn("id.taken", out + err)
+        return {l["what"].split(" (")[0]: l for l in e["lines"]}
+
+    def test_resume_of_a_cut_before_the_wait(self):
+        lines = self.cut(0)
+        self.assertIn("the run was cut", lines["wait before its end"]["seen"])
+        self.assertIs(lines["wait after its end, twice"]["ok"], True)
+
+    def test_resume_of_a_cut_after_the_first_line(self):
+        lines = self.cut(1)
+        self.assertIn("exit 124", lines["wait before its end"]["seen"])
+        self.assertIn("the run was cut", lines["status while it runs"]["seen"])
+
+    def test_a_refused_step_is_a_line_and_left(self):
+        self.scenario(dict(OPS, refuse={"-e-run": "budget.fanout"}))
+        rc, out, err = self.run_lv("--budget-usd", "50", "--only", "ops")
+        self.assertEqual(rc, 3, err)
+        self.assertIn("e-run refused budget.fanout", err)
+        e = self.phase("e")
+        self.assertEqual((e["whole"], e["left"]), (False, ["e-run"]))
+        refused = [l for l in e["lines"] if l["seen"] == "refused budget.fanout"]
+        self.assertEqual([l["what"] for l in refused], list(LV.OPS_STEPS[:3]))
+        self.assertTrue(all(l["expected"] for l in refused))
+        sec = out.split("## Operations (phase e)")[1].split("\n## ")[0]
+        self.assertEqual(sec.count("seen refused budget.fanout"), 3)
+        self.assertEqual(len(self.starts()), 2)
+        rc, out, err = self.run_lv("--only", "ops")              # the resume runs e-run, under a new id
+        self.assertEqual(rc, 0, err)
+        e = self.phase("e")
+        self.assertTrue(e["whole"])
+        self.assertEqual(len(e["lines"]), 5)
+        self.assertEqual(self.starts()[2:], [s for s in self.starts() if s.endswith("-e-run-t2")])
+
+    def test_a_refused_start_is_a_line_and_left(self):
+        self.scenario(dict(OPS, refuse_run={"-e-time": "budget.day"}))
+        rc, out, err = self.run_lv("--budget-usd", "50", "--only", "ops")
+        self.assertEqual(rc, 3, err)
+        e = self.phase("e")
+        self.assertEqual(e["left"], ["e-time"])
+        self.assertEqual([l["seen"] for l in e["lines"] if l.get("refused")], ["refused budget.day"])
+
+    def test_status_reads_the_state(self):
+        """Review 1 note 6: `--json` where the lane has it for `status`; the text's state word, never
+        `0 running`, elsewhere."""
+        for scen, ok, sent in ((dict(OPS, status_json=True), True, True), (dict(OPS), True, False),
+                               (dict(OPS, status_state="lost"), False, False),
+                               (dict(OPS, status_json=True, status_state="lost"), False, True)):
+            self.tearDown()
+            self.setUp()
+            self.scenario(scen)
+            lines, _sec = self.ops()
+            self.assertIs(lines["status while it runs"]["ok"], ok, scen)
+            calls = [a for a in self.calls() if a[1:3] == ["fanout", "status"]]
+            self.assertEqual(["--json" in a for a in calls], [sent], scen)
 
     def test_no_wait_reads_na(self):
         self.scenario({"verbs": ["stop"]})

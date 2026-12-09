@@ -2083,7 +2083,8 @@ def run_ops(run, key):
     run.resume_pending(ph)
     if not isinstance(ph.rec.get("lines"), list):
         ph.rec["lines"] = []
-    lines = ph.rec["lines"]
+    # a step whose job was refused is run again by a resume, under a new id (review 1 B2)
+    ph.rec["lines"] = lines = [l for l in ph.rec["lines"] if not (isinstance(l, dict) and l.get("refused"))]
     if not run.detach:
         ph.rec.update(whole=True, note="n/a: the lane has no fanout wait, so no detached job runs")
         ph.save()
@@ -2095,6 +2096,8 @@ def run_ops(run, key):
         ph.save()
 
     def start(label, prompt, timeout=None):
+        """The job's (jid, worst, plan, pid, t0), or a string: `refused <code>` where the dry run or
+        the start was refused (review 1 B2), `lost at its start` where the start failed."""
         jid = ph.jid("%s-%s" % (key["run"], label), label)
         if typ == "mend":
             job = writing_job(("e", "ops", prompt, (), None), "mend", repo, jid, label)
@@ -2105,7 +2108,7 @@ def run_ops(run, key):
             job["timeout_sec"] = timeout
         got = run.plan(ph, label, job)
         if got is None:
-            return None
+            return "refused %s" % (ph.rec["jobs"][-1].get("refused") or "other")
         path, worst, plan = got
         run.check(worst)
         run.begin(ph, label, jid, worst)
@@ -2114,8 +2117,10 @@ def run_ops(run, key):
         run.keep(jid, out)
         if rc not in (0, 124):
             why = (refusal(err), said(err)) if rc == 2 and not out.strip() else None
+            if why:
+                run.keep_err(jid, err)
             run.settle(ph, label, jid, worst, None, None, plan, state="lost", refused=why)
-            return None
+            return "refused %s" % why[0] if why else "lost at its start"
         pid = num(get(last_obj(out), "pid"))
         return jid, worst, plan, None if pid is None else int(pid), t0
 
@@ -2129,48 +2134,97 @@ def run_ops(run, key):
         obj = run.wait_end(jid, t0)
         return obj, run.settle(ph, label, jid, worst, obj, time.monotonic() - t0, plan, state="ended" if obj else "lost")
 
+    def settled(label):
+        """(entry, object) of a job of `label` an earlier run settled, from the phase's record and
+        raw/, or None: a resume writes its lines from that and never starts its id again (review 1 B2)."""
+        js = [j for j in ph.rec["jobs"] if isinstance(j, dict) and j.get("label") == label and j.get("state") != "refused"]
+        if not js:
+            return None
+        obj = read_json(os.path.join(run.out, "raw", "%s.lane.json" % js[-1].get("id")))
+        return js[-1], obj if isinstance(obj, dict) and not obj.get("none") else None
+
     def states(entry):
         return ", ".join(sorted({"%s %s" % (s.get("state") or "n/a", s.get("reason") or "-")
                                  for s in entry.get("shards") or []})) or "no shard"
+
+    def status_of(jid):
+        """`fanout status`'s state: `--json` where preflight found it for the verb (review 1 note 6),
+        else the state word of the text line, which follows the id; `0 running` is no state."""
+        if pre.get("status_json") == "yes":
+            rc, out, _err = lane(["fanout", "status", jid, "--json"], timeout=120)
+            st = get(last_obj(out), "state")
+            return rc, st if isinstance(st, str) else None
+        rc, out, _err = lane(["fanout", "status", jid], timeout=120)
+        m = re.search(r"(?m)^\s*%s\s+([a-z-]+)\b" % re.escape(jid), out)
+        return rc, m.group(1) if m else None
+
+    cut = "not seen: the run was cut before it; the job ended %s"
     done = {str(l.get("what")).split(" (")[0] for l in lines if isinstance(l, dict)}
-    if OPS_STEPS[0] not in done:
-        j = start("e-run", OPS_ASK)
-        if j:
-            rc, _out = wait(j[0], 1)
-            line(OPS_STEPS[0], "exit 124, still running", "exit %d" % rc,
-                 True if rc == 124 else None if rc in (0, 1) else False)
-            rc, out, _err = lane(["fanout", "status", j[0]], timeout=120)
-            running = bool(re.search(r"\brunning\b", out))
-            line(OPS_STEPS[1], "exit 0, the job named running", "exit %d%s" % (rc, ", running" if running else ""),
-                 rc == 0 and running)
-            finish("e-run", j)
-            (rc1, out1), (rc2, out2) = wait(j[0], 5), wait(j[0], 5)
+    named = {OPS_STEPS[4]: "%s (timeout_sec %d)" % (OPS_STEPS[4], OPS_TIMEOUT)}
+    expect = {OPS_STEPS[0]: "exit 124, still running", OPS_STEPS[1]: "exit 0, the job named running",
+              OPS_STEPS[2]: "the same exit, 0 or 1, and the ended object each time",
+              OPS_STEPS[3]: "the shard stopped, booked at most its grant, no process of the job left",
+              OPS_STEPS[4]: "the shard ended by its timeout, booked at most its grant"}
+    left = []
+    for label, prompt, timeout, steps in (("e-run", OPS_ASK, None, OPS_STEPS[:3]),
+                                          ("e-stop", OPS_LONG, None, OPS_STEPS[3:4]),
+                                          ("e-time", OPS_LONG, OPS_TIMEOUT, OPS_STEPS[4:])):
+        todo = [s for s in steps if s not in done]
+        if not todo:
+            continue
+        was = settled(label)
+        j = None if was else start(label, prompt, timeout)
+        if isinstance(j, str):
+            for s in todo:
+                lines.append({"what": named.get(s, s), "expected": expect[s], "seen": j,
+                              "ok": None if j.startswith("refused") else False, "refused": j.startswith("refused")})
+            ph.save()
+            if j.startswith("refused"):
+                left.append(label)
+            continue
+        if label == "e-run":
+            if was:
+                for s in todo:
+                    if s != OPS_STEPS[2]:
+                        line(s, expect[s], cut % states(was[0]), None)
+            else:
+                rc, _out = wait(j[0], 1)
+                line(OPS_STEPS[0], expect[OPS_STEPS[0]], "exit %d" % rc,
+                     True if rc == 124 else None if rc in (0, 1) else False)
+                rc, st = status_of(j[0])
+                line(OPS_STEPS[1], expect[OPS_STEPS[1]], "exit %d, %s" % (rc, st or "no state"),
+                     rc == 0 and st == "running")
+                finish("e-run", j)
+            jid = was[0]["id"] if was else j[0]
+            (rc1, out1), (rc2, out2) = wait(jid, 5), wait(jid, 5)
             same = rc1 == rc2 and ended(rc1, out1) is not None and ended(rc2, out2) is not None
-            line(OPS_STEPS[2], "the same exit, 0 or 1, and the ended object each time",
+            line(OPS_STEPS[2], expect[OPS_STEPS[2]],
                  "exit %d then %d%s" % (rc1, rc2, "" if same else ", not the ended object"), same)
-    if OPS_STEPS[3] not in done:
-        j = start("e-stop", OPS_LONG)
-        if j:
-            rc0, _out = wait(j[0], 2)
-            lane(["fanout", "stop", j[0]], timeout=120)
-            obj, entry = finish("e-stop", j)
-            left = procs_left(j[0], j[3])
+        elif label == "e-stop":
+            if was:
+                entry, obj = was
+                left_, rc0, grant = procs_left(entry["id"], None), None, entry.get("worst_usd")
+            else:
+                rc0, _out = wait(j[0], 2)
+                lane(["fanout", "stop", j[0]], timeout=120)
+                obj, entry = finish("e-stop", j)
+                left_, grant = procs_left(j[0], j[3]), j[1]
             seen = "%s%s; booked %s of %s; %s" % (
-                "" if rc0 == 124 else "it ended before the stop; ", states(entry), usd(entry.get("booked_usd")), usd(j[1]),
-                "no process left" if not left else "a process of the job is left (pid %s)" % ", ".join(map(str, left)))
-            ok = bool(obj) and not left and (entry.get("booked_usd") or 0.0) <= j[1] + 1e-9 and \
+                "the run was cut before the stop was seen; " if was else "" if rc0 == 124 else "it ended before the stop; ",
+                states(entry), usd(entry.get("booked_usd")), usd(grant),
+                "no process left" if not left_ else "a process of the job is left (pid %s)" % ", ".join(map(str, left_)))
+            ok = bool(obj) and not left_ and (entry.get("booked_usd") or 0.0) <= (grant or 0.0) + 1e-9 and \
                 any(s.get("state") == "stopped" for s in entry.get("shards") or [])
-            line(OPS_STEPS[3], "the shard stopped, booked at most its grant, no process of the job left", seen,
-                 False if left else ok if rc0 == 124 else None)
-    if OPS_STEPS[4] not in done:
-        j = start("e-time", OPS_LONG, OPS_TIMEOUT)
-        if j:
-            obj, entry = finish("e-time", j)
+            line(OPS_STEPS[3], expect[OPS_STEPS[3]], seen, False if left_ else ok if rc0 == 124 else None)
+        else:
+            entry, obj = was if was else finish("e-time", j)[::-1]
+            grant = entry.get("worst_usd") if was else j[1]
             timed = any("time" in "%s %s" % (s.get("state"), s.get("reason")) for s in entry.get("shards") or [])
-            line("%s (timeout_sec %d)" % (OPS_STEPS[4], OPS_TIMEOUT), "the shard ended by its timeout, booked at most its grant",
-                 "%s; booked %s of %s" % (states(entry), usd(entry.get("booked_usd")), usd(j[1])),
-                 bool(obj) and timed and (entry.get("booked_usd") or 0.0) <= j[1] + 1e-9)
-    ph.rec["whole"] = True
+            line(named[OPS_STEPS[4]], expect[OPS_STEPS[4]],
+                 "%s; booked %s of %s" % (states(entry), usd(entry.get("booked_usd")), usd(grant)),
+                 bool(obj) and timed and (entry.get("booked_usd") or 0.0) <= (grant or 0.0) + 1e-9)
+    ph.rec["left"] = left
+    ph.rec["whole"] = not left
     ph.save()
 
 
@@ -2182,7 +2236,7 @@ def ops_lines(rec):
         if isinstance(l, dict):
             L.append("- %s: expected %s; seen %s; %s" % (l.get("what"), l.get("expected"), l.get("seen"),
                                                          "ok" if l.get("ok") is True else "FAILED" if l.get("ok") is False
-                                                         else "not judged"))
+                                                         else "left for a resume" if l.get("refused") else "not judged"))
     return L or ["- no step ended"]
 
 
@@ -2368,6 +2422,8 @@ def preflight(home, budget=None):
     rec["backend"] = next((b for b in ("bwrap", "sandbox-exec") if re.search(r"\b%s\b" % b, out)), None)
     helps = "\n".join(lane(a, timeout=120)[1] for a in (["--help"], ["fanout", "--help"]))
     rec["verbs"] = {v: "yes" if re.search(r"fanout\s+(\[[^\]]*\]\s+)?%s\b" % v, helps) else "no" for v in VERBS}
+    # `fanout status ... [--json]` (review 1 note 6), kept beside `verbs` so lv1's report does not move
+    rec["status_json"] = "yes" if re.search(r"fanout\s+status\b[^\n|]*--json", helps) else "no"
     if st and rec["enabled"] is False:
         steps.append(("owner", "enabled", "the API lane is off: its user file must say `enabled: true` under `api:`"))
     if rec["key"] is False:
