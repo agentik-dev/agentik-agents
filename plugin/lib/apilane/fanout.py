@@ -224,6 +224,7 @@ class _Slot(object):
         self.exclude = None
         self.wrec = None        # its settled record
         self.settling = False
+        self.settled = threading.Event()    # set once its record is in `wrec` (review 1 B3)
         self.hold_why = None
         self.made = False       # the lane's `worktree add` made its worktree
         self.roots_state = None
@@ -526,10 +527,11 @@ def _write_end(slot, settle_one):
         return rec
     if slot.thread is not None:
         slot.thread.join(60)
-    if slot.wrec is None:       # a thread that did not settle in time: this one does
-        settle_one(slot, slot.result.state)
+    # a thread that did not settle in time: this one does, or waits on the settle in flight
+    # (review 1 B3), so the record is never None
+    settle_one(slot, slot.result.state)
     rec = slot.wrec
-    if rec is not None and rec["state"] != slot.result.state:
+    if rec["state"] != slot.result.state:
         slot.result = slot.result._replace(state=rec["state"])
     return rec
 
@@ -629,28 +631,41 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
                 return why
 
             def settle_one(slot, shard_state):
+                """Settle the shard once; a second caller waits on the settle in flight, so a
+                record is there when this returns (review 1 B3)."""
                 with state.cond:
-                    if slot.settling:
-                        return
+                    mine = not slot.settling
                     slot.settling = True
+                if not mine:
+                    slot.settled.wait()
+                    return
+
+                def failed(why):
+                    return dict(slot.w, head=slot.w["from_sha"], paths=[], ignored=[],
+                                commit="refused:git", refused=[], state=shard_state, error=why)
                 try:
-                    rec = settle_write(slot.w, state=shard_state, label=slot.shard.label,
-                                       run=slot.run, key=value, home=roots.home,
-                                       kind=slot.shard.type, lock=lock)
-                except Exception as e:   # noqa: BLE001 -- the record says it; the others go on
-                    rec = dict(slot.w, head=slot.w["from_sha"], paths=[], ignored=[],
-                               commit="refused:git", refused=[], state=shard_state,
-                               error="error:%s" % type(e).__name__)
-                path = os.path.join(roots.state, "runs", slot.run, "run.json")
-                try:
-                    with open(path) as fh:
-                        run_rec = json.load(fh)
-                    run_rec.update(rec)
-                    _run._write_json(path, run_rec)
-                except (OSError, ValueError):
-                    pass
-                slot.wrec = rec
-                emit("write.end", run=slot.run, write=rec)
+                    try:
+                        rec = settle_write(slot.w, state=shard_state, label=slot.shard.label,
+                                           run=slot.run, key=value, home=roots.home,
+                                           kind=slot.shard.type, lock=lock)
+                    except Exception as e:   # noqa: BLE001 -- the record says it; the others go on
+                        rec = failed("error:%s" % type(e).__name__)
+                    if not isinstance(rec, dict) or not rec.get("commit"):
+                        rec = failed("error:record")
+                    slot.wrec = rec
+                    path = os.path.join(roots.state, "runs", slot.run, "run.json")
+                    try:
+                        with open(path) as fh:
+                            run_rec = json.load(fh)
+                        run_rec.update(rec)
+                        _run._write_json(path, run_rec)
+                    except (OSError, ValueError):
+                        pass
+                finally:
+                    if slot.wrec is None:   # a BaseException in the settle: still a record
+                        slot.wrec = failed("error:interrupted")
+                    slot.settled.set()
+                emit("write.end", run=slot.run, write=slot.wrec)
 
             state.prepare, state.settle_one = prepare, settle_one
         previous = {}

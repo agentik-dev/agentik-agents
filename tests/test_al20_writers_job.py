@@ -681,6 +681,71 @@ class ReserveReleaseTest(Writers):
         self.assertEqual((kinds[0], kinds[-1], held, unsettled), ("reserve", "settle", 0.0, []))
 
 
+# -- review 1 B3: a settle the main thread's join outlasts -----------------------------------------
+
+class SettleInFlightTest(Writers):
+    """The main thread waits on a settle in flight, and every record is a dict with a commit."""
+
+    def short_joins(self):
+        real = threading.Thread.join
+
+        def join(thread, timeout=None):
+            return real(thread, 0.05 if timeout == 60 else timeout)
+        return mock.patch.object(threading.Thread, "join", join)
+
+    def run_slow(self, settle):
+        """Shard 2's settle holds until the main thread has given up its join."""
+        gate, where = threading.Event(), {}
+
+        def slow(w, **k):
+            where[k["run"]] = threading.current_thread() is threading.main_thread()
+            if k["run"] == "w1-02":
+                gate.wait(10)
+            return settle(w, **k)
+        timer = threading.Timer(0.5, gate.set)
+        timer.start()
+        self.addCleanup(timer.cancel)
+        with self.short_joins():
+            res = self.fan(self.job(kinds=("implement", "implement")),
+                           writes=lambda t, n: al9b.put(os.path.join(t, "f%d.txt" % n), "x\n"),
+                           settle_write=slow)
+        return res, where
+
+    def test_a_slow_settle_is_waited_on_on_its_own_thread(self):
+        res, where = self.run_slow(W.settle)
+        self.assertEqual([(w["branch"], w["commit"]) for w in res.write],
+                         [("w1-01", "ok"), ("w1-02", "ok")])
+        self.assertEqual(res.rc, 0)
+        self.assertEqual(where, {"w1-01": False, "w1-02": False})
+        self.assertEqual([e for e, _f in self.events if e == "write.end"], ["write.end"] * 2)
+
+    def test_a_slow_settle_that_raises_still_gives_a_record(self):
+        def settle(w, **k):
+            if k["run"] == "w1-02":
+                raise OSError("made-up fault")
+            return W.settle(w, **k)
+        res, _where = self.run_slow(settle)
+        self.assertEqual([(w["commit"], w.get("error")) for w in res.write],
+                         [("ok", None), ("refused:git", "error:OSError")])
+        self.assertEqual(res.rc, 1)
+
+    def test_a_settle_that_raises_or_returns_none(self):
+        def settle(w, **k):
+            if k["run"] == "w1-02":
+                raise ValueError("made-up fault")
+            if k["run"] == "w1-03":
+                return None
+            return W.settle(w, **k)
+        res = self.fan(self.job(kinds=("implement",) * 3),
+                       writes=lambda t, n: al9b.put(os.path.join(t, "f%d.txt" % n), "x\n"),
+                       settle_write=settle)
+        self.assertEqual([(w["commit"], w.get("error")) for w in res.write],
+                         [("ok", None), ("refused:git", "error:ValueError"),
+                          ("refused:git", "error:record")])
+        self.assertTrue(all(isinstance(w, dict) for w in res.write))
+        self.assertEqual(res.rc, 1)
+
+
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--pin-cli"]:
         case = Writers("run")
