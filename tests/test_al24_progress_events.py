@@ -217,6 +217,167 @@ class PipeTest(Stream):
         self.assertLess(self.took, 12)
 
 
+# -- review 1 (build 3): a stand-in CLI whose modes are the reviewer's probes ----------------
+FAKE24 = r'''
+import json, os, sys, time
+RESULT = json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                     "terminal_reason": "completed", "result": "The answer is in a.py.",
+                     "total_cost_usd": 0.01, "num_turns": 1})
+def out(b):
+    os.write(1, b if isinstance(b, bytes) else b.encode())
+mode, args = sys.argv[1], sys.argv[2:]
+sys.stdin.read()
+run_dir = os.environ.get("CLAUDE_CODE_TMPDIR", "")
+if mode == "plant":     # turn 1 leaves links for turn 2, and swaps its own stderr file
+    os.symlink(args[0], os.path.join(run_dir, "events-2.jsonl"))
+    os.symlink(args[1], os.path.join(run_dir, ".stderr-2.part"))
+    part = os.path.join(run_dir, ".stderr-1.part")
+    os.unlink(part)
+    os.symlink(args[2], part)
+    os.write(2, b"TURN-ONE-STDERR\n")
+    out(RESULT + "\n")
+elif mode == "talk":
+    os.write(2, b"PLANTED-STDERR-TEXT from the helper\n")
+    out(json.dumps({"type": "system", "subtype": "init", "text": "PLANTED-STREAM-TEXT"}) + "\n")
+    out(RESULT + "\n")
+elif mode == "fast":
+    if args:
+        open(args[0], "w").close()
+    out(RESULT + "\n")
+elif mode == "every":
+    gap, end = float(args[0]), time.time() + float(args[1])
+    while time.time() < end:
+        out(json.dumps({"type": "system", "subtype": "x"}) + "\n")
+        time.sleep(gap)
+    out(RESULT + "\n")
+elif mode == "closeout":
+    out(RESULT + "\n")
+    os.close(1)
+    os.close(2)
+    time.sleep(float(args[0]))
+elif mode == "splice":
+    n = int(args[0])
+    out(json.dumps({"type": "system", "subtype": "a", "pad": "a" * 150}) + "\n")
+    out(b'{"type": "user", "x": "' + b"L" * n)
+    time.sleep(0.3)
+    out(b"M" * n)
+    time.sleep(0.3)
+    out(b"N" * 50 + b'"}\n')
+    time.sleep(0.3)
+    out(json.dumps({"type": "system", "subtype": "z"}) + "\n")
+    out(RESULT + "\n")
+'''
+
+
+class Lane(Stream):
+    """A turn of the real `run_shard` whose CLI is FAKE24 in `mode`, in a thread with its own
+    deadline, so a turn that blocks is a failure and never a hung suite."""
+
+    def go(self, mode, *args, turn=None, timeout=30, tick=None, stop=None, deadline=20):
+        fake = os.path.join(self.root, "fake24.py")
+        if not os.path.exists(fake):
+            with open(fake, "w") as fh:
+                fh.write(FAKE24)
+        shard = al1.pytypes.SimpleNamespace(label="s", type="explore", prompt="x\n")
+        box = {}
+
+        def body():
+            try:
+                box["r"] = RUN.run_shard(
+                    shard, grant_usd=0.5, fanout="f1", number=1, session="sess-1",
+                    roots=self.roots, lane=self.lane,
+                    claude=al1.mod("argv").find_claude(self.bin), dirs=[self.work],
+                    timeout_sec=timeout, key=self.key, tick=tick, stop=stop, turn=turn,
+                    wrap=lambda argv, **kw: [sys.executable, "-I", fake, mode] + list(args))
+            except BaseException as e:   # noqa: BLE001 -- raised again in the test's thread
+                box["e"] = e
+        t0 = time.monotonic()
+        th = threading.Thread(target=body, daemon=True)
+        th.start()
+        th.join(deadline)
+        self.took = time.monotonic() - t0
+        if th.is_alive():
+            for p in getattr(self, "fifos", ()):     # release a thread blocked in an open
+                try:
+                    os.close(os.open(p, os.O_RDONLY | os.O_NONBLOCK))
+                except OSError:
+                    pass
+            th.join(10)
+            self.fail("the turn did not end within %s s" % deadline)
+        if "e" in box:
+            raise box["e"]
+        return box["r"]
+
+    def read(self, name, mode="rb"):
+        with open(os.path.join(self.run_dir, name), mode) as fh:
+            return fh.read()
+
+
+class PlantedTest(Lane):
+    """B1: the lane makes its stderr and events files itself and follows no link to them."""
+
+    def test_links_planted_by_turn_one_are_never_followed(self):
+        outside = os.path.join(self.root, "outside")
+        os.makedirs(outside)
+        files = {}
+        for name, text in (("events", b"USER FILE A\n"), ("err", b"USER FILE B\n"),
+                           ("secret", b"OUTSIDE-SECRET-CONTENT\n")):
+            files[name] = os.path.join(outside, name + ".txt")
+            with open(files[name], "wb") as fh:
+                fh.write(text)
+        before = {p: open(p, "rb").read() for p in files.values()}
+        r1 = self.go("plant", files["events"], files["err"], files["secret"])
+        self.assertEqual(r1.state, "ok")
+        st1 = self.read("stderr.txt")
+        self.assertIn(b"TURN-ONE-STDERR", st1)            # the turn's own, through the lane's fd
+        self.assertNotIn(b"OUTSIDE-SECRET", st1)
+        r2 = self.go("talk", turn=2)
+        self.assertEqual(r2.state, "ok")
+        for p, text in before.items():
+            self.assertEqual(open(p, "rb").read(), text, p)
+        self.assertFalse(os.path.islink(os.path.join(self.run_dir, "events-2.jsonl")))
+        self.assertIn(b"PLANTED-STREAM-TEXT", self.read("events-2.jsonl"))
+        self.assertIn(b"PLANTED-STDERR-TEXT", self.read("stderr-2.txt"))
+        self.assertEqual(os.stat(os.path.join(self.run_dir, "events-2.jsonl")).st_mode & 0o777,
+                         0o600)
+
+    def test_a_folder_at_the_events_path_ends_the_turn_before_its_process(self):
+        os.makedirs(os.path.join(self.run_dir, "events-2.jsonl", "inner"))
+        ran = os.path.join(self.root, "ran")
+        r = self.go("fast", ran, turn=2, deadline=15)
+        self.assertEqual((r.state, r.reason, r.cost_usd), ("wall", "wall:127", 0.0))
+        self.assertFalse(os.path.exists(ran), "the turn's process never started")
+        rec = self.run_rec()
+        self.assertEqual((rec["state"], rec["pid"]), ("wall", None))
+        self.assertFalse([n for n in os.listdir(self.run_dir) if n.endswith(".part")])
+        os.rmdir(os.path.join(self.run_dir, "events-2.jsonl", "inner"))
+        r = self.go("fast", ran, turn=2, deadline=15)     # an empty folder is removed
+        self.assertEqual(r.state, "ok")
+        self.assertTrue(os.path.isfile(os.path.join(self.run_dir, "events-2.jsonl")))
+
+    def test_a_fifo_at_either_path_is_removed_and_the_turn_runs_on_fresh_files(self):
+        os.makedirs(self.run_dir)
+        self.fifos = [os.path.join(self.run_dir, n) for n in (".stderr-2.part", "events-2.jsonl")]
+        for p in self.fifos:
+            os.mkfifo(p)
+        r = self.go("talk", turn=2, deadline=15)
+        self.assertEqual(r.state, "ok")
+        self.assertLess(self.took, 15)
+        self.assertIn(b"PLANTED-STREAM-TEXT", self.read("events-2.jsonl"))
+        self.assertIn(b"PLANTED-STDERR-TEXT", self.read("stderr-2.txt"))
+
+    def test_the_jobs_events_file_follows_no_link(self):
+        folder = os.path.join(self.root, "job")
+        os.makedirs(folder)
+        outside = os.path.join(self.root, "outside.txt")
+        with open(outside, "wb") as fh:
+            fh.write(b"USER FILE\n")
+        os.symlink(outside, os.path.join(folder, PROG.NAME))
+        self.assertIsNone(PROG.open_for(folder))
+        with open(outside, "rb") as fh:
+            self.assertEqual(fh.read(), b"USER FILE\n")
+
+
 class EnvTest(Stream):
     def test_the_switch_is_in_every_turns_environment(self):
         e = ENV.build(key=KEY, run_dir="/r", home="/h", path="/usr/bin")

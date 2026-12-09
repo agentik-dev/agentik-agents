@@ -206,21 +206,28 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
                            path=os.pathsep.join((os.path.dirname(claude),) + SYSTEM_PATH),
                            proxy=getattr(lane, "proxy", None),
                            ca_file=getattr(lane, "ca_file", None))
-    # al24 R2, N16: stderr goes to a file, so no pipe the lane does not read can stall the turn
+    # al24 R2, N16: stderr goes to a file, so no pipe the lane does not read can stall the turn.
+    # Review 1 B1: the helper writes its run folder, so the lane makes both of the turn's files
+    # itself (`_fresh`) before the process starts; a path it cannot make ends the turn as one
+    # whose process cannot be started.
     err_part = os.path.join(run_dir, ".stderr-%d.part" % (turn if suffix else 1))
-    err_fd = os.open(err_part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    events_path = os.path.join(run_dir, "events-%d.jsonl" % (turn if suffix else 1))
+    err_fd = events_fd = None
     try:
+        err_fd = _fresh(err_part)
+        events_fd = _fresh(events_path, os.O_APPEND)
         child = subprocess.Popen(walled, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                  stderr=err_fd, env=child_env, cwd=tree or run_dir,
                                  start_new_session=True, close_fds=True)
     except OSError:
-        os.close(err_fd)
-        _unlink(err_part)
+        for fd, path in ((err_fd, err_part), (events_fd, events_path)):
+            if fd is not None:
+                os.close(fd)
+                _unlink(path)
         # Nothing was executed, so no request was made: zero is a measurement here.
         return finish("wall", "wall:127", 127, 0.0, False, None)
     finally:
         child_env = None
-    os.close(err_fd)
     record["pid"] = child.pid
     record["pid_started"] = _proc.started(child.pid)
     try:   # outside the wall; it gets the group id and the grace alone (O3)
@@ -235,15 +242,14 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
         # al21b N8: a stop that came before this process was recorded ends its group now
         _end_group(child)
 
-    events_path = os.path.join(run_dir, "events-%d.jsonl" % (turn if suffix else 1))
-    got = _read_turn(child, shard.prompt.encode(), secret, timeout_sec, events_path,
+    got = _read_turn(child, shard.prompt.encode(), secret, timeout_sec, events_fd,
                      tree=tree, tick=tick, note=note, stop=stop)
     timed_out = got["timed_out"]
     rc = child.returncode
     if watch:   # the child is reaped: one byte, and the watcher signals no one (O2)
         watch.communicate(b"x")
     text = got["result"]
-    errtext = note_text + _take(err_part)
+    errtext = note_text + _take(err_fd, err_part)
     envelope = None if timed_out else got["envelope"]
     billed = _cost(envelope)
     record["stream"] = {"lines": got["lines"], "bad": got["bad"], "dropped": got["dropped"],
@@ -287,15 +293,46 @@ def _unlink(path):
         pass
 
 
-def _take(path):
-    """The stderr file's text, then the file removed."""
+def _fresh(path, flags=0):
+    """A new file at `path` the lane made itself, open for reading and writing, mode 0600
+    (review 1 B1). Whatever stands there is removed first: an unlink, which follows no link, or
+    the rmdir of an empty folder. The create is exclusive and follows no link, so a link, a FIFO
+    or a folder a helper puts back is never opened; that, and any other fault, is an OSError."""
     try:
-        with open(path, "rb") as fh:
-            data = fh.read()
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
     except OSError:
-        data = b""
+        try:
+            os.rmdir(path)
+        except OSError:
+            pass
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    except OSError:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _take(fd, path):
+    """The stderr file's text, read through the descriptor the lane made it with and never by
+    its path (review 1 B1); then the descriptor closed and the entry at the path removed."""
+    chunks = []
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        while True:
+            chunk = os.read(fd, 1 << 20)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
     _unlink(path)
-    return data.decode("utf-8", "replace")
+    return b"".join(chunks).decode("utf-8", "replace")
 
 
 def shown(text):
@@ -396,10 +433,11 @@ def _feed(stdin, data):
         pass
 
 
-def _read_turn(child, prompt, secret, timeout_sec, events_path, *, tree=None, tick=None,
+def _read_turn(child, prompt, secret, timeout_sec, fd, *, tree=None, tick=None,
                note=None, stop=None):
     """The turn read as it runs (al24 R2, R3, N1, N16): each stdout line scanned for the key,
-    then appended to the events file (0600, past STREAM_CAP counted and dropped), then parsed.
+    then appended to the events file (`fd`, the lane's own, closed here; past STREAM_CAP
+    counted and dropped), then parsed.
     The shard's thread wakes on a line or each WAKE_SEC, calls `tick` (the seconds it returns
     move the deadline), and ends the group at the deadline, on a stop or on the key."""
     q = queue.Queue()
@@ -410,8 +448,6 @@ def _read_turn(child, prompt, secret, timeout_sec, events_path, *, tree=None, ti
     needle = secret.encode() if secret else None
     box = {"lines": 0, "bad": 0, "dropped": 0, "turns": 0, "last": None, "ids": set(),
            "envelope": None, "result": "", "leak": False, "timed_out": False, "seen": False}
-    fd = os.open(events_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_APPEND, 0o600)
-    os.fchmod(fd, 0o600)
     size, carry, part, ended = 0, b"", b"", False
     deadline = time.monotonic() + timeout_sec
     last_tick = time.monotonic()

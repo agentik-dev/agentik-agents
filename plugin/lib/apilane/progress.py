@@ -40,7 +40,9 @@ class Events(object):
         self.path = path
         self.lock = threading.Lock()
         self.n = 0
-        self.fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_APPEND, 0o600)
+        # review 1 note 7: a link at the path is never followed
+        self.fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+                          | os.O_NOFOLLOW, 0o600)
         os.fchmod(self.fd, 0o600)
 
     def add(self, event, **fields):
