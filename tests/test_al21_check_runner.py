@@ -361,6 +361,107 @@ ls "$c"
         self.assertIsNone(check.read_regular(os.path.join(self.outside, "keep.txt"), 3))
 
 
+class SwapTest(Case):
+    """Review 1's B1: the worktree and the check's folder are read by `lstat`, as given and as
+    their real paths, before any real path is taken and before every command, so a check that
+    swaps either for a link (the wall lets it rename both, measured under `sandbox-exec`) gets
+    the next command refused, never run in the link's target."""
+
+    SWAP_WT = 'cd /; mv "$1" "$2/moved" && ln -s "$3" "$1" && echo swapped'
+    SWAP_CHECK = 'cd /; mv "$2" "$1/cmoved" && ln -s "$3" "$2" && echo swapped'
+
+    def sandboxed(self):
+        if BACKEND is None:
+            self.skipTest("no wall is proved on %s" % sys.platform)
+
+    def folder_refused(self, commands, **kw):
+        with self.assertRaises(check.CheckError) as cm:
+            self.check_run(commands, **kw)
+        self.assertEqual(cm.exception.code, "check.folder", cm.exception.fields)
+        return cm.exception.fields
+
+    def test_a_round_swaps_the_worktree_for_a_link(self):
+        # the reviewer's reproduction, with and without the wall's `.git` rule in play
+        self.sandboxed()
+        for git in (False, True):
+            with self.subTest(git=git):
+                if git:
+                    self.wt = self.home.mkdir("state", "wt-git")
+                    self.run_dir = self.home.mkdir("state", "run-git")
+                    self.home.mkdir("state", "wt-git", ".git")
+                c = os.path.join(self.run_dir, "check")
+                rec = self.check_run([["/bin/sh", "-c", self.SWAP_WT, "x", self.wt, c,
+                                       self.outside]])
+                self.assertEqual((rec[0]["exit"], rec[0]["tail"]), (0, "swapped\n"), rec)
+                self.assertTrue(os.path.islink(self.wt))
+                f = self.folder_refused([["/bin/sh", "-c", 'echo pwned > "$PWD/pwned.txt"']],
+                                        round_no=2)
+                self.assertEqual(f["path"], self.wt)
+                self.assertEqual(os.listdir(self.outside), [])
+                self.assertFalse(os.path.exists(os.path.join(self.run_dir, "log",
+                                                             "round-2-1.log")))
+
+    def test_a_round_swaps_the_check_folder_for_a_link(self):
+        self.sandboxed()
+        c = os.path.join(self.run_dir, "check")
+        rec = self.check_run([["/bin/sh", "-c", self.SWAP_CHECK, "x", self.wt, c, self.outside]])
+        self.assertEqual((rec[0]["exit"], rec[0]["tail"]), (0, "swapped\n"), rec)
+        self.folder_refused([["/bin/sh", "-c", 'echo pwned > "$HOME/../pwned.txt"']], round_no=2)
+        self.assertEqual(os.listdir(self.outside), [])
+
+    def test_a_swap_between_two_commands_of_a_round(self):
+        self.sandboxed()
+        c = os.path.join(self.run_dir, "check")
+        for script in (self.SWAP_WT, self.SWAP_CHECK):
+            with self.subTest(script=script):
+                self.wt = self.home.mkdir("state", "wt-%d" % len(script))
+                self.run_dir = self.home.mkdir("state", "run-%d" % len(script))
+                c = os.path.join(self.run_dir, "check")
+                f = self.folder_refused([["/bin/sh", "-c", script, "x", self.wt, c, self.outside],
+                                         ["/bin/sh", "-c", 'echo pwned > pwned.txt; '
+                                          'echo pwned > "$HOME/../pwned.txt"']])
+                self.assertEqual(f.get("command"), 2)
+                self.assertEqual(os.listdir(self.outside), [])
+                self.assertEqual(os.listdir(os.path.join(self.run_dir, "log")), ["round-1-1.log"])
+
+    def test_a_command_removes_the_worktree(self):
+        f = self.folder_refused([["/bin/rm", "-rf", self.wt], ["/bin/echo", "never"]])
+        self.assertIn("gone", f["why"])
+
+    def test_the_worktree_given_as_a_link(self):
+        link = os.path.join(self.home.root, "state", "wt-link")
+        os.symlink(self.wt, link)
+        dangling = os.path.join(self.home.root, "state", "wt-dangling")
+        os.symlink(os.path.join(self.outside, "nothing"), dangling)
+        plain = self.home.write("wt-file", "x\n")
+        for given in (link, dangling, plain):
+            with self.subTest(given=given):
+                f = self.refused("check.folder", [["/bin/echo", "x"]], worktree=given)
+                self.assertEqual(f["path"], given)
+                self.assertFalse(os.path.lexists(os.path.join(self.run_dir, "log")))
+
+    def test_the_run_folder_and_the_log_folder_given_as_links(self):
+        link = os.path.join(self.home.root, "state", "run-link")
+        os.symlink(self.run_dir, link)
+        self.refused("check.folder", [["/bin/echo", "x"]], run_dir=link)
+        os.symlink(self.outside, os.path.join(self.run_dir, "log"))
+        self.refused("check.folder", [["/bin/echo", "x"]])
+        self.assertEqual(os.listdir(self.outside), [])
+
+    def test_folders_that_nest(self):
+        # a run's folder in the worktree puts `<run>/log` in a write folder; a worktree in
+        # `<run>/check` or `<run>/log` is the same fault the other way round
+        inner = self.home.mkdir("state", "wt", "run")
+        self.refused("check.folder", [["/bin/echo", "x"]], run_dir=inner)
+        self.refused("check.folder", [["/bin/echo", "x"]], run_dir=self.wt)
+        for leaf in ("check", "log"):
+            wt = self.home.mkdir("state", "run", leaf, "wt")
+            with self.assertRaises(check.CheckError) as cm:
+                self.check_run([["/bin/echo", "x"]], worktree=wt, round_no=2)
+            self.assertEqual(cm.exception.code, "check.folder")
+            shutil.rmtree(os.path.join(self.run_dir, leaf))
+
+
 class CapTest(Case):
     """R6 on real child processes."""
 

@@ -8,7 +8,13 @@ that exits other than 0 or is cut. Every refusal is raised before anything runs,
 `argv[0]` that holds a slash, a miss on the lane's `PATH`, a file that is no executable regular
 file, a command whose folder the wall cannot guard), `check.env` (a name that is not
 `[A-Za-z_][A-Za-z0-9_]*`, a value that is no string or holds a NUL) and `check.folder` (the
-check's folder is there at round 1, or is no real folder at a later round).
+worktree, the run's folder or its log folder is a link or no real folder, read by `lstat` as
+given before any real path is taken; the run's folder is in the worktree, or the worktree in
+`<run>/check` or `<run>/log`; the check's folder is there at round 1, or is no real folder at a
+later round). The one refusal raised after a command has run is `check.folder` with `command`,
+the number of the next command: before each command the worktree, as given and as its real path,
+`<run>/check` and `<run>/log` are read again, since a check may rename the worktree and
+`<run>/check` and put a link in their place.
 
 The resolution, outside the sandbox: an absolute `argv[0]` is taken by its real path; a bare name
 is searched on the lane's own `PATH`, absolute entries only. The process is `nice -n 10` (by
@@ -210,6 +216,35 @@ def _real_folder(path, why):
         raise CheckError("check.folder", path=path, why=why + ", and it is gone")
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
         raise CheckError("check.folder", path=path, why=why + ", and it is no real folder")
+
+
+def _folder(given, why):
+    """The real path of `given`, a real folder read by `lstat` as given, before its real path is
+    taken, and then as that real path (review 1's B1)."""
+    _real_folder(given, why)
+    real = os.path.realpath(given)
+    _real_folder(real, why)
+    return real
+
+
+def _within(path, folder):
+    return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
+
+
+def _folders_hold(given, worktree, check_dir, log_dir, n):
+    """Before command `n`: the worktree, as given and as its real path, the check's folder and
+    the log folder are still real folders, so a command that swapped one for a link gets the
+    next refused, never run in the link's target."""
+    try:
+        _real_folder(given, "the worktree")
+        if os.path.realpath(given) != worktree:
+            raise CheckError("check.folder", path=given, why="the worktree, and its real path moved")
+        _real_folder(worktree, "the worktree")
+        _real_folder(check_dir, "the check's folder")
+        _real_folder(log_dir, "the log folder")
+    except CheckError as e:
+        e.fields["command"] = n
+        raise
 
 
 # -- one command ----------------------------------------------------------------------------------
@@ -487,17 +522,34 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
         raise CheckError("check.command", command="[]", why="no command")
     plan = [resolve(argv, entries, home) for argv in commands]
     extra = pairs(env)
-    worktree = os.path.realpath(worktree)
-    run_dir = os.path.realpath(run_dir)
+    given = worktree
+    # each folder is read by `lstat` as given before its real path is taken (review 1's B1)
+    worktree = _folder(given, "the worktree")
+    run_dir = _folder(run_dir, "the run's folder")
     reads = wall.check_dirs(list(dirs or ()), home=home)
     check_dir = os.path.join(run_dir, CHECK)
     log_dir = os.path.join(run_dir, LOG)
-    _real_folder(worktree, "the worktree")
+    if _within(run_dir, worktree):
+        raise CheckError("check.folder", path=run_dir,
+                         why="the run's folder is in the worktree, which the check writes")
+    for leaf in (check_dir, log_dir):
+        if _within(worktree, leaf):
+            raise CheckError("check.folder", path=worktree,
+                             why="the worktree is in the run's %s folder" % os.path.basename(leaf))
+    if os.path.lexists(log_dir):
+        _real_folder(log_dir, "the log folder")
     if int(round_no) == 1:
-        _make_folders(check_dir)
+        if os.path.lexists(check_dir):
+            raise CheckError("check.folder", path=check_dir, why="there before the first round")
     else:
         _real_folder(check_dir, "the check's folder at round %d" % round_no)
-    os.makedirs(log_dir, mode=0o700, exist_ok=True)
+    # every refusal of a folder is above; the lane makes folders only from here
+    if int(round_no) == 1:
+        _make_folders(check_dir)
+    try:
+        os.mkdir(log_dir, 0o700)
+    except FileExistsError:
+        pass
     _real_folder(log_dir, "the log folder")
     words = []
     for name, value in variables(check_dir, entries, extra):
@@ -506,7 +558,8 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
     popen_env = {"PATH": ":".join(entries) or "/usr/bin:/bin"}
     out = []
     for n, (argv, folder) in enumerate(plan, 1):
-        inner = [py, "-I", "-S", "-B", "-c", BODY, str(len(words) // 2)] + words + argv
+        _folders_hold(given, worktree, check_dir, log_dir, n)
+        inner =[py, "-I", "-S", "-B", "-c", BODY, str(len(words) // 2)] + words + argv
         rd = list(reads) + ([folder] if folder not in reads else [])
         cmd = [NICE, "-n", NICENESS] + list(wrap(inner, read=rd, write=[worktree, check_dir],
                                                  net="none", home=home))
