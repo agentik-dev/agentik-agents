@@ -443,7 +443,9 @@ def diff(roots, word, *, session, alive=None):
     """`fanout diff` (al19 D1): each writing shard of the run `word` names, else of this session's
     newest run that has one: its base and head, the files it changed, the `git diff --stat` lines,
     those of them to read before a check, and the gate's command. A shard whose `commit` is not
-    `ok` raises `diff.commit`."""
+    `ok` is listed with its commit, no files, `ready` false and no gate (al20 review 2 B2);
+    `diff.commit` is raised only where no shard of the run committed, so one writer's is as it
+    was."""
     from apilane import write as _write
     if word is not None:
         run = read(roots, check(word))
@@ -458,13 +460,20 @@ def diff(roots, word, *, session, alive=None):
     shards = _write_shards(roots, run)
     if not shards:
         raise RunError("diff.read", id=run["id"])
-    for label, _kind, w in shards:
-        if w.get("commit") != "ok":
-            raise RunError("diff.commit", id=run["id"], label=label or "-",
-                           commit=w.get("commit") or "none")
+    if not any(w.get("commit") == "ok" for _label, _kind, w in shards):
+        label, _kind, w = next(s for s in shards if s[2].get("commit") != "ok")
+        raise RunError("diff.commit", id=run["id"], label=label or "-",
+                       commit=w.get("commit") or "none")
     out = []
     for label, kind, w in shards:
         tree, base, head = w.get("worktree"), w.get("from_sha"), w.get("head")
+        state = w.get("state") if isinstance(w.get("state"), str) else "unknown"
+        if w.get("commit") != "ok":
+            out.append({"label": label, "type": kind, "worktree": tree, "branch": w.get("branch"),
+                        "base": base, "head": head, "files": [], "stat": [],
+                        "inspect_before_check": [], "state": state,
+                        "commit": w.get("commit") or "none", "ready": False, "gate": None})
+            continue
         where = tree if isinstance(tree, str) and os.path.isdir(tree) else w.get("repo")
         span = "%s..%s" % (base, head)
         if not isinstance(where, str) or not isinstance(base, str) or not isinstance(head, str):
@@ -480,7 +489,6 @@ def diff(roots, word, *, session, alive=None):
         # al20 R11: the lane's own list of the paths a check runs joins this one, and a shard
         # that did not end ok is not offered to the gate
         lanes = set(_write.check_paths(files, []))
-        state = w.get("state") if isinstance(w.get("state"), str) else "unknown"
         ready = state == "ok"
         out.append({"label": label, "type": kind, "worktree": tree, "branch": w.get("branch"),
                     "base": base, "head": head, "files": files,

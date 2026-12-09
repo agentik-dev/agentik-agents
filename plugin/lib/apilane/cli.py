@@ -685,29 +685,36 @@ def run_verbs(picked, roots, parts, stdout, err):
 
 def show_diff(roots, word, session, as_json, stdout, err):
     """`fanout diff` (al19 D1): 0 with each writing shard's diff, 1 where a shard's commit is not
-    ok, 2 where no run or no writing shard is named or git cannot diff."""
+    ok (each shard still listed where another committed, al20 review 2 B2), 2 where no run or no
+    writing shard is named or git cannot diff."""
     from apilane import messages, runs
     try:
         fid, shards = runs.diff(roots, word, session=session)
     except runs.RunError as e:
         err(messages.say(e.code, **e.fields))
         return 1 if e.code == "diff.commit" else 2
+    rc = 0 if all(s["commit"] == "ok" for s in shards) else 1
     if as_json:
         stdout.write(json.dumps({"schema": RUNS_SCHEMA, "ok": True, "tool": "agents", "id": fid,
                                  "shards": shards}) + "\n")
     else:
         for s in shards:
             stdout.write("%s %s (%s): %s, branch %s, %s..%s, state %s, commit %s\n" % (
-                fid, s["label"], s["type"], s["worktree"], s["branch"], s["base"][:12],
-                s["head"][:12], s["state"], s["commit"]))
+                fid, s["label"], s["type"], s["worktree"], s["branch"], str(s["base"])[:12],
+                str(s["head"])[:12], s["state"], s["commit"]))
             for line in s["stat"]:
                 stdout.write(line + "\n")
             if s["inspect_before_check"]:
                 stdout.write("inspect_before_check: %s\n" % ", ".join(s["inspect_before_check"]))
-            stdout.write("gate: %s\n" % (s["gate"] or "none: the shard ended %s, not ok; read "
-                                          "its branch before any check" % s["state"]))
+            if s["commit"] != "ok":
+                why = ("none: the shard's commit is %s, not ok; nothing of it was committed to "
+                       "check" % s["commit"])
+            else:
+                why = "none: the shard ended %s, not ok; read its branch before any check" % (
+                    s["state"])
+            stdout.write("gate: %s\n" % (s["gate"] or why))
     stdout.flush()
-    return 0
+    return rc
 
 
 def _live_rows(roots, parts, stdout):

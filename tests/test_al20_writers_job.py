@@ -462,6 +462,54 @@ class DiffTest(Writers):
         self.assertIn("state ok, commit ok", out)
         self.assertIn("gate: agentik session gate run %s --check\n" % w["worktree"], out)
 
+    # review 2 B2: one shard's commit not ok hides none of the others
+    def three_with_the_middle_refused(self):
+        res = self.fan(self.job(kinds=("implement",) * 3),
+                       writes=lambda t, n: al9b.put(os.path.join(
+                           t, "CLAUDE.md" if n == 2 else "f%d.txt" % n), "x\n"))
+        ws = self.writes_of(res)
+        self.assertEqual([w["commit"] for w in ws], ["ok", "refused:gated", "ok"])
+        self.plant("w1", [{"label": "s%d" % n, "type": "implement", "state": "ok", "write": w}
+                          for n, w in enumerate(ws, 1)])
+        return ws
+
+    def test_three_writers_the_middle_refused_plain(self):
+        ws = self.three_with_the_middle_refused()
+        rc, out, err = self.cli("w1")
+        self.assertEqual((rc, err), (1, ""))
+        for n in (1, 3):
+            self.assertIn("w1 s%d (implement): %s, branch w1-0%d" % (n, ws[n - 1]["worktree"], n),
+                          out)
+            self.assertIn("f%d.txt" % n, out)
+            self.assertIn("gate: agentik session gate run %s --check\n" % ws[n - 1]["worktree"],
+                          out)
+        self.assertIn("state ok, commit refused:gated\n", out)
+        self.assertIn("gate: none: the shard's commit is refused:gated, not ok; nothing of it "
+                      "was committed to check\n", out)
+        self.assertNotIn("CLAUDE.md", out)
+        self.assertEqual(out.count("gate: agentik session gate run"), 2)
+
+    def test_three_writers_the_middle_refused_json(self):
+        self.three_with_the_middle_refused()
+        rc, out, err = self.cli("w1", "--json")
+        self.assertEqual((rc, err), (1, ""))
+        got = json.loads(out)["shards"]
+        self.assertEqual([(s["label"], s["commit"], s["ready"], bool(s["gate"]), s["files"])
+                          for s in got],
+                         [("s1", "ok", True, True, ["f1.txt"]),
+                          ("s2", "refused:gated", False, False, []),
+                          ("s3", "ok", True, True, ["f3.txt"])])
+        self.assertEqual((got[1]["stat"], got[1]["inspect_before_check"]), ([], []))
+
+    def test_no_shard_committed_is_still_diff_commit(self):
+        res = self.fan(self.job(kinds=("implement",) * 2),
+                       writes=lambda t, n: al9b.put(os.path.join(t, "CLAUDE.md"), "x\n"))
+        self.plant("w1", [{"label": "s%d" % n, "type": "implement", "state": "ok", "write": w}
+                          for n, w in enumerate(self.writes_of(res), 1)])
+        rc, out, err = self.cli("w1")
+        self.assertEqual((rc, out), (1, ""))
+        self.assertIn("run w1's shard s1 has commit refused:gated, not ok", err)
+
 
 class ReadmeAndLinesTest(unittest.TestCase):
     def test_the_readme_names_mend_fanout_diff_and_a_worktree_a_shard(self):
