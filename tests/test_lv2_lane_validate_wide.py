@@ -404,7 +404,7 @@ class CheckTest(Bench):
                 if f.endswith(".job.json")]
         checks = [j["check"] for j in jobs if "check" in j]
         self.assertEqual(len(checks), 9)
-        self.assertTrue(all(isinstance(c, dict) and c["commands"][0][:3] == ["python3", "-m", "unittest"] for c in checks))
+        self.assertTrue(all(isinstance(c, dict) and c["commands"][0][:3] == [LV.CHECK_PY, "-m", "unittest"] for c in checks))
 
     def test_check_unproved_at_the_run_reads_na(self):
         """Review 1 note 1 g: a kb or kc job refused check.unproved at the run is n/a, not exit 3."""

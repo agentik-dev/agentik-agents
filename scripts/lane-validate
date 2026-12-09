@@ -1623,9 +1623,14 @@ def write_of(obj, label):
     return w if isinstance(w, dict) else None
 
 
+# lv6: the check names the interpreter the scores run (bwrap_runner): a bare python3 is searched on the lane's PATH,
+# where a version manager's shim under the home comes first and cannot run inside the lane's sandbox (exit 127)
+CHECK_PY = "/usr/bin/python3" if os.access("/usr/bin/python3", os.X_OK) else "python3"
+
+
 def check_for(task):
     """The lane's check for a writing task: its visible tests, the landed shape (al21b)."""
-    return {"commands": [["python3", "-m", "unittest"] + list(task[4] or VISIBLE)]}
+    return {"commands": [[CHECK_PY, "-m", "unittest"] + list(task[4] or VISIBLE)]}
 
 
 def check_ready(pre):
@@ -2618,7 +2623,7 @@ def preflight(home, budget=None):
             rec["several_writers"] = "yes" if rc == 0 else "no" if refusal(err) == "write.shape" else "n/a"
             # the landed shape of the key, an object (al21b): a string is refused as job.shape kind
             chk = {"budget_usd": FLOORS[w], "repo": repo, "from": "main",
-                   "check": {"commands": [["python3", "-m", "unittest"]]},
+                   "check": {"commands": [[CHECK_PY, "-m", "unittest"]]},
                    "shards": [{"label": "one", "type": w, "prompt": "Say ok."}]}
             rc, err = trial("check", chk)
             # al21b's check.unproved: the key is known, the probe's check pass owed or failed
@@ -3242,7 +3247,7 @@ def main(argv, out=sys.stdout, err=sys.stderr):
                 elif p == "kb":
                     run_writing(run, key, 1, name="kb", check=True)
                 elif p == "kc":
-                    run_slices(run, key, 1, name="kc", check={"commands": [["python3", "-m", "unittest"] + list(VISIBLE)]})
+                    run_slices(run, key, 1, name="kc", check={"commands": [[CHECK_PY, "-m", "unittest"] + list(VISIBLE)]})
                 else:
                     run_reading(run, p, key)
         except CapStop as e:
