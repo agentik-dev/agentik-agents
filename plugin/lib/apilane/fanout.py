@@ -400,6 +400,45 @@ class _Run(object):
             self._book(s, result)
             self._end(s, result)
 
+    def halt(self):
+        """A raise after the reservation (al20 review 2 B1): stop every running shard as a stop
+        does, wait inside the stop's own bound for each to end and settle its tree, so the pool's
+        `settled` is what was spent or may still be. A shard that was never started frees its
+        grant; one the stop books keeps its whole grant counted, ended or not. The lines said
+        here never raise: the first fault is the one that goes up."""
+        slots = getattr(self, "slots", None)
+        if not slots:
+            return
+        say = self.emit
+
+        def quiet(*a, **k):
+            try:
+                say(*a, **k)
+            except Exception:   # noqa: BLE001
+                pass
+        self.emit = quiet
+        self.stop.set()
+        with self.cond:
+            unstarted = [s for s in slots
+                         if s.state == "running" and s.thread is None and not s.booked]
+            for s in unstarted:
+                s.booked = True
+        for s in unstarted:     # marked running, its start line raised: nothing was launched
+            self.pool.settle(s.grant, 0.0)
+            self._end(s, ShardResult(s.shard.label, s.shard.type, "skipped", 0.0, False, None,
+                                     "stopped", s.model))
+        self.stop_all()
+        end = time.time() + STOP_GRACE_SEC
+        for s in slots:
+            if s.thread is not None:
+                s.thread.join(max(0.0, end - time.time()))
+        if self.settle_one is not None:
+            for s in slots:     # a worker that ended without its settle: this thread settles it
+                if (s.w is not None and s.result is not None and s.result.state != "skipped"
+                        and s.thread is not None and not s.thread.is_alive()
+                        and not s.settled.is_set()):
+                    self.settle_one(s, s.result.state)
+
     # -- the loop ---------------------------------------------------------
     def wait(self, ready):
         """Wait until ready() or a stop; beat at least every BEAT_SEC."""
@@ -585,8 +624,10 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
                           pid_started=pid_started, now=now, soft=SOFT, warn=planned,
                           max_month_usd=getattr(lane, "max_month_usd", None))
     # al20 review 1 B2: from here a raise, in a caller's line or the lane's own code, settles the
-    # reservation with what was booked before it goes on up, so no day holds a job's whole budget
+    # reservation with what was booked before it goes on up, so no day holds a job's whole budget;
+    # review 2 B1: first it stops the shards still running and counts each one's grant (`halt`)
     booked = [lambda: 0.0]
+    halt = [None]
     try:
         warned = held["warn"]
         # review 1 F3: a day warning the plan did not print, said at the reserve, before any shard
@@ -602,8 +643,8 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
         cwd = _runs.cwd_for((ws or [{}])[0].get("repo") or getattr(job, "repo", None),
                             p.get("dirs") or getattr(job, "dirs", None))
         state = _Run(job, lane, roots, session, emit, now, started, pid_started, cwd=cwd)
-        booked[0] = lambda: state.pool.settled
-        slots = [_Slot(n, s, "%s-%02d" % (job.id, n), p["shards"][n - 1]["model"])
+        booked[0], halt[0] = (lambda: state.pool.settled), state.halt
+        slots =[_Slot(n, s, "%s-%02d" % (job.id, n), p["shards"][n - 1]["model"])
                  for n, s in enumerate(job.shards, start=1)]
         kwargs = dict(session=session, roots=roots, lane=lane, claude=claude,
                       dirs=p["dirs"], timeout_sec=job.timeout_sec, restricted=restricted,
@@ -665,7 +706,7 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
                     if slot.wrec is None:   # a BaseException in the settle: still a record
                         slot.wrec = failed("error:interrupted")
                     slot.settled.set()
-                emit("write.end", run=slot.run, write=slot.wrec)
+                state.emit("write.end", run=slot.run, write=slot.wrec)
 
             state.prepare, state.settle_one = prepare, settle_one
         previous = {}
@@ -688,6 +729,11 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
                 signal.signal(sig, handler)
     except BaseException:
         if booked[0] is not None:
+            if halt[0] is not None:
+                try:
+                    halt[0]()
+                except BaseException:   # noqa: BLE001 -- the settle below still runs
+                    pass
             try:
                 ledger.settle(roots, fanout=job.id, spent_usd=round(booked[0](), 6), now=now,
                               max_month_usd=getattr(lane, "max_month_usd", None))

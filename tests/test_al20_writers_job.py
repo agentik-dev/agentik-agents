@@ -13,6 +13,7 @@ import io
 import json
 import os
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -788,6 +789,85 @@ class SuffixTest(Writers):
         self.assertIn("job w1-01", fields.get("writers", ""))
         # one writer names its worktree `w1`, which is no other job's: it plans
         self.assertEqual(self.plan_code(self.job())[0], None)
+
+
+# -- review 2 B1: a raise after the reservation while a shard still runs ------------------------
+
+class RaiseInFlightTest(Writers):
+    """A raise after the reservation stops every running shard as a stop does, waits for each to
+    end and settle its tree, and only then settles the day, never below what may still be spent."""
+
+    def setUp(self):
+        super().setUp()
+        self.spawned, self.ended, self.grants = threading.Event(), threading.Event(), {}
+
+    def emit(self, event, **f):
+        if event == "write.end" and f.get("run") == "w1-01":
+            self.ended.set()
+        if event == "shard.start" and f.get("run") == "w1-02":
+            self.spawned.wait(10)       # shard 1 is in its work
+            raise RuntimeError("made-up fault at the second shard's start line")
+
+    def record(self, shard, k, **extra):
+        n = k["number"]
+        self.grants[n] = k["grant_usd"]
+        al9b.put(os.path.join(k["write"]["worktree"], "f%d.txt" % n), "x\n")
+        run = "%s-%02d" % (k["fanout"], n)
+        run_dir = os.path.join(self.roots.state, "runs", run)
+        os.makedirs(run_dir, exist_ok=True)
+        RUN._write_json(os.path.join(run_dir, "run.json"), dict(extra, id=run, type=shard.type))
+        return run_dir
+
+    def test_shard_one_is_stopped_its_tree_settled_and_the_day_counts_it(self):
+        procs = {}
+
+        def run_shard(shard, **k):
+            p = subprocess.Popen(["/bin/sleep", "30"], start_new_session=True)
+            self.addCleanup(lambda: p.poll() is None and (p.kill(), p.wait()))
+            procs[k["number"]] = p
+            self.record(shard, k, pid=p.pid)
+            self.spawned.set()
+            p.wait()
+            return al9b.ShardResult(shard.label, shard.type, "ok", 0.01, False, None, None, "m")
+        with self.assertRaises(RuntimeError):
+            self.fan(self.job(kinds=("implement", "implement")), run_shard=run_shard,
+                     emit=self.emit)
+        self.assertEqual(sorted(procs), [1])
+        try:
+            procs[1].wait(1)
+        except subprocess.TimeoutExpired:
+            pass
+        self.assertEqual(procs[1].returncode, -signal.SIGTERM, "shard 1 was not stopped")
+        with open(os.path.join(self.roots.state, "runs", "w1-01", "run.json")) as fh:
+            rec = json.load(fh)
+        self.assertEqual((rec.get("commit"), rec.get("state")), ("ok", "failed"), rec)
+        self.assertTrue(self.git("log", "-1", "--format=%B", "w1-01").endswith("state failed"))
+        kinds, held, unsettled = ledger_of(self)
+        self.assertEqual((kinds[0], kinds[-1], held, unsettled), ("reserve", "settle", 0.0, []))
+        from apilane import ledger as _ledger
+        self.assertEqual(_ledger.day(self.roots)["sum_usd"], round(self.grants[1], 6))
+
+    def test_a_shard_that_ignores_the_stop_counts_its_whole_grant(self):
+        release = threading.Event()
+
+        def run_shard(shard, **k):
+            self.record(shard, k)           # no pid: the stop cannot reach it
+            self.spawned.set()
+            release.wait(30)
+            return al9b.ShardResult(shard.label, shard.type, "ok", 0.01, False, None, None, "m")
+        self.addCleanup(release.set)
+        t0 = time.time()
+        with mock.patch.object(F, "STOP_GRACE_SEC", 0.3), self.assertRaises(RuntimeError):
+            self.fan(self.job(kinds=("implement", "implement")), run_shard=run_shard,
+                     emit=self.emit)
+        self.assertLess(time.time() - t0, 5)
+        from apilane import ledger as _ledger
+        day = _ledger.day(self.roots)
+        self.assertEqual((day["sum_usd"], day["held_usd"]), (round(self.grants[1], 6), 0.0))
+        self.assertGreater(self.grants[1], 0.0)
+        release.set()       # it ends now, and its own thread settles its tree
+        self.assertTrue(self.ended.wait(10))
+        self.assertEqual(_ledger.day(self.roots)["sum_usd"], round(self.grants[1], 6))
 
 
 if __name__ == "__main__":
