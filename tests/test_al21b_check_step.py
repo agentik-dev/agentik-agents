@@ -503,5 +503,341 @@ class MacTest(Checks):
         self.assertEqual(self.branches(), ["main"])
 
 
+# -- review 1: the six blocks and the notes that ride -------------------------------------------
+
+def _gitdir(tree):
+    with open(os.path.join(tree, ".git")) as fh:
+        return fh.read().split("gitdir:", 1)[1].strip()
+
+
+def _count(path):
+    try:
+        with open(path) as fh:
+            return int(fh.read())
+    except OSError:
+        return 0
+
+
+def _with_check_run(test, wrap_run):
+    """Each Context's `check_run` replaced by `wrap_run(real)` for the test."""
+    from apilane import verify as V
+    real = V.Context.__init__
+
+    def init(self_, *a, **k):
+        real(self_, *a, **k)
+        self_.check_run = wrap_run(self_.check_run, self_)
+    V.Context.__init__ = init
+    test.addCleanup(setattr, V.Context, "__init__", real)
+
+
+class RerunTest(Checks):
+    """B1: `rounds` check runs and one re-run a shard, `rounds + 1` in all."""
+
+    def test_the_reviewers_alternating_check_makes_three_runs_and_ends_unstable(self):
+        cnt = os.path.join(self.root, "cnt")
+        script = ("n=$(cat %s 2>/dev/null || echo 0); n=$((n+1)); echo $n > %s; "
+                  "if [ $((n %% 2)) = 1 ]; then echo $n >> f.txt; exit 0; else exit 1; fi"
+                  % (cnt, cnt))
+        w, v, res = self.one({"commands": [sh(script)], "rounds": 2, "wall_sec": 600},
+                             lambda t, n, k: put(t, "t%d.txt" % k))
+        # run 1 passes and changes (the re-run is spent), run 2 fails (round 1 of 2), a mend
+        # turn, run 3 passes and changes again: unstable
+        self.assertEqual((_count(cnt), v["rounds"], v.get("why")), (3, 3, "unstable"), v)
+        self.assertEqual([c for c in self.calls if isinstance(c, tuple)],
+                         [("shard", 1, 1), ("shard", 1, 2)])
+
+    def test_the_check_runs_never_pass_rounds_plus_one(self):
+        for rounds in range(1, 6):
+            with self.subTest(rounds=rounds):
+                cnt = os.path.join(self.root, "cnt%d" % rounds)
+                # the worst sequence: rounds - 1 failures, then a pass that changes, each time
+                script = ("n=$(cat %s 2>/dev/null || echo 0); n=$((n+1)); echo $n > %s; "
+                          "if [ $n -lt %d ]; then exit 1; fi; echo $n >> f.txt"
+                          % (cnt, cnt, rounds))
+                res = self.fan(self.cjob({"commands": [sh(script)], "rounds": rounds},
+                                         id="r%d" % rounds),
+                               writes=lambda t, n, k: put(t, "t%d.txt" % k))
+                v = self.writes_of(res)[0]["verify"]
+                self.assertEqual((_count(cnt), v["rounds"]), (rounds + 1, rounds + 1), v)
+                self.assertEqual(v["why"], "unstable")
+                self.assertLessEqual(_count(cnt) - 1, RUNS.helper_sec(
+                    self.cjob({"commands": [sh(script)], "rounds": rounds}), self.lane()))
+
+
+class LaneRefusalTest(Checks):
+    """B2 and B3: the job's own words the runner refuses are refused at the plan; a refusal at the
+    run ends the shard with no mend turn, under the refused command's number and argv."""
+
+    def test_an_env_value_the_runner_refuses_is_refused_at_the_plan(self):
+        from apilane import check as CK
+        for value in ("\ud800", "a" * (CK.WORD_MAX + 1)):
+            job = self.cjob({"commands": [["true"]], "env": {"X": value}, "rounds": 3})
+            code, fields = code_of(F.plan, job, lane=self.lane(), roots=self.roots)
+            self.assertEqual((code, fields.get("name")), ("check.env", "X"), fields)
+            code, _f = code_of(self.fan, job)
+            self.assertEqual(code, "check.env")
+            self.assertEqual((self.calls, self.branches()), ([], ["main"]))
+
+    def test_a_command_gone_at_the_run_ends_the_shard_with_no_mend_turn(self):
+        import stat as _stat
+        bindir = os.path.join(self.root, "bin")
+        os.makedirs(bindir)
+        tool = os.path.join(bindir, "al21b-tool")
+        with open(tool, "w") as fh:
+            fh.write("#!/bin/sh\nexit 0\n")
+        os.chmod(tool, _stat.S_IRWXU)
+        old = os.environ["PATH"]
+        os.environ["PATH"] = bindir + ":" + old
+        self.addCleanup(os.environ.__setitem__, "PATH", old)
+
+        def writes(t, n, k):
+            put(t, "t%d.txt" % k)
+            if k == 1 and os.path.exists(tool):
+                os.unlink(tool)
+        w, v, res = self.one({"commands": [["true"], ["al21b-tool", "x"]], "rounds": 2}, writes)
+        self.assertEqual([c for c in self.calls if isinstance(c, tuple)], [("shard", 1, 1)])
+        self.assertEqual((v["proof"], v["why"], w["commit"]),
+                         ("unverified", "check-refused:check.command", "ok"), v)
+        last = v["commands"][-1]
+        self.assertEqual(last["argv"], ["al21b-tool", "x"])
+        self.assertIn("command 2, al21b-tool x, was refused", last["refused"])
+        self.assertIn("0 command(s) before it ran", last["refused"])
+        self.assertEqual(M.proof_text(w), "edited, not verified (check-refused:check.command) "
+                                          "al21b-tool x refused")
+        prompt = V_mend(last)
+        self.assertIn('The command that failed: ["al21b-tool", "x"]', prompt)
+        self.assertNotIn("..", prompt)          # note 3: one full stop
+
+
+def V_mend(rec):
+    from apilane import verify as V
+    return V.mend_prompt("P", turn=2, left=1, paths=["a"], rec=rec)
+
+
+class GateLinkTest(Checks):
+    """B4: `.claude` and `.claude/edit-gates` are read only where real; a link is refused."""
+
+    def test_a_claude_link_a_check_made_is_refused_and_never_read_through(self):
+        out = os.path.join(self.root, "outside")
+        os.makedirs(out)
+        with open(os.path.join(out, "edit-gates"), "w") as fh:
+            fh.write("g.txt\n")
+        self.ignore(".claude")
+        opened = []
+        real_open = os.open
+
+        def spy(path, flags, *a, **k):
+            if isinstance(path, str) and k.get("dir_fd") is None:
+                opened.append(os.path.realpath(path))
+            return real_open(path, flags, *a, **k)
+        with mock.patch.object(os, "open", spy):
+            w, v, res = self.one({"commands": [sh("ln -sfn %s .claude && echo x > g.txt" % out)]},
+                                 ok_txt)
+        self.assertEqual([p for p in opened if p.startswith(out)], [])
+        self.assertEqual((w["commit"], v["why"]), ("refused:kind", "check-wrote:kind"), w)
+        self.assertIn(".claude", w["refused"])
+        self.assertEqual(self.log(), ["c1: s1"])
+
+    def test_the_screen_reads_a_real_list_and_refuses_a_linked_one(self):
+        tree = os.path.join(self.root, "t")
+        os.makedirs(os.path.join(tree, ".claude"))
+        put(tree, ".claude/edit-gates", "g.txt\n")
+        self.assertEqual(W.own_gates(tree), (["g.txt"], []))
+        os.unlink(os.path.join(tree, ".claude", "edit-gates"))
+        os.symlink(os.path.join(self.root, "elsewhere"), os.path.join(tree, ".claude",
+                                                                      "edit-gates"))
+        self.assertEqual(W.own_gates(tree), ([], [".claude/edit-gates"]))
+
+
+class GitLockTest(Checks):
+    """B5: git's lock held past the retry keeps the turn's state; `git`, or `stopped` on a stop."""
+
+    def _go(self, stop):
+        seen = {}
+
+        def wrap_run(real, ctx):
+            def run(*a, **k):
+                out = real(*a, **k)
+                lock = os.path.join(_gitdir(k["worktree"]), "index.lock")
+                open(lock, "w").close()
+                seen["lock"] = lock
+                if stop:
+                    ctx.stop.set()
+                return out
+            return run
+        _with_check_run(self, wrap_run)
+
+        def settle(*a, **k):
+            rec = W.settle(*a, **k)
+            if seen.get("lock") and os.path.exists(seen["lock"]):
+                os.unlink(seen["lock"])
+            return rec
+        with mock.patch.object(W, "LOCK_RETRY_SEC", 0.3):
+            return self.one({"commands": [sh("echo y > g.txt")]}, ok_txt, settle_write=settle)
+
+    def test_a_held_lock_without_a_stop_reads_git(self):
+        w, v, res = self._go(False)
+        self.assertEqual((w["state"], w["commit"], v["why"]), ("ok", "refused:git", "git"), w)
+        self.assertIn("index.lock", w["error"])
+        self.assertEqual(w["head"], self.git("rev-parse", "c1").strip())
+
+    def test_a_held_lock_with_a_stop_reads_stopped(self):
+        w, v, res = self._go(True)
+        self.assertEqual((w["state"], w["commit"], v["why"]), ("ok", "refused:git", "stopped"), w)
+
+
+class EmptyBranchTest(Checks):
+    """B6: before each check, a branch with no change from `from_sha` ends `empty`."""
+
+    def test_a_mend_turn_that_removes_the_whole_change_is_empty(self):
+        cnt = os.path.join(self.root, "cnt")
+
+        def writes(tree, n, k):
+            if k == 1:
+                put(tree, "a.txt")
+            else:
+                os.unlink(os.path.join(tree, "a.txt"))
+        w, v, res = self.one({"commands": [sh("echo x >> %s; test ! -e a.txt" % cnt)]}, writes)
+        with open(cnt) as fh:
+            self.assertEqual(len(fh.read().splitlines()), 1)
+        self.assertEqual((v["proof"], v["why"], w["paths"]), ("unverified", "empty", []), v)
+        self.assertEqual(M.proof_text(w), "edited, not verified (empty)")
+        self.assertEqual(self.git("diff", "--name-only", "main", "c1"), "")
+
+
+class FaultTest(Checks):
+    """Note 1: a raise in the steps that is no CheckError leaves a record of the branch."""
+
+    def test_a_fault_in_the_check_leaves_what_the_branch_holds(self):
+        def wrap_run(real, ctx):
+            def boom(*a, **k):
+                raise RuntimeError("injected")
+            return boom
+        _with_check_run(self, wrap_run)
+        w, v, res = self.one({"commands": [["true"]]}, ok_txt)
+        self.assertEqual((w["commit"], w["paths"], w["error"]), ("ok", ["ok.txt"],
+                                                                 "error:RuntimeError"), w)
+        self.assertEqual(w["head"], self.git("rev-parse", "c1").strip())
+        self.assertEqual((v["proof"], v["why"]), ("unverified", "state:failed"))
+        self.assertEqual(res.spent_usd, 0.01)
+
+
+class RunRecordTest(Checks):
+    """Note 6: run.json keeps round 1's `started` and `grant_usd`; `pid` is the live turn's."""
+
+    def test_after_two_turns(self):
+        def writes(tree, n, k):
+            put(tree, "t%d.txt" % k)
+            path = os.path.join(self.roots.state, "runs", "c1-01", "run.json")
+            RUN._write_json(path, {"id": "c1-01", "started": "T%d" % k, "grant_usd": float(k),
+                                   "pid": 100 + k, "pid_started": "p%d" % k})
+        w, v, res = self.one({"commands": [sh("test -e t2.txt")]}, writes)
+        self.assertEqual(v["proof"], "verified", v)
+        with open(os.path.join(self.roots.state, "runs", "c1-01", "run.json")) as fh:
+            rec = json.load(fh)
+        self.assertEqual((rec["started"], rec["grant_usd"], rec["pid"], rec["pid_started"],
+                          rec["turns"]), ("T1", 1.0, 102, "p2", 2))
+
+
+class LateStopTest(Checks):
+    """Note 8: a stop set after the steps' last stop test, before the mend turn's process."""
+
+    def test_the_mend_turn_is_handed_the_stop(self):
+        seen = []
+        real_fan = self.fan
+
+        def wrap_run(real, ctx):
+            inner = ctx.run_shard
+
+            def run_shard(shard, **k):
+                ctx.stop.set()                  # the stop lands at the turn's entry
+                seen.append(k.get("stop"))
+                return inner(shard, **k)
+            ctx.run_shard = run_shard
+            return real
+        _with_check_run(self, wrap_run)
+        res = real_fan(self.cjob({"commands": [sh("test -e t2.txt")]}),
+                       writes=lambda t, n, k: put(t, "t%d.txt" % k))
+        w = self.writes_of(res)[0]
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(seen[0] is not None and seen[0].is_set())
+        self.assertEqual(w["verify"]["why"], "stopped")
+
+    def test_a_turn_whose_stop_is_set_ends_its_group_once_recorded(self):
+        tag = "sleep 31.75"
+        stop = threading.Event()
+        stop.set()
+        t0 = time.monotonic()
+        res = RUN.run_shard(J.Shard("a", "review", "p"), number=1, grant_usd=0.5, fanout="f1",
+                            session="s", roots=self.roots, lane=self.lane(),
+                            claude="/opt/x/claude", dirs=[self.root], timeout_sec=30,
+                            wrap=lambda a, **k: [SH, "-c", tag], key=lambda: al9b.KEY,
+                            stop=stop, keep={"started": "T1", "grant_usd": 9.0})
+        self.assertLess(time.monotonic() - t0, 10)
+        self.assertNotEqual(res.state, "ok")
+        self.assertEqual(_sleepers(tag), [])
+        with open(os.path.join(self.roots.state, "runs", "f1-01", "run.json")) as fh:
+            rec = json.load(fh)
+        self.assertEqual((rec["started"], rec["grant_usd"]), ("T1", 9.0))
+
+
+class StopWaitTest(Checks):
+    """Ruling 10: `fanout stop` waits STOP_SEC and the lock's bound for a job that writes."""
+
+    def _plant(self, fid, writes):
+        folder = RUNS.folder(self.roots, fid)
+        os.makedirs(folder)
+        RUN._write_json(os.path.join(folder, "start.json"),
+                        {"id": fid, "pid": 4242, "pid_started": "s", "session": "sess-1"})
+        if writes:
+            run_dir = os.path.join(self.roots.state, "runs", fid + "-01")
+            os.makedirs(run_dir)
+            RUN._write_json(os.path.join(run_dir, "run.json"),
+                            {"id": fid + "-01", "worktree": "/made/up", "label": "s1",
+                             "type": "implement"})
+
+    def _stop(self, fid):
+        t = [0.0]
+
+        def sleep(s):
+            t[0] += max(s, 0.05)
+        with mock.patch.object(RUNS, "row", lambda *a, **k: {}), \
+                mock.patch.object(RUNS, "end_groups", lambda *a, **k: 0):
+            # the run settles 25 s after the stop: past STOP_SEC, inside the lock's bound
+            return RUNS.stop(self.roots, fid, session="sess-1",
+                             alive=lambda pid, at: t[0] < 25, kill=lambda *a: None,
+                             killpg=lambda *a: None, clock=lambda: t[0], sleep=sleep)
+
+    def test_a_writing_job_is_not_deaf_inside_the_locks_bound(self):
+        self._plant("w9", True)
+        out = self._stop("w9")
+        self.assertNotEqual(out["kind"], "deaf", out)
+        self.assertGreaterEqual(out["waited"], 25)
+
+    def test_a_reading_job_waits_stop_sec_as_today(self):
+        self._plant("r9", False)
+        out = self._stop("r9")
+        self.assertEqual(out["kind"], "deaf", out)
+        self.assertLess(abs(out["waited"] - RUNS.STOP_SEC), 1)
+
+
+class DryRunTest(Checks):
+    """Notes 4 and 5: the dry run and a detached parent read the probe record's verdict."""
+
+    def test_the_record_decides_and_no_probe_runs(self):
+        from apilane import probe as P, wall as WL
+        job = self.cjob({"commands": [["true"]]})
+        self.assertIsNone(F.check_on_file(self.roots))      # no record: the pass is owed
+        rec = {"schema": P.SCHEMA, "check": {"platform": sys.platform, "backend": WL.backend(),
+                                             "version": P.plugin_version(), "ok": False,
+                                             "checks": [{"name": "environ", "ok": False}]}}
+        os.makedirs(self.roots.state, exist_ok=True)
+        with open(os.path.join(self.roots.state, "probe.json"), "w") as fh:
+            json.dump(rec, fh)
+        self.assertEqual(F.check_on_file(self.roots), ["environ"])
+        self.assertIsNotNone(job.check)
+        self.assertIn("owed", M.say("check.owed"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
