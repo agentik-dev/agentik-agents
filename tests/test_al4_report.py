@@ -478,7 +478,7 @@ class HookTest(Home):
         self.config("api:\n  enabled: true\n")
         self.stored()
         self.assertEqual(self.hook("SessionStart"), ITEM11)
-        self.assertEqual(len(ITEM11.encode()), 569)   # A2-12's length (packet al7): 450, al16 T4: 554, al17 B5: 569
+        self.assertEqual(len(ITEM11.encode()), 568)   # A2-12's length (packet al7): 450, al16 T4: 554, al17 B5: 569, al26 ruling 4: 568
         self.config("api:\n  enabled: false\n")
         self.assertIsNone(self.hook("SessionStart"))
         self.live("s-abc", "fa", running=[self.run_rec("fa-01", 7)])
