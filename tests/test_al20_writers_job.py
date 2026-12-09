@@ -662,7 +662,7 @@ class CliOneWriterTest(Writers):
         self.assertEqual(rc, 0, err)
         lines = out.splitlines()
         self.assertEqual(len(lines), 1, out)
-        self.assertRegex(lines[0], r"^ok .* s1  branch w1 at [0-9a-f]{7}, 1 path$")
+        self.assertRegex(lines[0], r"^edited, not verified \(no-check\) .* s1  branch w1 at [0-9a-f]{7}, 1 path$")
         self.assertEqual(self.parts.probed, ["implement"])
         self.assertEqual(ledger_of(self), (["reserve", "shard", "settle"], 0.0, []))
 
@@ -678,7 +678,7 @@ class CliOneWriterTest(Writers):
     def test_the_detached_childs_path(self):
         rc, out, err = cli_run(self, 1, "--yes", child=True)
         self.assertEqual(rc, 0, err + out)
-        self.assertRegex(out, r"(?m)^ok .* s1  branch w1 at [0-9a-f]{7}, 1 path$")
+        self.assertRegex(out, r"(?m)^edited, not verified \(no-check\) .* s1  branch w1 at [0-9a-f]{7}, 1 path$")
         folder = os.path.join(self.roots.state, "fanouts", "w1")
         with open(os.path.join(folder, "fanout.json")) as fh:
             rec = json.load(fh)
@@ -696,7 +696,7 @@ class CliOneWriterTest(Writers):
 class CliSeveralWritersTest(Writers):
     """B2 and N2: several writers through `cli._foreground`, plain, --json and the detached child."""
 
-    LINE = r"(?m)^ok .* s%d  branch w1-0%d at [0-9a-f]{7}, 1 path$"
+    LINE = r"(?m)^edited, not verified \(no-check\) .* s%d  branch w1-0%d at [0-9a-f]{7}, 1 path$"
 
     def settled(self, n):
         self.assertEqual(ledger_of(self), (["reserve"] + ["shard"] * n + ["settle"], 0.0, []))

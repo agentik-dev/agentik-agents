@@ -322,5 +322,88 @@ class ScreenTest(Checks):
         self.assertEqual((v["proof"], v["why"], v["rounds"]), ("unverified", "unstable", 2), w)
 
 
+# -- 7, 8: the record, the line and the exit code ---------------------------------------------
+
+def ok_txt(t, n, k):
+    put(t, "ok.txt" if k == 1 else "ok%d.txt" % k)
+
+
+class WhyTest(Checks):
+    """Each `why` of ruling 7, one test each; `check-wrote:` and `unstable` are ScreenTest's,
+    `stopped` and `bound` StopTest's and BoundTest's."""
+
+    def why(self, check, writes=ok_txt, **kw):
+        w, v, res = self.one(check, writes, **kw)
+        self.assertEqual(v["proof"], "unverified", w)
+        return w, v, res
+
+    def test_no_check(self):
+        res = self.fan(self.job(), writes=lambda t, n, k: put(t, "a.txt"))
+        w = self.writes_of(res)[0]
+        self.assertEqual(w["verify"], {"proof": "unverified", "why": "no-check", "rounds": 0,
+                                       "commands": []})
+        self.assertEqual(res.rc, 0)
+        line = M.shard(res.shards[0], w)
+        self.assertTrue(line.startswith("edited, not verified (no-check) "), line)
+        from apilane import verify as V
+        self.assertEqual(V.of({"commit": "ok"})["why"], "no-check")   # an older record
+
+    def test_empty(self):
+        w, v, res = self.why({"commands": [["true"]]}, writes=None)
+        self.assertEqual((v["why"], v["rounds"], w["commit"]), ("empty", 0, "none"))
+
+    def test_refused(self):
+        w, v, _r = self.why({"commands": [["true"]]}, writes=lambda t, n, k: put(t, GATED))
+        self.assertEqual((v["why"], w["commit"]), ("refused", "refused:gated"))
+
+    def test_state(self):
+        w, v, res = self.why({"commands": [["true"]]}, state="timeout")
+        self.assertEqual((v["why"], v["rounds"], w["commit"]), ("state:timeout", 0, "ok"))
+        self.assertEqual(res.rc, 1)
+
+    def test_failed(self):
+        w, v, res = self.why({"commands": [["true"], sh("echo nope; exit 4")], "rounds": 1})
+        self.assertEqual((v["why"], v["rounds"], [c["exit"] for c in v["commands"]]),
+                         ("failed", 1, [0, 4]))
+        self.assertEqual(res.rc, 1)
+        line = M.shard(res.shards[0], w)
+        self.assertIn("edited, not verified (failed) %s -c 'echo nope; exit 4' exit 4" % SH, line)
+
+    def test_cut_wall(self):
+        w, v, _r = self.why({"commands": [sh("sleep 30")], "rounds": 1, "wall_sec": 1})
+        self.assertEqual((v["why"], v["commands"][0]["cut"]), ("cut:wall", "wall"))
+
+    def test_cut_memory(self):
+        hog = [sys.executable, "-c", "import time; b = bytearray(300 << 20); time.sleep(30)"]
+        w, v, _r = self.why({"commands": [hog], "rounds": 1, "memory_mb": 50, "wall_sec": 20})
+        self.assertEqual((v["why"], v["commands"][0]["cut"]), ("cut:memory", "memory"))
+
+    def test_rounds(self):
+        w, v, _r = self.why({"commands": [["false"]], "rounds": 2})
+        self.assertEqual((v["why"], v["rounds"]), ("rounds", 2))
+        self.assertEqual(self.calls[1:], [("shard", 1, 1), ("shard", 1, 2)])
+        self.assertEqual(self.log(), ["c1: s1, turn 2", "c1: s1"])
+
+    def test_budget(self):
+        w, v, res = self.why({"commands": [["false"]]}, cost=lambda n, k: res_grant[0] - 0.5)
+        self.assertEqual((v["why"], v["rounds"]), ("budget", 1))
+        self.assertEqual(self.calls[1:], [("shard", 1, 1)])
+
+    def test_no_progress(self):
+        w, v, _r = self.why({"commands": [["false"]]},
+                            writes=lambda t, n, k: put(t, "a.txt") if k == 1 else None)
+        self.assertEqual((v["why"], v["rounds"], w["commit"], w["paths"]),
+                         ("no-progress", 1, "ok", ["a.txt"]))
+
+    def test_the_line_of_a_verified_shard(self):
+        w, v, res = self.one({"commands": [["true"], ["true"]]}, ok_txt)
+        line = M.shard(res.shards[0], w)
+        self.assertTrue(line.startswith("verified, 2 commands, round 1 "), line)
+        self.assertEqual(res.shards[0].state, "ok")
+
+
+res_grant = [10.0]      # the implement type's floor: the one shard's grant
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

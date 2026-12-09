@@ -384,8 +384,28 @@ def shard(r, write=None):
     reason = getattr(r, "reason", None)
     if state == "failed" and isinstance(reason, str) and reason:
         state = "failed (%s)" % reason
+    elif state == "ok" and write:
+        state = proof_text(write)       # al21b R8: what was proven, where `ok` said nothing
     line = "%-11s %-8s %s  %s" % (state, cost, r.result_path or "-", r.label)
     return line + "  " + write_text(write) if write else line
+
+
+def proof_text(w):
+    """`verified, <n> commands, round <k>` or `edited, not verified (<why>)`, then for a
+    failure the failing argv and its exit, its cut or its refusal (al21b R8)."""
+    from apilane import verify
+    v = verify.of(w)
+    cmds = v.get("commands") or []
+    if v.get("proof") == "verified":
+        return "verified, %d command%s, round %d" % (len(cmds), "" if len(cmds) == 1 else "s",
+                                                     v.get("rounds") or 0)
+    out = "edited, not verified (%s)" % control_text(str(v.get("why")))
+    bad = verify.failing(v)
+    if bad:
+        how = ("refused" if bad.get("refused") else "cut %s" % bad["cut"] if bad.get("cut")
+               else "exit %s" % bad.get("exit"))
+        out += " %s %s" % (argv_text(bad.get("argv") or []), how)
+    return out
 
 
 def write_text(w):

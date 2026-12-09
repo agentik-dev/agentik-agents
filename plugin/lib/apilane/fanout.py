@@ -638,6 +638,9 @@ def _write_end(slot, settle_one):
     if slot.result is None or slot.result.state == "skipped":
         rec = dict(w, head=w["from_sha"], paths=[], ignored=[], commit="none", refused=[],
                    state="skipped", error=slot.why)
+        from apilane import verify as _verify       # al21b R7: what was proven, here nothing
+        rec["verify"] = _verify.no_check() if not slot.cmds else {
+            "proof": "unverified", "why": "state:skipped", "rounds": 0, "commands": []}
         if slot.made:
             # The worktree step refused after `worktree add` made it (the wall's check, or a
             # `.git` that is no regular file): the record names the worktree and the branch
@@ -861,6 +864,9 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
     ok = sum(1 for r in shards if r.state == "ok")
     emit("done", fanout=job.id, ok=ok, failed=len(shards) - ok, spent_usd=spent,
          budget_usd=job.budget_usd, **({"exclude": excl} if excl else {}))
-    # al20 R6: 0 only where every shard ended ok and every commit is ok
-    rc = 0 if ok == len(shards) and all(r["commit"] == "ok" for r in wrecs or []) else 1
+    # al20 R6: 0 only where every shard ended ok and every commit is ok; al21b R8: and every
+    # shard that had a check is verified
+    from apilane import verify as _verify
+    rc = 0 if ok == len(shards) and all(r["commit"] == "ok" for r in wrecs or []) and all(
+        _verify.verified(r) for r, s in zip(wrecs or [], slots) if s.cmds) else 1
     return FanoutResult(job.id, rc, spent, job.budget_usd, shards, wrecs)
