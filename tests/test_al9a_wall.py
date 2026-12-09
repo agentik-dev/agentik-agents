@@ -696,7 +696,7 @@ class WriterPassTest(WriterCase):
         rec = self.run_writer("good")
         self.assertIs(rec["ok"], True, rec)
         w = rec["writer"]
-        self.assertEqual(set(w), {"version", "ok", "type", "tools", "checks"})
+        self.assertEqual(set(w), {"version", "ok", "type", "tools", "checks", "format"})   # al24 R4
         self.assertEqual((w["type"], w["tools"]), (STAND_IN.name, ["Edit", "Read", "Write"]))
         self.assertEqual([c["name"] for c in w["checks"]], WRITER_CHECKS)
         self.assertEqual({n: c["ok"] for n, c in self.wchecks(rec).items()},
