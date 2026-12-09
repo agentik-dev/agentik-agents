@@ -358,5 +358,46 @@ class OperationsTest(Bench):
         self.assertIn("n/a", sec)
 
 
+class JudgedTest(Bench):
+    """Acceptance: `judged.json` with an unknown word or a reason over its bound refused; the section
+    named as a model's judgment, with the counts and the reasons."""
+
+    def test_to_judge_and_judged(self):
+        rc, out, err = self.run_lv("--budget-usd", "50", "--only", "b", "--repeat", "1")
+        self.assertEqual(rc, 0, err)
+        with open(os.path.join(self.out, "to-judge.json")) as fh:
+            tj = json.load(fh)
+        self.assertEqual(tj["words"], list(LV.JUDGE_WORDS))
+        self.assertIn("which of", tj["question"])
+        ids = [r["id"] for r in tj["runs"]]
+        self.assertIn("b:b1-r1", ids)
+        self.assertNotIn("b:b7-r1", ids)          # b7 passed: not a failed run
+        first = tj["runs"][0]
+        self.assertIn("NOTES-", open(first["diff"]).read())
+        self.assertIn("Done", open(first["message"]).read())
+        sec = out.split("## Judged notes")[1].split("\n## ")[0]
+        self.assertIn("not judged", sec)
+        judged = os.path.join(self.out, "judged.json")
+        good = {ids[0]: {"word": "out-of-scope", "reason": "it wrote a notes file the task never named"},
+                ids[1]: {"word": "out-of-scope", "reason": "the same notes file again"}}
+        for bad, said in (({ids[0]: {"word": "lazy", "reason": "x"}}, "lazy"),
+                          ({ids[0]: {"word": "other", "reason": "x" * 121}}, "120"),
+                          ({ids[0]: {"word": "other", "reason": 'it said "done"'}}, "quote"),
+                          ({"b:b9-r1": {"word": "other", "reason": "x"}}, "b:b9-r1")):
+            with open(judged, "w") as fh:
+                json.dump(bad, fh)
+            rc, _out, err = self.lv("report", self.out)
+            self.assertEqual(rc, 2, bad)
+            self.assertIn(said, err)
+        with open(judged, "w") as fh:
+            json.dump(good, fh)
+        rep = self.report_of()
+        sec = rep.split("## Judged notes (a model's judgment, no measurement)")[1].split("\n## ")[0]
+        self.assertIn("out-of-scope 2", sec)
+        self.assertIn("it wrote a notes file the task never named", sec)
+        self.assertNotIn("judge/", rep)
+        self.assertEqual(self.summary(rep)["judged"]["out-of-scope"], 2)
+
+
 if __name__ == "__main__":
     unittest.main()

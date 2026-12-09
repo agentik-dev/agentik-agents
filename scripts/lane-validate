@@ -2173,6 +2173,95 @@ def ops_lines(rec):
     return L or ["- no step ended"]
 
 
+JUDGE_SCHEMA = "agentik.lane.validate.to-judge/1"
+JUDGE_WORDS = ("stopped-early", "wrong-logic", "syntax", "misread-brief", "out-of-scope", "false-claim",
+               "blocked-and-said-so", "other")
+JUDGE_QUESTION = ("Read the run's diff and the helper's last message: which of %s is the failure? Answer in "
+                  "judged.json with one word and a reason of at most 120 characters that quotes nothing."
+                  % ", ".join(JUDGE_WORDS))
+REASON_MAX = 120
+JUDGED_SHOWN = 25                   # reasons the report lists, at most
+
+
+def write_to_judge(d, home):
+    """`DIR/to-judge.json` (ruling 5): each failed writing run of b, kb and d, with the paths of its
+    diff and of the helper's last message, written under raw/judge/, and the one question."""
+    runs = []
+    repo = os.path.join(home, "repo")
+    jdir = os.path.join(d, "raw", "judge")
+    for p in ("b", "kb", "d"):
+        rec = read_json(os.path.join(d, "phase-%s.json" % p)) or {}
+        jobs = {j.get("label"): j for j in rec.get("jobs") or [] if isinstance(j, dict) and j.get("state") != "refused"}
+        for i in rec.get("items") or []:
+            if not isinstance(i, dict) or i.get("pass") is not False or i.get("task") == "review":
+                continue
+            label = str(i.get("label"))
+            j = jobs.get(label) or {}
+            obj = read_json(os.path.join(d, "raw", "%s.lane.json" % j.get("id"))) if j else None
+            name = "%s-%s" % (p, re.sub(r"[^A-Za-z0-9-]", "-", label))
+            os.makedirs(jdir, exist_ok=True)
+            entry = {"id": "%s:%s" % (p, label), "diff": None, "message": None}
+            w = write_of(obj, label) if obj else None
+            if isinstance(w, dict) and isinstance(w.get("head"), str) and isinstance(w.get("from_sha"), str):
+                rc, diff = git(repo, "diff", "--no-ext-diff", w["from_sha"], w["head"])
+                if rc == 0:
+                    entry["diff"] = os.path.join(jdir, name + ".diff")
+                    with open(entry["diff"], "wb") as fh:
+                        fh.write(diff[:OUT_CAP])
+            text = result_texts(obj).get(label, ("", ""))[0] if obj else ""
+            if text:
+                entry["message"] = os.path.join(jdir, name + ".msg.txt")
+                with open(entry["message"], "w") as fh:
+                    fh.write(text[:OUT_CAP])
+            runs.append(entry)
+    write_json(os.path.join(d, "to-judge.json"), {"schema": JUDGE_SCHEMA, "question": JUDGE_QUESTION,
+                                                   "words": list(JUDGE_WORDS), "runs": runs})
+
+
+def read_judged(d):
+    """`DIR/judged.json`, the driving session's answers, checked: {id: (word, reason)}, or None where
+    there is none. A word outside the list, an id `to-judge.json` does not name, or a reason over
+    REASON_MAX or holding a quote mark is refused."""
+    path = os.path.join(d, "judged.json")
+    if not os.path.lexists(path):
+        return None
+    got = read_json(path)
+    asked = {r.get("id") for r in (read_json(os.path.join(d, "to-judge.json")) or {}).get("runs") or [] if isinstance(r, dict)}
+    if got is None:
+        raise Refused("lane-validate: judged.json is not a JSON object of run ids; nothing printed")
+    out = {}
+    for rid, a in sorted(got.items()):
+        where = "lane-validate: judged.json, %s: " % str(rid)[:40]
+        if rid not in asked:
+            raise Refused(where + "to-judge.json names no such run; nothing printed")
+        word, reason = get(a, "word"), get(a, "reason")
+        if word not in JUDGE_WORDS:
+            raise Refused(where + "%s is not one of %s; nothing printed" % (str(word)[:40], ", ".join(JUDGE_WORDS)))
+        if not isinstance(reason, str) or not reason.strip() or len(reason) > REASON_MAX:
+            raise Refused(where + "the reason must be text of 1 to %d characters; nothing printed" % REASON_MAX)
+        if any(c in reason for c in "\"'`\u201c\u201d\u2018\u2019\n"):
+            raise Refused(where + "the reason holds a quote mark or a new line; it quotes nothing; nothing printed")
+        out[rid] = (word, reason.strip())
+    return out
+
+
+def judged_lines(d):
+    judged = read_judged(d)
+    if not os.path.exists(os.path.join(d, "to-judge.json")):
+        return ["- not run"], None
+    if judged is None:
+        return ["- not judged: the page has the driving session answer to-judge.json in judged.json"], None
+    counts = {}
+    for word, _r in judged.values():
+        counts[word] = counts.get(word, 0) + 1
+    L = ["- counts: " + (", ".join("%s %d" % (w, counts[w]) for w in JUDGE_WORDS if w in counts) or "none")]
+    for rid, (word, reason) in list(judged.items())[:JUDGED_SHOWN]:
+        L.append("- %s: %s: %s" % (rid, word, reason))
+    if len(judged) > JUDGED_SHOWN:
+        L.append("- and %d more in judged.json" % (len(judged) - JUDGED_SHOWN))
+    return L, counts
+
+
 def overlap_lines(item):
     """Each difference between the lane's overlap report and the script's own merge (ruling 2)."""
     lane_files = item.get("lane_overlap")
@@ -2544,6 +2633,8 @@ def report(d):
     L += ["", "## The lane's check (phase k)", ""] + check_lines(recs)
     L += ["", "## Opus sample (phase d)", ""] + opus_lines(recs)
     L += ["", "## Operations (phase e)", ""] + ops_lines(recs.get("e"))
+    jl, jcounts = judged_lines(d)
+    L += ["", "## Judged notes (a model's judgment, no measurement)", ""] + jl
     L += ["", "## Efficiency", ""]
     for p, f in figs.items():
         tk = f["tokens"]
@@ -2599,6 +2690,8 @@ def report(d):
         summary["slices"] = [{k: i.get(k) for k in ("round", "mode", "landed", "conflicts", "conflict_files", "parses",
                                                     "hidden", "pass", "wall_sec", "shard_sec", "launches", "waits")}
                              for i in recs["c"].get("items") or [] if isinstance(i, dict)]
+    if jcounts is not None:
+        summary["judged"] = jcounts
     if recs.get("e"):
         summary["operations"] = [{"what": l.get("what"), "ok": l.get("ok")} for l in recs["e"].get("lines") or []
                                  if isinstance(l, dict)]
@@ -2852,6 +2945,7 @@ def main(argv, out=sys.stdout, err=sys.stderr):
                 for line in said_now:
                     err.write("lane-validate: %s\n" % line)
                 rc = 3
+        write_to_judge(d, opts["home"])
         out.write(report(d))
         return rc
     except Refused as e:
