@@ -561,12 +561,13 @@ def _tool_work(ctx, slot, serve, idx, stop, n, deadline=None):
     import time
     from apilane import checktool, write as _write
     deadline = deadline if deadline is not None else time.monotonic() + checktool.LIMIT_SEC
+    t0 = time.monotonic()
     got = _place(ctx, stop, deadline)
     if got is None:
         return None
-    if got is False:
-        return ("refused: busy: the job's other checks held every place for %d s; call again "
-                "later" % min(checktool.BUSY_SEC, checktool.LIMIT_SEC), True)
+    if got is False:    # review 1 N13: the seconds this call waited, its deadline's cut included
+        return ("refused: busy: the job's other checks held every place for %.1f s; call again "
+                "later" % (time.monotonic() - t0), True)
     try:
         if stop.is_set():
             return None

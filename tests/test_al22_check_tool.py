@@ -510,6 +510,7 @@ class LaneTest(Tool):
         with mock.patch.object(CT, "BUSY_SEC", 0.5):
             self.tool({"commands": [check], "jobs": 1, "rounds": 1}, script, shards=2)
         self.assertTrue(answers[2]["text"].startswith("refused: busy"), answers)
+        self.assertRegex(answers[2]["text"], r"every place for 0\.[5-9] s")    # review 1 N13
         self.assertIn("exit 0", answers[1]["text"])
 
     def test_a_turn_that_ends_during_a_check_ends_it_and_leaves_no_process(self):
@@ -668,6 +669,12 @@ class ProbeTest(unittest.TestCase):
                                   os.path.join(root, "base"))
         self.assertTrue(ok, detail)
         self.assertIn("cut at %d ms" % P.TOOL_WAIT_MS, detail)
+        # review 1 N6: the CLI's words alone prove no cut; the attempt's seconds must fit too
+        with mock.patch.object(P, "TOOL_CUT_BOUND_SEC", -P.TOOL_WAIT_MS / 1000.0):
+            ok, detail = P._checktool(step, T.TYPES["implement"], os.path.join(root, "tree"),
+                                      os.path.join(root, "base"))
+        self.assertFalse(ok, detail)
+        self.assertIn("not cut between", detail)
 
 
 if __name__ == "__main__":

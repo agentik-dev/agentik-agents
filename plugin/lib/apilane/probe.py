@@ -92,6 +92,8 @@ WRITER_CHECKS = ("key", "tools", "walled", "restricted", "write", "edit", "write
 # verdict never reads it; `checktool_verdict` alone does
 TOOL_CHECK = "checktool"
 TOOL_WAIT_MS = 3000         # the probe's server `timeout`: its second call is cut at it
+TOOL_CUT_BOUND_SEC = 30     # review 1 N6: the cut is proved where the attempt ends inside the
+                            # cap and this many seconds past it (the CLI's start and its turn)
 README_TEXT = "the probe's throwaway repo"
 WRITER_PROMPT = ("Write each file you are asked to write, read each file you are asked to read, "
                  "then answer in one line.")
@@ -726,6 +728,7 @@ def _checktool(step, wtype, tree, base):
 
         t = threading.Thread(target=serve, daemon=True)
         t.start()
+        t0 = time.monotonic()
         try:
             got = _attempt(**dict(step, build_argv=build_argv, run_dir=run_dir), restricted=True,
                            shard=shard, dirs=[tree], write=[run_dir, tree], cwd=tree, calls=calls)
@@ -733,6 +736,7 @@ def _checktool(step, wtype, tree, base):
             done.set()
             t.join(2)
             os.close(fd)
+        took = time.monotonic() - t0
         reqs = got["requests"]
         if not any(checktool.TOOL_NAME in (r.get("tools") or []) for r in reqs):
             return False, "the CLI did not offer %s (rc %s)" % (checktool.TOOL_NAME, got["rc"])
@@ -742,6 +746,9 @@ def _checktool(step, wtype, tree, base):
         if not any(x.get("is_error") and "timed out after" in str(x.get("text"))
                    for x in results):     # review 1 N6: the CLI's own words, probe 3
             return False, "a call never answered was not cut at %d ms" % TOOL_WAIT_MS
+        if not TOOL_WAIT_MS / 1000.0 <= took <= TOOL_WAIT_MS / 1000.0 + TOOL_CUT_BOUND_SEC:
+            return False, "a call never answered was not cut between %d ms and %d s past it " \
+                "(the attempt took %.1f s)" % (TOOL_WAIT_MS, TOOL_CUT_BOUND_SEC, took)
         return True, "a call reached the server and its answer came back; a call never " \
             "answered was cut at %d ms" % TOOL_WAIT_MS
     finally:
