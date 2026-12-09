@@ -238,6 +238,18 @@ TEXTS = {
     "probe.check": "  {mark:<5} {name:<10} {detail}",
     "probe.ok": "api probe: ok at CLI {version}; the lane may run.",
     "probe.bad": "api probe: failed at CLI {version}; nothing runs until it passes. Run \"agentik agents api probe\" after mending the check above.",
+    # al21: the check pass, and the check runner's refusals
+    "probe.check_proved": "api probe: the check step is proved on {backend}.",
+    "probe.check_unproved": "api probe: the check step is not proved here ({failed} failed); a job "
+                            "that names a check will be refused.",
+    "status.check_proved": "check:     proved on {backend}",
+    "status.check_unproved": "check:     not proved here ({failed} failed); a job that names a "
+                             "check will be refused",
+    "status.check_owed": "check:     not proved here; owed: agentik agents api probe, while "
+                         "api.write_repos lists a repo",
+    "check.command": "%s: the check command {command} is refused: {why}. Nothing ran." % DOOR,
+    "check.env": "%s: the check's variable {name} is refused: {why}. Nothing ran." % DOOR,
+    "check.folder": "%s: the check's folder {path} is refused: {why}. Nothing ran." % DOOR,
     # the first run, and api status
     "first.run": "The two ceilings guard against an accident, and the spending limit you set on "
                  "the key's own workspace in the provider's Console is the one wall against a "
