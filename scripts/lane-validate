@@ -82,7 +82,7 @@ READ_CAP = 8 << 20                  # a result file read, at most
 REPORT_MAX = 220                    # ruling 7 of lv2 (lv1's was 150)
 SOFT = 1.5                          # the lane's hard bounds are 1.5 times its ceilings (config.SOFT)
 Z90 = 1.6448536269514722
-CODE = re.compile(r"[a-z][a-z0-9_.:-]{0,40}\Z")
+CODE = re.compile(r"([a-z][a-z0-9_.:-]{0,40}|signal:[A-Z0-9]{1,12})\Z")     # lv5: a stop's reason, signal:SIGTERM
 VERSION = re.compile(r"v?[0-9]+(\.[0-9A-Za-z-]+){1,4}")
 MODEL = re.compile(r"[A-Za-z][A-Za-z0-9_.\[\]-]{0,39}\Z")
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,63}\Z")     # the lane's job id
@@ -1629,7 +1629,8 @@ def check_for(task):
 
 
 def check_ready(pre):
-    return pre.get("check_key") == "yes" and pre.get("probe_check") is True
+    # lv5: a pass the probe's record does not hold is owed, and the lane makes it when a job that names a check starts
+    return pre.get("check_key") == "yes" and pre.get("probe_check") is not False
 
 
 def shard_of(obj, label):
@@ -1648,7 +1649,7 @@ def verify_of(obj, label):
 def no_check(run, names):
     """Phase k where the lane has no check: each record whole, `n/a`, nothing spent."""
     why = ("the lane has no job key check" if run.pre.get("check_key") != "yes"
-           else "the probe's check pass is not held")
+           else "the probe's check pass failed")
     for name in names:
         ph = Phase(run, name, run.pre.get("writer") or "n/a")
         if not ph.rec["whole"]:
@@ -2234,7 +2235,7 @@ def run_ops(run, key):
     named = {OPS_STEPS[4]: "%s (timeout_sec %d)" % (OPS_STEPS[4], OPS_TIMEOUT)}
     expect = {OPS_STEPS[0]: "exit 124, still running", OPS_STEPS[1]: "exit 0, the job named running",
               OPS_STEPS[2]: "the same exit, 0 or 1, and the ended object each time",
-              OPS_STEPS[3]: "the shard stopped, booked at most its grant, no process of the job left",
+              OPS_STEPS[3]: "the shard ended by the stop's signal, booked at most its grant, no process of the job left",
               OPS_STEPS[4]: "the shard ended by its timeout, booked at most its grant"}
     left = []
     for label, prompt, timeout, steps in (("e-run", OPS_ASK, None, OPS_STEPS[:3]),
@@ -2285,7 +2286,7 @@ def run_ops(run, key):
                 states(entry), usd(entry.get("booked_usd")), usd(grant),
                 "no process left" if not left_ else "a process of the job is left (pid %s)" % ", ".join(map(str, left_)))
             ok = bool(obj) and not left_ and (entry.get("booked_usd") or 0.0) <= (grant or 0.0) + 1e-9 and \
-                any(s.get("state") == "stopped" for s in entry.get("shards") or [])
+                any((s.get("reason") or "").startswith("signal:") for s in entry.get("shards") or [])
             line(OPS_STEPS[3], expect[OPS_STEPS[3]], seen, False if left_ else ok if rc0 == 124 else None)
         else:
             entry, obj = was if was else finish("e-time", j)[::-1]
@@ -2620,6 +2621,8 @@ def preflight(home, budget=None):
                                 "yes" if rc == 0 or unproved else "n/a")
             if unproved:
                 rec["probe_check"] = False
+            elif rc == 0 and not rec["probe_check"]:
+                rec["probe_check"] = None       # owed: the dry run took the check, so a failed pass on file is another version's
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     if rec["writer"] and rec["listed"] is False:
@@ -3128,7 +3131,8 @@ def pre_lines(rec, steps):
         "types %s; writer %s; listed %s; several writers %s; check key %s; scores' sandbox %s" % (
         ", ".join("%s %s" % kv for kv in sorted(rec.get("types", {}).items())) or "n/a",
         rec.get("writer") or "none", na(rec.get("listed")), rec.get("several_writers"),
-        "%s; probe check %s" % (rec.get("check_key"), na(rec.get("probe_check"), "%s").replace("True", "yes").replace("False", "no")),
+        "%s; probe check %s" % (rec.get("check_key"), "owed" if check_ready(rec) and rec.get("probe_check") is None else
+                                na(rec.get("probe_check"), "%s").replace("True", "yes").replace("False", "no")),
         "bubblewrap" if rec.get("sandbox") else "none")]
     out.append("day spent %s, day headroom %s" % (usd(num(rec.get("day_spent_usd"))), usd(num(rec.get("day_headroom_usd")))))
     out += ["step (%s): %s" % (who, line) for who, _c, line in steps]

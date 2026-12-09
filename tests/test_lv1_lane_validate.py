@@ -200,7 +200,7 @@ if a[:1] == ["fanout"] and len(a) >= 2 and a[1] in ("wait", "stop", "diff", "sta
     if verb == "stop":
         if not os.path.exists(end):
             store(jid, {"schema": "agentik.fanout/1", "id": jid, "rc": 1, "spent_usd": 0.01,
-                        "shards": [{"label": "x", "state": "stopped", "reason": "signal:stop"}]})
+                        "shards": [{"label": "x", "state": "failed", "reason": "signal:SIGTERM"}]})
         sys.exit(0)
     count = os.path.join(STATE, "waits-%s" % jid)
     n = int(open(count).read()) if os.path.exists(count) else 0
