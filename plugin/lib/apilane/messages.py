@@ -451,7 +451,10 @@ def trial_lines(obj):
     import os
     import shlex
     merged, conflicts = t.get("merged") or [], t.get("conflicts") or []
-    if t.get("skipped"):
+    untried = t.get("untried") or []
+    if t.get("error"):      # al23 review 1 B2: the trial ended on a raise
+        out = ["trial: ended on an error (%s)" % control_text(str(t["error"]))]
+    elif t.get("skipped"):
         why = "skipped (%s)" % control_text(str(t["skipped"]))
         detail = t.get("keys") or t.get("taken") or t.get("error")
         if detail:
@@ -461,14 +464,17 @@ def trial_lines(obj):
         proof = proof_text(t).replace("edited, not verified", "not verified")
         out = ["trial: branch %s at %s, merged %d of %d; %s" % (
             t.get("branch"), (t.get("head") or "")[:7], len(merged),
-            len(merged) + len(conflicts), proof)]
+            len(merged) + len(conflicts) + len(untried), proof)
+            + ("; not tried: " + ", ".join(map(str, untried)) if untried else "")]
     for c in conflicts:
         out.append("trial conflict: %s: %s" % (c.get("branch"), ", ".join(c.get("paths") or [])
                                                or c.get("error") or "no path"))
-    if t.get("head") and t.get("worktree"):     # made: the lane removes nothing it made
-        repo = os.path.dirname(os.path.dirname(os.path.dirname(t["worktree"])))
+    left = t.get("left") or []
+    repo = os.path.dirname(os.path.dirname(os.path.dirname(str(t.get("worktree") or ""))))
+    if "worktree" in left:      # the lane removes nothing it made (R6)
         out.append("trial left: git -C %s worktree remove --force %s" % (
             shlex.quote(repo), shlex.quote(t["worktree"])))
+    if "branch" in left:
         out.append("trial left: git -C %s branch -D %s" % (shlex.quote(repo),
                                                            shlex.quote(str(t.get("branch")))))
     return out

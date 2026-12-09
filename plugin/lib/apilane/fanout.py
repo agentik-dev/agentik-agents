@@ -959,5 +959,9 @@ def _trial_of(job, w, done, ctx, lock, roots, key, state, proved):
                                                 time.monotonic() - state.t0 > state.bound_sec),
             run_dir=os.path.realpath(os.path.join(roots.state, "runs", job.id + _trial.SUFFIX)))
     except Exception as e:  # noqa: BLE001 -- the record says it; the exit code reads no trial
-        return {"branch": job.id + _trial.SUFFIX, "error": "error:%s" % type(e).__name__,
-                "verify": {"proof": "unverified", "why": "failed", "rounds": 0, "commands": []}}
+        why = "error:%s" % type(e).__name__     # review 1 B2: `trial.run` keeps its own record
+        return {"worktree": os.path.join(w["repo"], ".claude", "worktrees", job.id + _trial.SUFFIX),
+                "branch": job.id + _trial.SUFFIX, "from_sha": w["from_sha"], "head": None,
+                "merged": [], "conflicts": [], "untried": [r["branch"] for _s, r in done],
+                "error": why, "verify": {"proof": "unverified", "why": why, "rounds": 0,
+                                         "commands": []}}

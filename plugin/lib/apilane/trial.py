@@ -261,21 +261,64 @@ def _verify(why, rounds=0, commands=()):
     return v
 
 
+def _registered(repo, tree):
+    """True where git holds a worktree registered at `tree`, its folder there or not (B3)."""
+    from apilane import write as _write
+    rc, out, _e = _write.git(repo, "worktree", "list", "--porcelain")
+    want = {_write._fold(tree), _write._fold(os.path.realpath(tree))}
+    for line in out.decode("utf-8", "surrogateescape").split("\n") if rc == 0 else ():
+        if line.startswith("worktree ") and _write._fold(line[len("worktree "):]) in want:
+            return True
+    return False
+
+
+def _left(repo, tree, branch):
+    """What the trial leaves that the lane may have made, once `worktree add` was tried: each of
+    `worktree` and `branch` that is there now (B2, B3)."""
+    from apilane import write as _write
+    out = []
+    if os.path.lexists(tree) or _registered(repo, tree):
+        out.append("worktree")
+    if _write._branch_sha(repo, branch) is not None:
+        out.append("branch")
+    return out
+
+
 def run(*, job, repo, from_sha, helpers, lock=None, home=None, key=None, ctx=None,
         check=None, stopped=lambda: False, bounded=lambda: False, run_dir=None):
     """The record's `trial` (rulings 3 to 6): `helpers`, each `{branch}`, in shard order; `check`
     the job-level commands where the job has them and the probe proved the check, else None;
-    `ctx` the job's `verify.Context`; `run_dir` the folder of the check's logs."""
-    from apilane import write as _write
+    `ctx` the job's `verify.Context`; `run_dir` the folder of the check's logs. A raise keeps the
+    record made so far, `why` `error:<type>` (B2); once `worktree add` was tried, `left` names
+    the worktree and the branch that are there."""
     name = job.id + SUFFIX
     tree = os.path.join(repo, ".claude", "worktrees", name)
     rec = {"worktree": tree, "branch": name, "from_sha": from_sha, "head": None,
-           "merged": [], "conflicts": []}
+           "merged": [], "conflicts": [], "untried": [h["branch"] for h in helpers]}
+    tried = []
+    try:
+        _run(rec, tried, job=job, repo=repo, from_sha=from_sha, helpers=helpers, lock=lock,
+             home=home, key=key, ctx=ctx, check=check, stopped=stopped, bounded=bounded,
+             run_dir=run_dir)
+    except Exception as e:  # noqa: BLE001 -- the record says it; the job goes on
+        rec["error"] = "error:%s" % type(e).__name__
+        rec["verify"] = _verify(rec["error"])
+    if tried:
+        try:
+            rec["left"] = _left(repo, tree, name)
+        except Exception:   # noqa: BLE001 -- both named: a removal line of nothing is harmless
+            rec["left"] = ["worktree", "branch"]
+    return rec
+
+
+def _run(rec, tried, *, job, repo, from_sha, helpers, lock, home, key, ctx, check, stopped,
+         bounded, run_dir):
+    from apilane import write as _write
+    tree, name = rec["worktree"], rec["branch"]
 
     def skip(reason, **fields):
         rec.update(skipped=reason, **fields)
         rec["verify"] = _verify("skipped:" + reason)
-        return rec
 
     def halt():
         return "bound" if bounded() else "stopped" if stopped() else None
@@ -286,8 +329,11 @@ def run(*, job, repo, from_sha, helpers, lock=None, home=None, key=None, ctx=Non
     if keys:
         return skip("config", keys=keys)
     taken = _taken(repo, tree, name)
+    if not taken and _registered(repo, tree):   # B3: a registration, its folder gone or not
+        taken = tree + " (a registered worktree)"
     if taken:
         return skip("taken", taken=taken)
+    tried.append(True)
     with _held(lock):   # checked out only once the trial's own configuration is read
         rc, _o, err = _write.git(repo, "worktree", "add", "--no-checkout", "-b", name, tree,
                                  from_sha)
@@ -311,10 +357,12 @@ def run(*, job, repo, from_sha, helpers, lock=None, home=None, key=None, ctx=Non
     for h in helpers:
         if halt():
             break
+        rec["untried"].remove(h["branch"])
         with _held(lock):
             rc, _o, err = _write.git(tree, *(MERGE + (h["branch"],)))
         if rc == 0:
             rec["merged"].append(h["branch"])
+            rec["head"] = _write.head(tree) or rec["head"]
             continue
         paths = _unmerged(tree)
         with _held(lock):
@@ -324,15 +372,14 @@ def run(*, job, repo, from_sha, helpers, lock=None, home=None, key=None, ctx=Non
             c["error"] = _write._fatal(err) or "git exit %d" % rc
         rec["conflicts"].append(c)
     rec["head"] = _write.head(tree) or from_sha
-    if halt():
-        rec["verify"] = _verify(halt())
+    if halt():      # B4: a halt that cut the merges skipped the trial; one after them did not
+        rec["verify"] = _verify(("skipped:" if rec["untried"] else "") + halt())
     elif not rec["merged"]:
         rec["verify"] = _verify("conflict")
     elif not check:
         rec["verify"] = _verify("no-check")
     else:
         rec["verify"] = _checked(rec, tree, repo, home, key, ctx, check, run_dir, halt)
-    return rec
 
 
 def _checked(rec, tree, repo, home, key, ctx, commands, run_dir, halt):
