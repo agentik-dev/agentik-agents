@@ -1,6 +1,6 @@
 ---
 name: local-delegation
-description: Run mechanical work on the local model (free, seat untouched) through the local-* agents when the user asks for it; never for design or judgment.
+description: Mechanical work on the local model (free, seat untouched) via local-* agents when the user asks; never design or judgment.
 allowed-tools: Bash(agentik-agents *), Bash(echo:*), Agent, Read
 ---
 

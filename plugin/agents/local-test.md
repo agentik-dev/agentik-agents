@@ -1,6 +1,6 @@
 ---
 name: local-test
-description: Run one named test, lint or build command and report its output verbatim; it fixes nothing.
+description: Run one named test, lint or build command; report its output verbatim, fix nothing.
 tools: Bash, Read
 model: local/default
 effort: low

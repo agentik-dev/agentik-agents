@@ -1,6 +1,6 @@
 ---
 name: local-summarize
-description: Condense named files or a log into a short brief, to keep them out of the main context.
+description: Condense named files or a log into a short brief, kept out of the main context.
 tools: Read, Glob
 model: local/default
 effort: low

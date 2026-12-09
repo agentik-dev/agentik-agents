@@ -221,6 +221,10 @@ class Resume(World):
     """Job c1 of two helpers and a check of one round: s1 writes what the check needs and is
     verified, s2 does not and fails; its start.json names a process gone, so it reads lost."""
 
+    def keyed(self):
+        os.makedirs(os.path.dirname(self.roots.store), exist_ok=True)
+        open(self.roots.store, "w").close()
+
     def first(self, ended=False, **kw):
         job = J.from_obj(obj({"commands": [sh("test -f fixed.txt")], "rounds": 1}, shards=2,
                              repo=self.repo, **kw))
@@ -607,6 +611,7 @@ class JsonTest(Resume):
         self.assertEqual(rc, 0, err)
         self.assertTrue(any(x.startswith("resume: from job c1 (first c1)") for x in lines), lines)
         self.assertIn("  kept: s1 (c1-01)", lines)
+        self.keyed()      # al26 build 2: with no key the plan refuses
         rc, lines, err = self.main("c1", "--dry-run", "--json")
         self.assertEqual((rc, len(lines)), (0, 1), err)
         got = json.loads(lines[0])
@@ -719,6 +724,7 @@ class OwnRecordsTest(Resume):
 
     def test_a_prompt_file_that_is_a_fifo_or_a_folder_is_refused_at_once(self):
         self.first()
+        self.keyed()      # al26 build 2: with no key the plan refuses
         fifo = self.fifo(os.path.join(self.root, "brief.fifo"))
         for pf in (fifo, self.root):
             rc, lines, _e = bounded(self, lambda: self.main(

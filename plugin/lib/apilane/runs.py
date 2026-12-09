@@ -150,6 +150,31 @@ def _taken(roots, fid):
     return RunError("id.taken", id=fid, path=folder(roots, fid))
 
 
+def used(roots, fid, *, alive=None, now=None, detach=False):
+    """al26 review 1 B1: the refusal `make` would raise for this id, judged as it judges, with no
+    mkdir, no lock and no write (`fanout plan`); None where `make` would take the folder. Review 2
+    B1: None too where the foreground run's `sweep` removes the folder before `make` (`_swept`);
+    under `--detach` no sweep runs first, so the folder stands."""
+    path = folder(roots, fid)
+    if not os.path.lexists(path):
+        return None
+    if not detach and _swept(path, "start.json", _alive(alive),
+                             time.time() if now is None else now):
+        return None
+    run = read(roots, fid)
+    if run is None or state(run, _alive(alive), now) != "never":
+        return _taken(roots, fid)
+    return None
+
+
+def logged(roots, fid):
+    """al26 review 1 B1: the `id.used` refusal `ledger.reserve` would raise where the day's log
+    holds this id's reservation, read leniently with no lock and no write (`fanout plan`)."""
+    from apilane import ledger
+    days = [l.get("day") for l in usage(roots, fid) if l.get("kind") == "reserve"]
+    return ledger.LedgerError("id.used", id=fid, day=days[0]) if days else None
+
+
 def make(roots, fid, *, alive=None, now=None):
     """The run's folder, made by an exclusive mkdir under the lock; returns (path, inode). A folder
     already there is a used id, but for one that never started (R1-F4), which is removed first."""
@@ -805,6 +830,15 @@ def sweep(roots, *, alive=None, now=None):
         pass
 
 
+def _swept(path, name, alive, now):
+    """True where `_sweep` removes this run's folder: a directory, not a link, older than the week,
+    its record's (`name`) pid not alive. `used` asks the same (al26 review 2 B1)."""
+    if not os.path.isdir(path) or os.path.islink(path):
+        return False
+    rec = _read(os.path.join(path, name)) or {}
+    return _age(path, now) > WEEK and not alive(rec.get("pid"), rec.get("pid_started"))
+
+
 def _sweep(roots, alive, now):
     from apilane import report
     for kind, name in ((FOLDER, "start.json"), ("runs", "run.json")):
@@ -815,10 +849,7 @@ def _sweep(roots, alive, now):
             continue
         for n in names:
             path = os.path.join(base, n)
-            if n.startswith(".") or not os.path.isdir(path) or os.path.islink(path):
-                continue
-            rec = _read(os.path.join(path, name)) or {}
-            if _age(path, now) > WEEK and not alive(rec.get("pid"), rec.get("pid_started")):
+            if not n.startswith(".") and _swept(path, name, alive, now):
                 shutil.rmtree(path, True)
     base = os.path.join(roots.state, "live")
     try:
@@ -984,7 +1015,7 @@ def helper(roots, shard, repo=None):
         "state": s.get("state", w.get("state")), "verify": v, "commit": w.get("commit"),
         "branch": w.get("branch"), "head": w.get("head"), "from_sha": w.get("from_sha"),
         "paths": w.get("paths"), "rounds": (v or {}).get("rounds"),
-        "turns": rec.get("turns", (rec.get("stream") or {}).get("turns")),
+        "turns": rec.get("turns_sum", rec.get("turns", (rec.get("stream") or {}).get("turns"))),
         "cost_usd": s.get("cost_usd", rec.get("cost_usd")),
         "seconds": _secs(rec.get("started"), rec.get("ended")),
         "result": None if text is None else _cut(text), "result_path": s.get("result_path"),
@@ -1044,4 +1075,30 @@ def helpers_of(roots, fid):
         return []
     if run["end"]:
         return helpers(roots, run["end"])
-    return [v for v in _live(roots, run).get("shards") or [] if isinstance(v, dict)]
+    return [running_helper(roots, fid, v) for v in _live(roots, run).get("shards") or []
+            if isinstance(v, dict)]
+
+
+ENDED_KEYS = ("state", "verify", "commit", "branch", "head", "from_sha", "paths", "rounds",
+              "turns", "cost_usd", "seconds", "result", "result_path", "events_path", "logs",
+              "next")
+# review 1 B2: the shard record's and the write record's own keys, None until the job ends but
+# for the ones the live view holds (`worktree`, `repo`, `from`, `model`)
+RECORD_KEYS = ("worktree", "repo", "from", "model", "estimated", "reason", "refused", "ignored")
+
+
+def running_helper(roots, fid, view):
+    """al26 R8 (n193): a running helper's live view with every key of an ended one's beside it:
+    what is known so far holds its value (the view's own keys keep theirs; `events_path` and
+    `logs` as `helper` reads the folder), what is not known yet is None, and `next` the watch
+    and wait lines. A helper done inside the running job reads its own end state (review 1 B4)."""
+    run_id = view.get("run")
+    known = helper(roots, {"run": run_id}) if isinstance(run_id, str) else {}
+    out = {k: None for k in ENDED_KEYS + RECORD_KEYS}
+    out.update((k, known.get(k)) for k in ("turns", "cost_usd", "events_path", "logs"))
+    out.update(view)
+    if out.get("state") is None:
+        out["state"] = "running"
+    out["next"] = ["agentik agents fanout watch %s" % shlex.quote(fid),
+                   "agentik agents fanout wait %s" % shlex.quote(fid)]
+    return out

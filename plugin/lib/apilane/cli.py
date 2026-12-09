@@ -19,6 +19,7 @@ import math
 import os
 import platform
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -49,16 +50,20 @@ FIXES = {"run.unknown": "agentik agents fanout status --all",
          "yes.need": "add --yes to run the job"}
 
 
-def fanout_error(stdout, code, fields=None, text=None, fix=None):
-    """al24 R9: a fan-out verb's refusal under `--json`, one object on stdout."""
+def error_obj(code, fields=None, text=None, fix=None):
+    """al24 R9's error object as a dict: `schema`, `code`, `fields`, `text`, `fix`."""
     from apilane import messages
     fields = {k: v if isinstance(v, (str, int, float, bool)) or v is None else str(v)
               for k, v in (fields or {}).items()}
+    return {"schema": ERROR_SCHEMA, "code": code, "fields": fields,
+            "text": text if text is not None else messages.say(code, **fields),
+            "fix": fix or FIXES.get(code, "agentik agents fanout --help")}
+
+
+def fanout_error(stdout, code, fields=None, text=None, fix=None):
+    """al24 R9: a fan-out verb's refusal under `--json`, one object on stdout."""
     try:
-        stdout.write(json.dumps({"schema": ERROR_SCHEMA, "code": code, "fields": fields,
-                                 "text": text if text is not None else messages.say(code, **fields),
-                                 "fix": fix or FIXES.get(code, "agentik agents fanout --help")},
-                                sort_keys=True) + "\n")
+        stdout.write(json.dumps(error_obj(code, fields, text, fix), sort_keys=True) + "\n")
         stdout.flush()
     except (OSError, ValueError):
         pass
@@ -193,6 +198,8 @@ def main(argv, *, roots=None, parts=None, stdin=None, stdout=None, stderr=None, 
         else:
             stdout.write(api_help + "\n")
         return 0
+    if argv[:2] == ["fanout", "example"]:    # al26 R2: text, read with the lane off
+        return example(argv[2:], stdout, err)
     if roots is None:
         try:
             roots = paths.account()
@@ -268,6 +275,87 @@ def main(argv, *, roots=None, parts=None, stdin=None, stdout=None, stderr=None, 
         return 1 if code == "probe.fail" and argv[:2] == ["api", "probe"] else 2
 
 
+EXAMPLE_PATH = "/path/to/your/repo"
+
+
+def example_obj(kind):
+    """al26 R2: `{"job": ..., "notes": ...}`, a whole job of the type with every key it takes (a
+    writing type's with `check` and two shards) and a note a key, keyed like the job. The job
+    passes `job.from_obj` as it is; `dirs` and `repo` name a path the caller replaces."""
+    from apilane import job as _job, types as _types
+    writes = _job.writes(kind)
+    n = 2 if writes else 1
+    floor = max(_types.floor(kind), 1.0)     # a table with its floors at 0 (a test's) still parses
+    shard = {"label": "part-1", "type": kind, "prompt": "What this helper is to do, in full.",
+             "fable": False}
+    job = {"schema": _job.SCHEMA, "id": "example-" + kind, "tag": "example",
+           "budget_usd": round(floor * n, 2), "max_shard_usd": floor, "jobs": n,
+           "timeout_sec": _job.DEFAULT_TIMEOUT_SEC, "dirs": [] if writes else [EXAMPLE_PATH]}
+    notes = {
+        "schema": "the job's schema, as it is",
+        "id": "the job's id: letters, digits and dashes, at most 64; omitted, one is made",
+        "tag": "an optional word that groups jobs in fanout status",
+        "budget_usd": "the most the whole job spends; under the types' floors it is raised to them",
+        "max_shard_usd": "the most one helper spends; optional",
+        "jobs": "how many helpers run at once",
+        "timeout_sec": "the most one turn of a helper runs, in seconds",
+        "dirs": ("the folders a reading helper reads: replace the path" if not writes else
+                 "more folders the helpers may read; none here"),
+        "shards": {"label": "the helper's name in every record and line",
+                   "type": "one of the types: %s" % ", ".join(sorted(_types.ROLES)),
+                   "prompt": "the helper's whole task; it sees nothing else",
+                   "fable": "true runs the helper on Fable, for work that is really complex "
+                            "(never on explore or mend)"}}
+    if writes:
+        shards = [dict(shard, label="part-%d" % k, **{"from": _job.DEFAULT_FROM})
+                  for k in range(1, n + 1)]
+        shards[0]["check"] = {"commands": [["make", "lint"]]}
+        job.update({"repo": EXAMPLE_PATH, "from": _job.DEFAULT_FROM, "shards": shards,
+                    "check": {"commands": [["make", "test"]], "env": {"CI": "1"},
+                              "wall_sec": 600, "memory_mb": 4096,
+                              "rounds": _job.DEFAULT_ROUNDS, "jobs": 1}})
+        notes["shards"].update({
+            "from": "the branch or commit this helper starts at; the job's from by default",
+            "check": "this helper's own check commands, in place of the job's"})
+        notes.update({
+            "repo": "the repository the helpers edit, one listed in api.write_repos: replace "
+                    "the path",
+            "from": "the branch or commit the helpers start at",
+            "check": {"commands": "each command's argv, run in the worktree after each turn, "
+                                  "no network",
+                      "env": "variables the commands get",
+                      "wall_sec": "the most one command runs, in seconds",
+                      "memory_mb": "the most memory one command takes",
+                      "rounds": "turns a helper gets to make the check pass, 1 to 5",
+                      "jobs": "how many checks run at once, at most the job's jobs"}})
+    else:
+        job["shards"] = [shard]
+    return {"job": job, "notes": notes}
+
+
+def example(args, stdout, err):
+    """`fanout example [TYPE] [--json]`: one JSON object, read with no config and no key."""
+    from apilane import messages, types as _types
+    as_json = "--json" in args
+    rest = [a for a in args if a != "--json"]
+    if len(rest) > 1 or any(a.startswith("-") for a in rest):
+        if as_json:
+            fanout_error(stdout, "lane.usage")
+        err(messages.say("lane.usage"))
+        return 2
+    kind = rest[0] if rest else "review"
+    if kind not in _types.ROLES:
+        fields = {"type": kind, "types": ", ".join(sorted(_types.ROLES))}
+        if as_json:
+            fanout_error(stdout, "example.type", fields,
+                         fix="agentik agents fanout example " + sorted(_types.ROLES)[0])
+        err(messages.say("example.type", **fields))
+        return 2
+    stdout.write(json.dumps(example_obj(kind), indent=None if as_json else 2) + "\n")
+    stdout.flush()
+    return 0
+
+
 def help_lines():
     from apilane import messages
     return messages.say("help.fanout") + "\n" + messages.say("help.api")
@@ -300,11 +388,112 @@ def fanout(rest, roots, lane, parts, stdin, stdout, err, child=None, t=None):
     if args[0] == "resume":
         return fanout_resume(args[1:], roots, lane, parts, stdin, stdout, err, child, dry, yes,
                              as_json, detach)
-    job = parts.parse(args, stdin=stdin)
-    return _run_job(job, roots, lane, parts, stdin, stdout, err, child, dry, yes, as_json, detach)
+    if args[0] == "plan":       # al26 R1: today's --dry-run as a verb; a job file `./plan`
+        args, dry = args[1:], True
+        if not args:
+            raise Usage()
+    try:
+        job = parts.parse(args, stdin=stdin)
+    except Exception as e:      # noqa: BLE001 -- only a coded refusal is the plan's
+        code = getattr(e, "code", None)
+        if not (dry and as_json and isinstance(code, str)):
+            raise
+        # settled: a job that does not parse is the plan's one refusal, nothing after it known
+        obj = error_obj(code, getattr(e, "fields", None) or {})
+        stdout.write(json.dumps({"schema": PLAN_SCHEMA, "plan": None, "refusals": [obj]}) + "\n")
+        stdout.flush()
+        err(obj["text"])
+        return 2
+    return _run_job(job, roots, lane, parts, stdin, stdout, err, child, dry, yes, as_json, detach,
+                    words=args)
 
 
 RESUME_VALUED = ("--budget-usd", "--only", "--prompt-file")
+PLAN_SCHEMA = "agentik.fanout/1"
+
+
+def _takes(fn, name):
+    """fn takes a keyword `name` (a stand-in plan of a test may not)."""
+    import inspect
+    try:
+        ps = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in ps or any(p.kind == p.VAR_KEYWORD for p in ps.values())
+
+
+def _ends(job, lane, plan, rounds, sec):
+    """The `ends.by` line of a detached job, its bound counted as the run counts it."""
+    from apilane import messages, runs
+    at = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(time.time() + sec))
+    if (plan or {}).get("check") is not None:    # al21b R9: the bound counts the checks
+        return messages.say("ends.by.check", id=job.id, rounds=rounds, at=at,
+                            helper=runs.secs(runs.helper_sec(job, lane)))
+    return messages.say("ends.by", id=job.id, rounds=rounds, timeout=runs.secs(job.timeout_sec),
+                        at=at)
+
+
+def plan_json(job, roots, lane, parts, stdout, err, detach, resumed=None):
+    """al26 R1: `fanout plan JOB --json` and `fanout JOB --dry-run --json`, one object: the plan,
+    with `probes` and `bound`, and `refusals`, every refusal the run would make in the order it
+    meets them, each al24's error object (a missing key is `key.none`, and the plan's `key`; a
+    used id is `id.taken` or `id.used`, review 1 B1). Nothing is reserved, run or written. Exit 0
+    with no refusal, else the first's (2)."""
+    from apilane import fanout as _fanout, job as _jobs, key as _key, messages, runs
+    refs = []
+    try:
+        plan = (parts.plan(job, lane=lane, roots=roots, refusals=refs)
+                if _takes(parts.plan, "refusals") else parts.plan(job, lane=lane, roots=roots))
+    except Exception as e:      # noqa: BLE001 -- a coded refusal is listed, any other raised
+        if not isinstance(getattr(e, "code", None), str):
+            raise
+        refs.append(e)
+        plan = None
+    if plan is not None and resumed is not None:
+        plan = dict(plan, resume=resumed)
+    owed = False
+    check = _jobs.has_check(job)
+    if check:
+        failed = _fanout.check_on_file(roots)
+        if failed:
+            refs.append(_fanout.FanoutError("check.unproved", failed=", ".join(failed)))
+        owed = failed is None
+    bound = ends = None
+    try:
+        rounds, sec = runs.check_bound(job, lane)
+        bound = {"rounds": rounds, "sec": sec, "ends_by": time.strftime(
+            "%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + sec))}
+        if detach:
+            ends = _ends(job, lane, plan, rounds, sec)
+    except runs.RunError as e:
+        if detach and e.code not in [getattr(r, "code", None) for r in refs]:
+            refs.append(e)
+    # al26 review 1 B1: a used id where the run meets it: a folder of that id at `runs.make`,
+    # before the key; the day's log's reservation at `ledger.reserve`, after it. Review 2 B1: a
+    # folder the foreground run's sweep removes first is none; `--detach` makes it with no sweep
+    taken = runs.used(roots, job.id, alive=getattr(parts, "alive", None), detach=detach)
+    if taken is not None:
+        refs.append(taken)
+    # al26 build 2: the run refuses with no key, so the plan lists it; `key` stays
+    missing = _key.missing(roots)
+    if missing:
+        refs.append(_key.KeyStoreError("key.none", store=roots.store))
+    logged = None if taken is not None else runs.logged(roots, job.id)
+    if logged is not None:
+        refs.append(logged)
+    if plan is not None:
+        plan = dict(plan, probes=_fanout.probes_on_file(roots, job, check), bound=bound,
+                    key="missing" if missing else "present")
+    objs = [error_obj(r.code, getattr(r, "fields", None) or {}) for r in refs]
+    stdout.write(json.dumps({"schema": PLAN_SCHEMA, "plan": plan, "refusals": objs}) + "\n")
+    stdout.flush()
+    if ends is not None:
+        err(ends)
+    if owed:
+        err(messages.say("check.owed"))
+    for o in objs:
+        err(o["text"])
+    return 2 if objs else 0
 
 
 def fanout_resume(args, roots, lane, parts, stdin, stdout, err, child, dry, yes, as_json, detach):
@@ -349,7 +538,7 @@ def fanout_resume(args, roots, lane, parts, stdin, stdout, err, child, dry, yes,
         return 0
     job = _jobs.from_obj(new)
     return _run_job(job, roots, lane, parts, stdin, stdout, err, child, dry, yes, as_json, detach,
-                    resumed=info)
+                    resumed=info, words=args)
 
 
 def _resume_lines(info):
@@ -366,8 +555,10 @@ def _resume_lines(info):
 
 
 def _run_job(job, roots, lane, parts, stdin, stdout, err, child, dry, yes, as_json, detach,
-             resumed=None):
+             resumed=None, words=None):
     from apilane import messages, report, runs  # noqa: F401 -- as `fanout` imported them
+    if dry and as_json:
+        return plan_json(job, roots, lane, parts, stdout, err, detach, resumed)
     plan = parts.plan(job, lane=lane, roots=roots)
     if resumed is not None:
         plan = dict(plan, resume=resumed)
@@ -386,13 +577,27 @@ def _run_job(job, roots, lane, parts, stdin, stdout, err, child, dry, yes, as_js
     ends = None
     if detach:
         rounds, sec = runs.check_bound(job, lane)
-        at = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(time.time() + sec))
-        if plan.get("check") is not None:    # al21b R9: the bound counts the checks
-            ends = messages.say("ends.by.check", id=job.id, rounds=rounds, at=at,
-                                helper=runs.secs(runs.helper_sec(job, lane)))
-        else:
-            ends = messages.say("ends.by", id=job.id, rounds=rounds,
-                                timeout=runs.secs(job.timeout_sec), at=at)
+        ends = _ends(job, lane, plan, rounds, sec)
+    if as_json and not (dry or yes):
+        # al26 R7 (n214): under --json the verb never asks; the refusal is its one object
+        # the caller's words where they join to at most 200 bytes, else JOB (a long prompt)
+        # review 1 note 7: `--detach` kept where the caller gave it; a job on stdin is JOB
+        # review 2 B2: a resume's line is the caller's own resume words, over 200 bytes its id
+        # and OPTIONS; note 7: only a job argument `-` alone is JOB, a prompt word `-` stays
+        words = list(words or ())
+        said = "JOB" if words == ["-"] and not resumed else " ".join(
+            shlex.quote(a) for a in words)
+        short = said and len(said.encode("utf-8")) <= 200
+        tail = " --detach --json" if detach else " --json"
+        seen = (("agentik agents fanout resume %s --dry-run" % (
+                    said if short else shlex.quote(resumed["from"]) + " OPTIONS"))
+                if resumed else "agentik agents fanout plan %s" % (
+                    said if short else "JOB")) + tail
+        text = messages.say("yes.need.json", plan=seen)
+        fanout_error(stdout, "yes.need", text=text,
+                     fix="add --yes to run the job; %s shows what it would run" % seen)
+        err(text)
+        return 2
     if as_json:
         if dry or not yes:
             stdout.write(json.dumps({"schema": "agentik.fanout/1", "plan": plan}) + "\n")
@@ -1003,6 +1208,8 @@ def show(verb, res, as_json, timeout, stdout, err, roots=None):
                          exclude=end.get("exclude")))
         rc = end.get("rc") if end.get("rc") in (0, 1) else 1
     else:
+        if as_json and verb == "wait" and roots is not None:     # al26 R8: each helper
+            row = dict(row, helpers=runs.helpers_of(roots, fid))
         stdout.write((json.dumps(row) if as_json else fid) + "\n")
         groups = res.get("groups", 0)
         if kind == "lost":

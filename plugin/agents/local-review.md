@@ -1,6 +1,6 @@
 ---
 name: local-review
-description: A first-pass bug review of a named file or diff; its findings are leads to verify.
+description: First-pass bug review of a named file or diff; its findings are leads to verify.
 tools: Read, Glob, Grep
 model: local/default
 effort: medium
