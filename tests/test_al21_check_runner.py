@@ -548,6 +548,85 @@ class OutputTest(Case):
             self.assertEqual(os.listdir(os.path.join(run_dir, "log")), [])
 
 
+class StreamScanTest(Case):
+    """Review 1's B2: the key scan reads the whole stream as it is read, with a carry across
+    reads, so a key across the log's cut, in the middle of a long output, across the tail's
+    start, across two reads, or beside bytes that are no UTF-8, reads `leak` and leaves nothing."""
+
+    AGE = "AGE-SECRET" + "-KEY-1QQQQQQQQQQQQQQQQ"
+
+    def leaks(self, data, key=KEY, label="x"):
+        """Run a command that writes `data` (bytes) in one write; its record."""
+        src = os.path.join(self.outside, "out-%s.bin" % label)
+        with open(src, "wb") as fh:
+            fh.write(data)
+        code = ("import sys\nsys.stdout.buffer.write(open(sys.argv[1],'rb').read())\n")
+        run_dir = self.home.mkdir("state", "scan-%s" % label)
+        rec = self.check_run([[PY, "-c", code, src], ["/bin/echo", "never"]], key=key,
+                             run_dir=run_dir, dirs=[self.outside])
+        return rec, run_dir
+
+    def assert_leak(self, rec, run_dir):
+        self.assertEqual(len(rec), 1, [(r["cut"], r["exit"]) for r in rec])
+        self.assertEqual((rec[0]["cut"], rec[0]["tail"], rec[0]["log"], rec[0]["exit"]),
+                         ("leak", None, None, None), {k: rec[0][k] for k in ("cut", "exit")})
+        self.assertEqual(os.listdir(os.path.join(run_dir, "log")), [])
+
+    def test_the_key_across_the_logs_cut(self):
+        for at in (1, len(KEY) // 2, len(KEY) - 1):
+            with self.subTest(at=at):
+                data = b"a" * (check.LOG_CAP - at) + KEY.encode() + b"\n" + (b"b" * 99 + b"\n") * 300
+                self.assert_leak(*self.leaks(data, label="cut-%d" % at))
+
+    def test_the_key_in_the_middle_of_a_long_output(self):
+        data = b"a" * (2 << 20) + KEY.encode() + b"c" * (1 << 20)
+        self.assert_leak(*self.leaks(data, label="mid"))
+        data = b"a" * (2 << 20) + self.AGE.lower().encode() + b"c" * (1 << 20)
+        self.assert_leak(*self.leaks(data, key=None, label="mid-age"))
+
+    def test_the_key_across_the_tails_start(self):
+        data = b"a" * (2 << 20) + KEY.encode() + b"c" * (check.TAIL_BYTES - 5)
+        self.assert_leak(*self.leaks(data, label="tail"))
+
+    def test_the_key_beside_bytes_that_are_no_utf8(self):
+        # the log's cut falls in the key, after a lead byte with no end and before a cut one
+        data = (b"a" * (check.LOG_CAP - 10) + b"\xe2\x82" + KEY.encode() + b"\xf0\x9f\n"
+                + b"c" * (2 * check.TAIL_BYTES))
+        self.assert_leak(*self.leaks(data, label="utf8"))
+
+    def test_the_key_across_two_reads_of_the_pipe(self):
+        # a real pipe: the writer flushes the key's first part and waits before the rest
+        code = ("import sys,time\nk=sys.argv[1].encode();i=int(sys.argv[2])\n"
+                "o=sys.stdout.buffer;o.write(b'\\xff\\xe2'+k[:i]);o.flush();time.sleep(0.3)\n"
+                "o.write(k[i:]+b'\\x82 tail\\n');o.flush()\n")
+        for at in (1, len(KEY) // 2, len(KEY) - 1):
+            with self.subTest(at=at):
+                run_dir = self.home.mkdir("state", "pipe-%d" % at)
+                rec = self.check_run([[PY, "-c", code, KEY, str(at)]], key=KEY, run_dir=run_dir)
+                self.assert_leak(rec, run_dir)
+
+    def test_every_offset_of_a_split_key(self):
+        # the sink alone, fed as the pipe's reads would come, at every offset of both patterns
+        for key, secret in ((KEY, KEY), (None, self.AGE), (None, self.AGE.lower()),
+                            (KEY, "é" + KEY + "é")):
+            raw = b"\xff\xf0\x9f" + secret.encode() + b"\xe2\x82"
+            for i in range(1, len(raw)):
+                for j in (i, min(i + 2, len(raw))):
+                    with self.subTest(secret=secret, i=i, j=j):
+                        sink = check._Sink(key)
+                        for part in (b"x" * 70000, raw[:i], raw[i:j], raw[j:], b"y" * 10):
+                            sink.add(part)
+                        sink.finish()
+                        self.assertTrue(sink.leaked)
+                        self.assertEqual((bytes(sink.head), bytes(sink.tail)), (b"", b""))
+        sink = check._Sink(KEY)
+        for part in (b"x" * 70000, KEY.encode()[:-1], b"\n" + KEY.encode()[1:]):
+            sink.add(part)
+        sink.finish()
+        self.assertFalse(sink.leaked, "no key, no leak")
+        self.assertEqual(len(sink.carry), len(KEY) - 1, "the carry is bounded")
+
+
 class ProbeCheckTest(al2.ProbeCase):
     """R10, R12, the refuter's N2."""
 

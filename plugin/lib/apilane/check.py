@@ -43,9 +43,11 @@ Linux the wrapper's end ends its whole process namespace.
 The output: stdout and stderr merged and read to their end, whatever the size. The first
 megabyte is kept for the log `<run>/log/round-<k>-<n>.log`, the last 16 KB or 200 lines, the
 smaller, for the record's `tail`, cut on a byte bound and decoded as UTF-8 with replacement.
-Both pass the lane's key scan (`classify.holds_secret`, with the key where the caller gives it)
-before either is written or returned; on a hit the record reads `cut` `leak`, with no tail and no
-log.
+The lane's key scan (`classify.holds_secret`, with the key where the caller gives it) reads the
+whole stream as it is read, decoded with replacement, behind a carry across reads one character
+shorter than the longest pattern, so a key across the log's cut, in the middle of a long output or
+across two reads is seen; the kept head and tail are scanned again before either is written or
+returned. On a hit the record reads `cut` `leak`, with no tail and no log.
 """
 
 import errno
@@ -250,15 +252,53 @@ def _folders_hold(given, worktree, check_dir, log_dir, n):
 # -- one command ----------------------------------------------------------------------------------
 
 class _Sink:
-    """The output's first megabyte and last 16 KB, and its size."""
+    """The output's first megabyte and last 16 KB, and its size; the key scan over the whole
+    stream as it is read (review 1's B2).
 
-    def __init__(self):
+    The stream is decoded as UTF-8 with replacement by an incremental decoder, so a character
+    split between two reads is decoded whole, and each read's text is scanned by
+    `classify.holds_secret` behind a carry of the last `keep` characters of the text before it.
+    `keep` is one less than the longest text a pattern can match: the caller's key (`key in
+    text`, its own length) and the age key's prefix (`AGE_PREFIX in text.upper()`, at most its
+    own length of characters, since `upper` never turns one character into none). A match that
+    ends in a read then starts in the carry or the read, so no match falls between two reads,
+    and the stream is never held whole. On a hit the sink keeps nothing more and drops what it
+    kept."""
+
+    def __init__(self, key=None):
+        import codecs
+        from apilane import classify
         self.head = bytearray()
         self.tail = bytearray()
         self.size = 0
+        self.key = key or None
+        self.keep = max(len(key or ""), len(classify.AGE_PREFIX)) - 1
+        self.carry = ""
+        self.leaked = False
+        self._holds = classify.holds_secret
+        self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
+
+    def _scan(self, data, final=False):
+        if self.leaked:
+            return
+        text = self.carry + self._decoder.decode(data, final)
+        if self._holds(text, self.key):
+            self.leaked = True
+            self.carry = ""
+            self.head = bytearray()
+            self.tail = bytearray()
+            return
+        self.carry = text[len(text) - self.keep:] if len(text) > self.keep else text
+
+    def finish(self):
+        """The decoder's last bytes, scanned."""
+        self._scan(b"", final=True)
 
     def add(self, data):
         self.size += len(data)
+        self._scan(data)
+        if self.leaked:
+            return
         room = LOG_CAP - len(self.head)
         if room > 0:
             self.head += data[:room]
@@ -455,7 +495,7 @@ def _one(argv, *, cmd, worktree, log_path, wall_sec, memory_mb, key, stop, grace
                             stderr=subprocess.STDOUT, cwd=worktree, env=popen_env,
                             start_new_session=True, close_fds=True)
     pg = proc.pid
-    sink, quit_, done, over = _Sink(), threading.Event(), threading.Event(), threading.Event()
+    sink, quit_, done, over = _Sink(key), threading.Event(), threading.Event(), threading.Event()
     reader = threading.Thread(target=_drain, args=(proc.stdout.fileno(), sink, quit_), daemon=True)
     sampler = threading.Thread(target=_sample, args=(proc, pg, int(memory_mb) * 1024, over, done,
                                                      sample_sec), daemon=True)
@@ -491,9 +531,11 @@ def _one(argv, *, cmd, worktree, log_path, wall_sec, memory_mb, key, stop, grace
     rc = proc.returncode
     if rc is not None and rc < 0:
         rc = 128 - rc
+    sink.finish()
     head = bytes(sink.head)
     tail = tail_text(sink.tail)
-    if classify.holds_secret(head.decode("utf-8", "replace"), key) \
+    # the stream's scan holds; the kept head and tail are read again as a second guard
+    if sink.leaked or classify.holds_secret(head.decode("utf-8", "replace"), key) \
             or classify.holds_secret(tail, key):
         return {"argv": argv, "exit": None, "seconds": seconds, "cut": "leak", "tail": None,
                 "log": None}
