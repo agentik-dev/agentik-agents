@@ -876,7 +876,8 @@ class CaseFoldTest(Writers):
         self.git("branch", "-D", "W1-01")
         code, fields = self.plan_code(self.job(id="w1-01"))
         self.assertEqual((code, fields.get("id")), ("job.id", "w1-01"))
-        self.assertIn("helper w1-01 of job W1", M.say(code, **fields))
+        # review 3 N2: the helper as the held job spells it
+        self.assertIn("helper W1-01 of job W1", M.say(code, **fields))
         self.assertEqual(code_of(self.fan, self.job(id="w1-01"))[0], "job.id")
         trees = [f["worktree"] for f in RUNS.left(self.roots, home=self.home,
                                                   alive=lambda *a: False)]
@@ -1008,6 +1009,175 @@ class RaiseInFlightTest(Writers):
         release.set()       # it ends now, and its own thread settles its tree
         self.assertTrue(self.ended.wait(10))
         self.assertEqual(_ledger.day(self.roots)["sum_usd"], round(self.grants[1], 6))
+
+
+
+# -- review 3 B1, B2: a second fault during a stop ------------------------------------------------
+
+class _Again(Exception):
+    pass
+
+
+# (the line, the run it names or None for any, main thread only)
+LINES = {"reserved": ("reserved", None), "start1": ("shard.start", "w1-01"),
+         "start2": ("shard.start", "w1-02"), "start3": ("shard.start", "w1-03"),
+         "end1": ("shard.end", "w1-01"), "wend1": ("write.end", "w1-01"), "done": ("done", None),
+         "sigend": ("shard.end", None)}
+
+
+class SecondFaultTest(Writers):
+    """After a raise that follows the reservation, the day's sum is never below what the shards
+    spent or may still spend, whatever a second fault does to the stop (review 3)."""
+
+    def setUp(self):
+        super().setUp()
+        self.setUp_more()
+
+    def reap(self):
+        for p in self.procs.values():
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+
+    def shard(self, quick=False, ignore=False, kill_lane=False, sleep="3"):
+        def run_shard(shard, **k):
+            m = k["number"]
+            self.grants[m] = k["grant_usd"]
+            al9b.put(os.path.join(k["write"]["worktree"], "f%d.txt" % m), "x\n")
+            rd = os.path.join(self.roots.state, "runs", "w1-%02d" % m)
+            os.makedirs(rd, exist_ok=True)
+            rec = {"id": "w1-%02d" % m, "type": shard.type}
+            if quick is True or quick == m:
+                RUN._write_json(os.path.join(rd, "run.json"), rec)
+                self.returned[m] = 0.01
+                return al9b.ShardResult(shard.label, shard.type, "ok", 0.01, False, None, None,
+                                        "m")
+            if ignore:
+                RUN._write_json(os.path.join(rd, "run.json"), rec)
+                self.started.set()
+                self.release.wait(20)
+                return al9b.ShardResult(shard.label, shard.type, "ok", 0.01, False, None, None,
+                                        "m")
+            p = subprocess.Popen(["/bin/sleep", sleep], start_new_session=True)
+            self.procs[m] = p
+            RUN._write_json(os.path.join(rd, "run.json"), dict(rec, pid=p.pid))
+            self.started.set()
+            if kill_lane and m == kill_lane:
+                time.sleep(0.2)
+                os.kill(os.getpid(), signal.SIGTERM)    # as `fanout stop` does
+            p.wait()
+            if p.returncode == 0:
+                self.returned[m] = 0.01
+            return al9b.ShardResult(shard.label, shard.type, "ok", 0.01, False, None, None, "m")
+        return run_shard
+
+    def holds(self, n, raised=True):
+        """The day at or above the floor, nothing held, no shard alive, every record a commit."""
+        from apilane import ledger as _ledger
+        day = _ledger.day(self.roots)
+        floor = round(sum(self.returned.get(m, g) for m, g in self.grants.items()), 6)
+        self.assertGreaterEqual(day["sum_usd"] + 1e-9, floor, (day, self.grants, self.returned))
+        self.assertEqual((day["held_usd"], day["unsettled"]), (0.0, []))
+        self.assertEqual([m for m, p in self.procs.items() if p.poll() is None], [])
+        self.release.set()
+        end = time.time() + 10
+        recs = {}
+        while time.time() < end:
+            recs = {}
+            for m in self.grants:
+                try:
+                    with open(os.path.join(self.roots.state, "runs", "w1-%02d" % m,
+                                           "run.json")) as fh:
+                        recs[m] = json.load(fh).get("commit")
+                except (OSError, ValueError):
+                    recs[m] = None
+            if all(isinstance(c, str) for c in recs.values()):
+                break
+            time.sleep(0.05)
+        self.assertTrue(all(isinstance(c, str) for c in recs.values()), recs)
+
+    def test_a_raise_at_a_stop_line(self):
+        def emit(event, **f):
+            if event == "shard.end" and threading.current_thread() is threading.main_thread():
+                raise OSError("made-up closed stdout at %s" % f.get("run"))
+        with self.assertRaises(OSError):
+            self.fan(self.job(kinds=("implement", "implement")),
+                     run_shard=self.shard(kill_lane=1, sleep="5"), emit=emit)
+        self.assertEqual(sorted(self.grants), [1, 2])
+        self.assertEqual({m: p.returncode for m, p in self.procs.items()},
+                         {1: -signal.SIGTERM, 2: -signal.SIGTERM})
+        self.holds(2)
+        with open(os.path.join(self.roots.state, "usage.jsonl")) as fh:
+            runs = [json.loads(t).get("run") for t in fh.read().splitlines()
+                    if json.loads(t).get("kind") == "shard"]
+        self.assertEqual(sorted(runs), ["w1-01", "w1-02"])     # a line for each stopped shard
+
+    def test_a_second_ctrl_c_inside_halt(self):
+        def emit(event, **f):
+            if event == "shard.start" and f.get("run") == "w1-02":
+                self.started.wait(5)
+                threading.Timer(0.15, os.kill, (os.getpid(), signal.SIGINT)).start()
+                raise RuntimeError("made-up fault at w1-02's start line")
+        with mock.patch.object(F, "STOP_GRACE_SEC", 0.5), self.assertRaises(RuntimeError):
+            self.fan(self.job(kinds=("implement", "implement")),
+                     run_shard=self.shard(ignore=True), emit=emit)
+        self.assertEqual(sorted(self.grants), [1])
+        self.holds(2)
+
+    def each_line(self, exc, again):
+        for name, (ev, run) in LINES.items():
+            for n in (2, 3):
+                if name == "start3" and n < 3:
+                    continue
+                with self.subTest(line=name, n=n, exc=exc.__name__, again=again):
+                    self.tearDown_one()
+                    fired = [False]
+
+                    def emit(event, **f):
+                        if fired[0] and again:
+                            raise exc("again at %s" % event)
+                        if event == ev and (run is None or f.get("run") == run) and not fired[0]:
+                            if (name == "sigend" and threading.current_thread()
+                                    is not threading.main_thread()):
+                                return
+                            if name in ("start2", "start3"):
+                                self.started.wait(5)
+                            fired[0] = True
+                            raise exc("first at %s %s" % (event, f.get("run")))
+                    quick = {"end1": 1, "wend1": 1, "done": True}.get(name, False)
+                    with mock.patch.object(F, "STOP_GRACE_SEC", 0.3):
+                        try:
+                            self.fan(self.job(kinds=("implement",) * n), emit=emit,
+                                     run_shard=self.shard(quick=quick, kill_lane=(
+                                         1 if name == "sigend" else False)))
+                        except BaseException:   # noqa: BLE001 -- the floor is what is asked
+                            pass
+                    self.holds(n)
+
+    def tearDown_one(self):
+        """A fresh world for each line: the repo, the ledger and the shards of the last one go."""
+        self.reap()
+        self.doCleanups()
+        Writers.setUp(self)
+        self.setUp_more()
+
+    def setUp_more(self):
+        hook = threading.excepthook     # a worker whose own line raises ends quietly here
+        threading.excepthook = lambda args: None
+        self.addCleanup(setattr, threading, "excepthook", hook)
+        self.procs, self.grants, self.returned = {}, {}, {}
+        self.started, self.release = threading.Event(), threading.Event()
+        self.addCleanup(self.release.set)
+        self.addCleanup(self.reap)
+
+    def test_a_keyboard_interrupt_at_each_line(self):
+        self.each_line(KeyboardInterrupt, True)
+
+    def test_a_system_exit_at_each_line(self):
+        self.each_line(SystemExit, True)
+
+    def test_a_keyboard_interrupt_once_at_each_line(self):
+        self.each_line(KeyboardInterrupt, False)
 
 
 if __name__ == "__main__":

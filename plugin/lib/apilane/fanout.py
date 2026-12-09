@@ -215,6 +215,7 @@ class _Slot(object):
         self.grant = 0.0
         self.state = "queued"   # queued, running, done
         self.booked = False
+        self.counted = False    # its grant is settled in the pool (review 3)
         self.result = None
         self.signalled = None
         self.thread = None
@@ -310,6 +311,7 @@ class _Run(object):
         except Exception:
             pass  # the reservation already counts this shard whole
         self.pool.settle(slot.grant, r.cost_usd)
+        slot.counted = True
 
     def _end(self, slot, result):
         with self.cond:
@@ -394,10 +396,11 @@ class _Run(object):
                     os.killpg(s.signalled, signal.SIGKILL)
                 except OSError:
                     pass
-        for s in running:
-            result = ShardResult(s.shard.label, s.shard.type, "failed", s.grant, True,
-                                 None, reason, s.model)
+        results = [ShardResult(s.shard.label, s.shard.type, "failed", s.grant, True, None,
+                               reason, s.model) for s in running]
+        for s, result in zip(running, results):   # each booked before any line (review 3 B1)
             self._book(s, result)
+        for s, result in zip(running, results):
             self._end(s, result)
 
     def halt(self):
@@ -414,7 +417,7 @@ class _Run(object):
         def quiet(*a, **k):
             try:
                 say(*a, **k)
-            except Exception:   # noqa: BLE001
+            except BaseException:   # noqa: BLE001 -- a second interrupt ends no stop (review 3)
                 pass
         self.emit = quiet
         self.stop.set()
@@ -425,6 +428,7 @@ class _Run(object):
                 s.booked = True
         for s in unstarted:     # marked running, its start line raised: nothing was launched
             self.pool.settle(s.grant, 0.0)
+            s.counted = True
             self._end(s, ShardResult(s.shard.label, s.shard.type, "skipped", 0.0, False, None,
                                      "stopped", s.model))
         self.stop_all()
@@ -438,6 +442,15 @@ class _Run(object):
                         and s.thread is not None and not s.thread.is_alive()
                         and not s.settled.is_set()):
                     self.settle_one(s, s.result.state)
+
+    def floor(self):
+        """What a settle after a raise counts (review 3): the pool's `settled` plus the whole
+        grant of every shard whose grant no booking has settled, running or marked `booked`,
+        whether or not `halt` finished. The grants are read first, so a booking that lands
+        between the two reads is counted twice, never missed."""
+        out = sum(s.grant for s in list(getattr(self, "slots", None) or ())
+                  if s.grant and not s.counted)
+        return self.pool.settled + out
 
     # -- the loop ---------------------------------------------------------
     def wait(self, ready):
@@ -481,7 +494,7 @@ class _Run(object):
                 why = self.prepare(slot)
                 if why:
                     self.pool.settle(grant, 0.0)
-                    slot.booked, slot.why = True, why
+                    slot.booked, slot.why, slot.counted = True, why, True
                     self._end(slot, ShardResult(slot.shard.label, slot.shard.type, "skipped",
                                                 0.0, False, None, "worktree", slot.model))
                     continue
@@ -539,6 +552,19 @@ class _Run(object):
         self.stop.set()
         with self.cond:
             self.cond.notify_all()
+
+
+def _hold_signals():
+    """{signal: its handler} after each stop signal is set ignored; none off the main thread."""
+    held = {}
+    if threading.current_thread() is threading.main_thread():
+        for name in STOP_SIGNALS:
+            sig = getattr(signal, name)
+            try:
+                held[sig] = signal.signal(sig, signal.SIG_IGN)
+            except (OSError, ValueError):
+                pass
+    return held
 
 
 def _write_end(slot, settle_one):
@@ -643,7 +669,7 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
         cwd = _runs.cwd_for((ws or [{}])[0].get("repo") or getattr(job, "repo", None),
                             p.get("dirs") or getattr(job, "dirs", None))
         state = _Run(job, lane, roots, session, emit, now, started, pid_started, cwd=cwd)
-        booked[0], halt[0] = (lambda: state.pool.settled), state.halt
+        booked[0], halt[0] = state.floor, state.halt
         slots =[_Slot(n, s, "%s-%02d" % (job.id, n), p["shards"][n - 1]["model"])
                  for n, s in enumerate(job.shards, start=1)]
         kwargs = dict(session=session, roots=roots, lane=lane, claude=claude,
@@ -729,16 +755,23 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
                 signal.signal(sig, handler)
     except BaseException:
         if booked[0] is not None:
-            if halt[0] is not None:
-                try:
-                    halt[0]()
-                except BaseException:   # noqa: BLE001 -- the settle below still runs
-                    pass
+            # review 3 B2: a second Ctrl-C or stop ends neither the stop nor the settle; the
+            # signals are held ignored for their length, then restored
+            held_sigs = _hold_signals()
             try:
-                ledger.settle(roots, fanout=job.id, spent_usd=round(booked[0](), 6), now=now,
-                              max_month_usd=getattr(lane, "max_month_usd", None))
-            except Exception:   # noqa: BLE001 -- the first fault is the one that goes up
-                pass
+                if halt[0] is not None:
+                    try:
+                        halt[0]()
+                    except BaseException:   # noqa: BLE001 -- the settle below still runs
+                        pass
+                try:
+                    ledger.settle(roots, fanout=job.id, spent_usd=round(booked[0](), 6),
+                                  now=now, max_month_usd=getattr(lane, "max_month_usd", None))
+                except BaseException:   # noqa: BLE001 -- the first fault is the one that goes up
+                    pass
+            finally:
+                for sig, handler in held_sigs.items():
+                    signal.signal(sig, handler)
         raise
     shards = [s.result for s in slots]
     ok = sum(1 for r in shards if r.state == "ok")

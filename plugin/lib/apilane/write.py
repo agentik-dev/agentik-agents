@@ -178,8 +178,9 @@ def helper_clash(job, roots):
                 "folder and one branch for both" % held[_fold(job.id)])
     m = HELPER_RE.match(job.id)
     if m and _fold(m.group(1)) in held:
-        return (" would name the helper %s of job %s, so an id may not end in -NN where "
-                "another job's id is the rest" % (job.id, held[_fold(m.group(1))]))
+        owner = held[_fold(m.group(1))]     # review 3 N2: the helper as that job spells it
+        return (" would name the helper %s-%s of job %s, so an id may not end in -NN where "
+                "another job's id is the rest" % (owner, m.group(2), owner))
     if len(job.shards) > 1:
         for name in names(job):
             if _fold(name) in held:
