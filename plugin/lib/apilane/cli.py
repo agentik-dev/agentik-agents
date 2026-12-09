@@ -571,9 +571,11 @@ def _run_job(job, roots, lane, parts, stdin, stdout, err, child, dry, yes, as_js
         ends = _ends(job, lane, plan, rounds, sec)
     if as_json and not (dry or yes):
         # al26 R7 (n214): under --json the verb never asks; the refusal is its one object
+        # the caller's words where they join to at most 200 bytes, else JOB (a long prompt)
+        said = " ".join(shlex.quote(a) for a in words or ())
         seen = (("agentik agents fanout resume %s --dry-run --json" % shlex.quote(resumed["from"]))
                 if resumed else "agentik agents fanout plan %s --json" % (
-                    " ".join(shlex.quote(a) for a in words) if words else "JOB"))
+                    said if said and len(said.encode("utf-8")) <= 200 else "JOB"))
         text = messages.say("yes.need.json", plan=seen)
         fanout_error(stdout, "yes.need", text=text,
                      fix="add --yes to run the job; %s shows what it would run" % seen)

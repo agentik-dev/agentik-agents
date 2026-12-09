@@ -91,6 +91,18 @@ class YesTest(World):
         self.assertIn("--yes", obj["fix"])
         self.assertIn("agentik agents fanout resume c1 --dry-run --json", obj["fix"])
 
+    def test_the_callers_words_are_named_only_up_to_200_bytes(self):
+        for size, named in ((10, True), (300, False)):
+            words = ["--budget-usd", "1", "--add-dir", self.home, "p" * size]
+            rc, out, _err = self.fan(*(words + ["--json"]))
+            obj = json.loads(out)
+            self.assertEqual((rc, obj["code"]), (2, "yes.need"))
+            joined = " ".join(words)
+            self.assertEqual(len(joined.encode()) <= 200, named, size)
+            want = joined if named else "JOB"
+            self.assertIn("fanout plan %s --json" % want, obj["fix"])
+            self.assertIn("fanout plan %s --json" % want, obj["text"])
+
     def test_without_json_nothing_moves(self):
         path = self.file(READER)
         rc, out, err = self.fan(path)
