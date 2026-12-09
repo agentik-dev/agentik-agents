@@ -630,6 +630,30 @@ class SkillTest(unittest.TestCase):
                         "agentik agents fanout example TYPE --jsn"):
                 self.assertFalse(self.parse(bad, tmp), bad)
 
+    def test_allowed_tools_name_only_the_verbs_that_start_nothing(self):
+        """Build 4 (the gate's red): doclint asks every skill for `allowed-tools`; each Bash
+        pattern is one of the six verbs that spend and start nothing, so a start, a resume and a
+        stop still ask."""
+        import re
+        with open(SKILL) as fh:
+            text = fh.read()
+        head = text.split("---", 2)[1]
+        tools = [ln for ln in head.splitlines() if ln.startswith("allowed-tools:")]
+        self.assertEqual(len(tools), 1, head)
+        pats = re.findall(r"Bash\(([^)]*)\)", tools[0])
+        self.assertTrue(pats, tools[0])
+        free = {"example", "plan", "status", "wait", "watch", "diff"}
+        for p in pats:
+            self.assertTrue(p.endswith(":*"), p)
+            words = p[:-2].split()
+            self.assertEqual((words[:3], len(words)), (["agentik", "agents", "fanout"], 4), p)
+            self.assertIn(words[3], free, p)
+        self.assertEqual({p[:-2].split()[3] for p in pats}, free)
+        yes = [ln for ln in skill_lines(text) if "--yes" in ln]
+        self.assertTrue(yes)
+        for ln in yes:
+            self.assertFalse([p for p in pats if ln.startswith(p[:-2])], ln)
+
     def test_it_says_the_lane_off_first_and_ruling_5(self):
         with open(SKILL) as fh:
             text = fh.read()

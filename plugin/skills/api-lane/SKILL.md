@@ -1,6 +1,7 @@
 ---
 name: api-lane
 description: "Load before an API-lane job: `agentik agents fanout plan` checks it, then start, watch, resume."
+allowed-tools: Bash(agentik agents fanout example:*), Bash(agentik agents fanout plan:*), Bash(agentik agents fanout status:*), Bash(agentik agents fanout wait:*), Bash(agentik agents fanout watch:*), Bash(agentik agents fanout diff:*), Read
 ---
 
 # Starting a job on the API lane
