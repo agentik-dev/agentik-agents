@@ -120,31 +120,56 @@ def notices(p, late=None):
         out["month"] = p["month"]
     return out
 
-def plan(job, *, lane, roots, models=None, check_dirs=None, now=None):
+def _collect(refusals, fn, default=None):
+    """fn(), or with a list for `refusals` (al26 R1) its coded refusal appended and `default`
+    returned, so the plan goes on to the next; without one the refusal is raised, as at 1.25.0."""
+    if refusals is None:
+        return fn()
+    try:
+        return fn()
+    except Exception as e:      # noqa: BLE001 -- only a refusal with its code is collected
+        if not isinstance(getattr(e, "code", None), str):
+            raise
+        refusals.append(e)
+        return default
+
+
+def _refuse(refusals, e):
+    if refusals is None:
+        raise e
+    refusals.append(e)
+
+
+def plan(job, *, lane, roots, models=None, check_dirs=None, now=None, refusals=None):
     """The dry run: refuse in R6's order, or return what would run. It starts
-    nothing, opens no key, runs no probe, writes no file and makes no folder."""
+    nothing, opens no key, runs no probe, writes no file and makes no folder. With a list for
+    `refusals` (al26 R1) every refusal is appended in that order and the plan is returned."""
     if lane.enabled is not True:
         raise FanoutError("lane.off", config=roots.config)
     job, raised = floored(job)
     w = None
     from apilane import write as _write
     if _write.writing(job):
-        w = _write.plan(job, lane, roots)     # write.* before the money checks (design/32 A4)
-        w = w[0] if len(w) == 1 else w        # al20 R4: one record a shard, the one as it was
+        # write.* before the money checks (design/32 A4)
+        w = _collect(refusals, lambda: _write.plan(job, lane, roots))
+        if w is not None:
+            w = w[0] if len(w) == 1 else w        # al20 R4: one record a shard, the one as it was
     if check_dirs is None:
         from apilane import wall
         check_dirs = wall.check_dirs
-    dirs = list(check_dirs(list(job.dirs), home=roots.home))
-    ck = check_plan(job, lane, roots)       # al21b R2, R3, R9: before the money checks
+    dirs = _collect(refusals, lambda: list(check_dirs(list(job.dirs), home=roots.home)),
+                    list(job.dirs))
+    # al21b R2, R3, R9: before the money checks
+    ck = check_plan(job, lane, roots, refusals=refusals)
     from apilane.config import SOFT
     asked = asked_usd(job, raised)
     warn = []       # al17 B2: past a ceiling warns, past SOFT times it refuses
     # review 1 F1: the hard bounds judge the budget as asked; a raise past one warns and runs
     hard = round(lane.max_fanout_usd * SOFT, 6)
     if asked > hard + 1e-9:
-        raise FanoutError("budget.fanout", budget_usd=asked,
-                          max_fanout_usd=lane.max_fanout_usd, hard_usd=hard)
-    if job.budget_usd > hard + 1e-9:
+        _refuse(refusals, FanoutError("budget.fanout", budget_usd=asked,
+                                      max_fanout_usd=lane.max_fanout_usd, hard_usd=hard))
+    elif job.budget_usd > hard + 1e-9:
         warn.append({"code": "raise.fanout", "budget_usd": job.budget_usd, "asked_usd": asked,
                      "max_fanout_usd": lane.max_fanout_usd, "hard_usd": hard})
     elif job.budget_usd > lane.max_fanout_usd + 1e-9:
@@ -153,9 +178,10 @@ def plan(job, *, lane, roots, models=None, check_dirs=None, now=None):
     day_sum = ledger.day(roots, now=now)["sum_usd"]
     hard = round(lane.max_day_usd * SOFT, 6)
     if asked + day_sum > hard + 1e-9:
-        raise FanoutError("budget.day", budget_usd=asked,
-                          day_sum_usd=day_sum, max_day_usd=lane.max_day_usd, hard_usd=hard)
-    warn.extend(day_warn(job.budget_usd, asked, day_sum, lane.max_day_usd, hard))
+        _refuse(refusals, FanoutError("budget.day", budget_usd=asked, day_sum_usd=day_sum,
+                                      max_day_usd=lane.max_day_usd, hard_usd=hard))
+    else:
+        warn.extend(day_warn(job.budget_usd, asked, day_sum, lane.max_day_usd, hard))
     if models is None:
         from apilane import types as _types
         models = {name: t.model for name, t in _types.TYPES.items()}
@@ -190,7 +216,7 @@ def plan(job, *, lane, roots, models=None, check_dirs=None, now=None):
     return out
 
 
-def check_plan(job, lane, roots):
+def check_plan(job, lane, roots, refusals=None):
     """A job's check as the plan holds it, or None where no shard has one (al21b R2, R3, R9):
     the caps judged against the user file's (`check.cap`), each shard's commands resolved as the
     runner resolves them (`check.command`), and the job's bound (`job.long.check`)."""
@@ -202,14 +228,14 @@ def check_plan(job, lane, roots):
                                   ("memory_mb", "check_memory_mb", 4096)):
         cap = getattr(lane, setting, None) or default
         if c.get(key) is not None and c[key] > cap:
-            raise FanoutError("check.cap", key=key, value=c[key], cap=cap,
-                              setting="api." + setting)
+            _refuse(refusals, FanoutError("check.cap", key=key, value=c[key], cap=cap,
+                                          setting="api." + setting))
     rounds, wall, memory, cjobs = _runs.check_caps(job, lane)
     entries = _check.lane_path()
     # al21b review 1 B2: what `check.run` would refuse from the job's own words is refused here,
     # before anything is reserved: each variable (`check.env`), each command (`check.command`),
     # and a command whose argv and variables alone pass the system's limit
-    extra = _check.pairs(c.get("env") or {})
+    extra = _collect(refusals, lambda: _check.pairs(c.get("env") or {}), [])
     from apilane import probe as _probe
     py = _probe._launch_python()
     shards = []
@@ -222,19 +248,49 @@ def check_plan(job, lane, roots):
             roots.state, "runs", "%s-%02d" % (job.id, n))), _check.CHECK)
         words = [x for pair in _check.variables(check_dir, entries, extra) for x in pair]
         for a in cmds or ():
-            argv, folder = _check.resolve(list(a), entries, roots.home)
-            size = _check.exec_bytes(argv, words=words, python=py, entries=entries,
-                                     reads=list(getattr(job, "dirs", ()) or ()) + [folder])
-            if size > _check.ARG_ROOM:
-                raise _check.CheckError(
-                    "check.command", command=_check._shown(list(a))[:200],
-                    why="%d bytes of argv and variables, past the system's limit of %d"
-                    % (size, _check.ARG_ROOM))
-            got.append(argv)
+            argv = _collect(refusals, lambda: _command(job, roots, a, entries, words, py))
+            if argv is not None:
+                got.append(argv)
         shards.append(got if cmds else None)
-    n, sec = _runs.check_bound(job, lane)
+    n, sec = _collect(refusals, lambda: _runs.check_bound(job, lane), (None, None))
     return {"wall_sec": wall, "memory_mb": memory, "rounds": rounds, "jobs": cjobs,
             "env": sorted((c.get("env") or {}).keys()), "bound_sec": sec, "shards": shards}
+
+
+def _command(job, roots, a, entries, words, py):
+    """One check command resolved as the runner resolves it, or its `check.command` refusal."""
+    from apilane import check as _check
+    argv, folder = _check.resolve(list(a), entries, roots.home)
+    size = _check.exec_bytes(argv, words=words, python=py, entries=entries,
+                             reads=list(getattr(job, "dirs", ()) or ()) + [folder])
+    if size > _check.ARG_ROOM:
+        raise _check.CheckError(
+            "check.command", command=_check._shown(list(a))[:200],
+            why="%d bytes of argv and variables, past the system's limit of %d"
+            % (size, _check.ARG_ROOM))
+    return argv
+
+
+def probes_on_file(roots, job, check):
+    """al26 R1: whether the probe's passes the job needs hold, read from its record and running
+    nothing: `held`, `owed` (the run makes the pass first), `failed` (the record's pass failed;
+    a reader's or writer's is made again by the run, a check's refuses) or `unneeded`; and the
+    record's `cli_version`, the one each pass is judged for, since the plan runs no CLI."""
+    from apilane import probe, types as _types
+    rec = probe.read(roots) or {}
+    version = rec.get("cli_version") if isinstance(rec.get("cli_version"), str) else None
+    out = {"cli_version": version,
+           "reader": "held" if probe._passes(rec, version) else "owed"}
+    names = writer_types(job) if getattr(job, "repo", None) else []
+    got = [probe.writer_verdict(rec, version, _types.TYPES[n]) for n in names]
+    out["writer"] = ("unneeded" if not names else "held" if all(g is True for g in got)
+                     else "failed" if any(isinstance(g, str) for g in got) else "owed")
+    if not check:
+        out["check"] = "unneeded"
+    else:
+        failed = check_on_file(roots)
+        out["check"] = "owed" if failed is None else "failed" if failed else "held"
+    return out
 
 
 def check_on_file(roots):

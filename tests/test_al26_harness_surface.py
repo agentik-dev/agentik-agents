@@ -99,5 +99,94 @@ class YesTest(World):
         self.assertEqual(err, messages.say("yes.need") + "\n")
 
 
+# -- ruling 1: fanout plan JOB [--json] ----------------------------------------------------------
+
+class PlanTest(World):
+    def wfile(self, **kw):
+        return self.file(al21b.obj({"commands": [al21b.sh("true")]}, shards=2, repo=self.repo, **kw))
+
+    def tree(self):
+        got = {}
+        for root, _dirs, files in os.walk(self.roots.state):
+            for n in files:
+                p = os.path.join(root, n)
+                with open(p, "rb") as fh:
+                    got[p] = fh.read()
+        return got
+
+    def test_three_faults_are_listed_in_the_runs_order(self):
+        path = self.wfile(budget_usd=100.0, **{"from": "nope"})
+        rc, out, err = self.fan("plan", path, "--json", lane=self.lane(max_day_usd=1.0))
+        lines = out.splitlines()
+        self.assertEqual(len(lines), 1, out)
+        obj = json.loads(lines[0])
+        self.assertEqual([r["code"] for r in obj["refusals"]],
+                         ["write.from", "budget.fanout", "budget.day"], err)
+        self.assertEqual(rc, 2)
+        for r in obj["refusals"]:
+            self.assertEqual(sorted(r), ["code", "fields", "fix", "schema", "text"])
+            self.assertEqual(r["schema"], CLI.ERROR_SCHEMA)
+        # the run itself still stops at its first, with today's code and line
+        with self.assertRaises(Exception) as got:
+            self.fan(path, "--yes", lane=self.lane(max_day_usd=1.0))
+        self.assertEqual(got.exception.code, "write.from")
+
+    def test_the_missing_key_and_the_unproved_check_are_refusals(self):
+        os.unlink(self.roots.store)
+        with mock.patch.object(F, "check_on_file", return_value=["landlock"]):
+            rc, out, _err = self.fan("plan", self.wfile(), "--json")
+        obj = json.loads(out)
+        self.assertEqual(([r["code"] for r in obj["refusals"]], rc), (["check.unproved"], 2))
+        self.assertEqual(obj["plan"]["key"], "missing")
+        self.assertEqual(obj["plan"]["probes"]["check"], "failed")
+
+    def test_a_clean_writing_job_names_what_it_would_run_and_reserves_nothing(self):
+        path = self.wfile()
+        before = self.tree()
+        rc, out, err = self.fan("plan", path, "--json")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.tree(), before)
+        obj = json.loads(out)
+        self.assertEqual(obj["refusals"], [])
+        p = obj["plan"]
+        self.assertEqual(len(p["write"]), 2)
+        for w in p["write"]:
+            self.assertTrue(w["worktree"].endswith(os.path.join(".claude", "worktrees", w["branch"])))
+            self.assertEqual((w["from"], len(w["from_sha"])), ("main", 40))
+        self.assertEqual(p["check"]["shards"][0][0][1:], ["-c", "true"])
+        self.assertEqual(sorted(p["bound"]), ["ends_by", "rounds", "sec"])
+        self.assertTrue(p["bound"]["ends_by"].endswith("Z"))
+        self.assertEqual(p["probes"], {"reader": "owed", "writer": "owed", "check": "owed",
+                                       "cli_version": None})
+        for key in ("id", "budget_usd", "day_sum_usd", "worst_usd", "dirs", "shards"):
+            self.assertIn(key, p)
+
+    def test_plan_and_dry_run_print_the_same(self):
+        for path in (self.wfile(), self.file(READER)):
+            with mock.patch.object(CLI.time, "time", return_value=1.8e9):
+                for extra in ([], ["--json"], ["--detach"]):
+                    self.assertEqual(self.fan("plan", path, *extra),
+                                     self.fan(path, "--dry-run", *extra), extra)
+
+    def test_a_job_that_does_not_parse_is_its_one_refusal(self):
+        path = self.file({"schema": J.SCHEMA, "budget_usd": 1.0})
+        rc, out, err = self.fan("plan", path, "--json")
+        obj = json.loads(out)
+        self.assertEqual((rc, obj["plan"], [r["code"] for r in obj["refusals"]]),
+                         (2, None, ["job.shape"]))
+        self.assertEqual(err, obj["refusals"][0]["text"] + "\n")
+        with self.assertRaises(CLI.Usage):
+            self.fan("plan", "--json")
+
+    def test_a_job_file_named_plan_is_reached_as_dot_slash(self):
+        self.file(READER, name="plan")
+        cwd = os.getcwd()
+        os.chdir(self.home)
+        try:
+            self.assertEqual(self.fan("./plan", "--dry-run"), self.fan("plan", "./plan"))
+        finally:
+            os.chdir(cwd)
+
+
 if __name__ == "__main__":
     unittest.main()
