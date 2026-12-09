@@ -19,6 +19,7 @@ import math
 import os
 import platform
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -301,7 +302,8 @@ def fanout(rest, roots, lane, parts, stdin, stdout, err, child=None, t=None):
         return fanout_resume(args[1:], roots, lane, parts, stdin, stdout, err, child, dry, yes,
                              as_json, detach)
     job = parts.parse(args, stdin=stdin)
-    return _run_job(job, roots, lane, parts, stdin, stdout, err, child, dry, yes, as_json, detach)
+    return _run_job(job, roots, lane, parts, stdin, stdout, err, child, dry, yes, as_json, detach,
+                    words=args)
 
 
 RESUME_VALUED = ("--budget-usd", "--only", "--prompt-file")
@@ -366,7 +368,7 @@ def _resume_lines(info):
 
 
 def _run_job(job, roots, lane, parts, stdin, stdout, err, child, dry, yes, as_json, detach,
-             resumed=None):
+             resumed=None, words=None):
     from apilane import messages, report, runs  # noqa: F401 -- as `fanout` imported them
     plan = parts.plan(job, lane=lane, roots=roots)
     if resumed is not None:
@@ -393,6 +395,16 @@ def _run_job(job, roots, lane, parts, stdin, stdout, err, child, dry, yes, as_js
         else:
             ends = messages.say("ends.by", id=job.id, rounds=rounds,
                                 timeout=runs.secs(job.timeout_sec), at=at)
+    if as_json and not (dry or yes):
+        # al26 R7 (n214): under --json the verb never asks; the refusal is its one object
+        seen = (("agentik agents fanout resume %s --dry-run --json" % shlex.quote(resumed["from"]))
+                if resumed else "agentik agents fanout plan %s --json" % (
+                    " ".join(shlex.quote(a) for a in words) if words else "JOB"))
+        text = messages.say("yes.need.json", plan=seen)
+        fanout_error(stdout, "yes.need", text=text,
+                     fix="add --yes to run the job; %s shows what it would run" % seen)
+        err(text)
+        return 2
     if as_json:
         if dry or not yes:
             stdout.write(json.dumps({"schema": "agentik.fanout/1", "plan": plan}) + "\n")

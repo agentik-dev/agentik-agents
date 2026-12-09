@@ -181,6 +181,9 @@ TEXTS = {
                 % DOOR,
     "yes.need": "%s fanout: not at a terminal, so the plan above was not run and nothing was "
                 "spent; add --yes to run it." % DOOR,
+    # al26 R7: under --json the verb never asks, and the refusal is the one object it prints
+    "yes.need.json": "%s fanout: under --json the verb never asks, so nothing ran and nothing was "
+                     "spent; add --yes to run it, or read its plan first: {plan}." % DOOR,
     "no.answer": "%s fanout: not run; nothing was spent." % DOOR,
     "key.differ": "%s api key set: the two entries differ; nothing was written." % DOOR,
     "key.empty": "%s api key set: the entry is empty; nothing was written." % DOOR,
