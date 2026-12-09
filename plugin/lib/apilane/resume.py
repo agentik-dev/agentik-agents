@@ -166,7 +166,13 @@ def plan(roots, fid, *, alive, budget_usd=None, only=None, prompt=None):
     names = [old.id] if n == 1 else ["%s-%02d" % (old.id, i) for i in range(1, n + 1)]
     repo = os.path.realpath(old.repo)
     from apilane import write as _write
-    base = res.get("base") or _write._local_branch(repo, old.from_branch)
+    # ruling 6: the first job's base is its `from_sha` as its records hold it (`base_sha` where a
+    # shard named its own `from`); the branch's tip now only where no record says
+    recs = [_rec(roots, "%s-%02d" % (old.id, k)) for k in range(1, n + 1)]
+    said = [r.get("base_sha") or r.get("from_sha") for r in recs
+            if r.get("base_sha") or r.get("from") in (None, old.from_branch)]
+    base = res.get("base") or next((b for b in said if b), None) or \
+        _write._local_branch(repo, old.from_branch)
     keep, shards, notes, spent = [], [], [], 0.0
     for i, (s, run_id) in enumerate(zip(old.shards, ["%s-%02d" % (old.id, k)
                                                        for k in range(1, n + 1)])):
@@ -197,9 +203,16 @@ def plan(roots, fid, *, alive, budget_usd=None, only=None, prompt=None):
     total = start.get("budget_usd") if isinstance(start.get("budget_usd"), (int, float)) \
         else old.budget_usd
     budget = float(budget_usd) if budget_usd is not None else round(max(total - spent, 0.0), 6)
+    # ruling 6: the kept branches of every job before this one, then this one's, each named by
+    # its helper's label, and the first job's labels in its shard order
+    labels = list(res.get("labels") or []) if len(res.get("labels") or []) == len(
+        res.get("kept") or []) else [""] * len(res.get("kept") or [])
+    kept_all = list(res.get("kept") or []) + [k["branch"] for k in keep]
+    labels = [lab or "?" for lab in labels] + [k["label"] for k in keep]
+    order = list(res.get("order") or [s.label for s in old.shards])
     new = dict(_job.to_obj(old), id=next_id(roots, first), budget_usd=budget, shards=shards,
                tag=None, resume={"from": old.id, "first": first, "base": base,
-                                 "kept": [k["branch"] for k in keep]})
+                                 "kept": kept_all, "labels": labels, "order": order})
     return new, {"from": old.id, "first": first, "base": base, "kept": keep, "notes": notes,
                  "budget_usd": budget, "spent_usd": round(spent, 6)}
 

@@ -259,7 +259,8 @@ class ResumeTest(Resume):
         self.assertEqual(new["budget_usd"], 2.98)
         self.assertEqual([k["label"] for k in info["kept"]], ["s1"])
         self.assertEqual(new["resume"], {"from": "c1", "first": "c1", "base": self.sha("main"),
-                                         "kept": ["c1-01"]})
+                                         "kept": ["c1-01"], "labels": ["s1"],
+                                         "order": ["s1", "s2"]})
         self.assertEqual(new["check"]["commands"], [sh("test -f fixed.txt")])
         job = J.from_obj(new)
         self.assertEqual(J.to_obj(job), new)
@@ -357,6 +358,59 @@ class ResumeTest(Resume):
         with self.assertRaises(RUNS.RunError) as e:
             self.plan("c9")
         self.assertEqual(e.exception.code, "run.path")
+
+
+# -- ruling 6: a resumed job's base, overlap and trial ------------------------------------------
+
+TRIAL_CHECK = ('case "$(pwd)" in *-trial) test -f f1.txt -a -f f2.txt -a -f f3.txt;; '
+               '*) ls g*.txt;; esac')
+
+
+class BaseTest(Resume):
+    def test_the_overlap_and_trial_are_against_the_first_base_with_the_kept_merged(self):
+        """Three writers and a job-level check: s1 verified, s2 and s3 not; the resumed job's
+        overlap and trial are taken against the first base, its trial merges c1-01 between
+        nothing and the new helpers in the first job's order, and its check sees all three."""
+        job = J.from_obj(obj({"commands": [sh(TRIAL_CHECK)], "rounds": 1}, shards=3,
+                             repo=self.repo))
+        RUNS.make(self.roots, job.id)
+        RUNS.write(self.roots, job.id, "start.json", {"id": job.id, "pid": 1,
+                                                      "pid_started": "x", "budget_usd": 3.0})
+
+        def first(t, n, k):
+            put(t, "f%d.txt" % n)
+            if n == 1:
+                put(t, "g1.txt")
+        self.fan(job, writes=first)
+        base = self.sha("main")
+        self.git("commit", "-q", "--allow-empty", "-m", "main moves on")
+        new, _i = self.plan()
+        self.assertEqual([s["label"] for s in new["shards"]], ["s2", "s3"])
+        rjob = J.from_obj(new)
+        res = self.fan(rjob, writes=lambda t, n, k: put(t, "g%d.txt" % (n + 1)))
+        self.assertEqual([w["verify"]["proof"] for w in res.write], ["verified"] * 2)
+        self.assertEqual(res.overlap["helpers"], ["c1-r2-01", "c1-r2-02"])
+        self.assertEqual(self.git("merge-base", "c1-r2-01", "c1-01").strip(), base)
+        t = res.trial
+        self.assertEqual((t["branch"], t["from_sha"]), ("c1-r2-trial", base), t)
+        self.assertEqual(t["merged"], ["c1-01", "c1-r2-01", "c1-r2-02"], t)
+        self.assertEqual((t["conflicts"], t["untried"]), ([], []))
+        self.assertEqual(t["verify"]["proof"], "verified", t)
+        for f in ("f1.txt", "f2.txt", "f3.txt"):
+            self.git("cat-file", "-e", "c1-r2-trial:" + f)
+        self.assertEqual(F._merges(rjob, []), [{"branch": "c1-01"}])
+
+    def test_the_trial_order_is_the_first_jobs(self):
+        res = {"from": "c1", "first": "c1", "base": "0" * 40, "kept": ["c1-02"],
+               "labels": ["s2"], "order": ["s1", "s2", "s3"]}
+        job = J.from_obj(obj(None, shards=2, repo=self.repo, id="c1-r2", resume=res))
+
+        class S:
+            def __init__(self, label):
+                self.shard = J.Shard(label, "implement", "p")
+        done = [(S("s1"), {"branch": "c1-r2-01"}), (S("s3"), {"branch": "c1-r2-02"})]
+        self.assertEqual([h["branch"] for h in F._merges(job, done)],
+                         ["c1-r2-01", "c1-02", "c1-r2-02"])
 
 
 class JsonTest(Resume):

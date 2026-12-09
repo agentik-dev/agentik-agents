@@ -1052,8 +1052,9 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
                 # al23 R1: a job of two or more committed helpers, once the last has settled, on
                 # this thread: the overlap report, then the trial merge, each one call
                 done = [(s, r) for s, r in zip(slots, wrecs) if r.get("commit") == "ok"]
-                if len(done) >= 2:
-                    over = _overlap_of(ws[0], done)
+                # al25 R6: a resumed job's kept helpers count toward its trial
+                if len(done) + len(_kept(job)) >= 2:
+                    over = _overlap_of(ws[0], done, _base(job, ws[0]))
                     _progress.overlap(events, over)     # al24 R6, phase 2: each its event
                     state.trial_phase("trial")
                     try:
@@ -1102,12 +1103,41 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
     return FanoutResult(job.id, rc, spent, job.budget_usd, shards, wrecs, over, tried)
 
 
-def _overlap_of(w, done):
+def _base(job, w):
+    """The commit a job's overlap and trial are taken against: a resumed job's first base (al25
+    R6), else the job's `from_sha`."""
+    res = getattr(job, "resume", None)
+    return (w.get("base_sha") or res["base"]) if res else w["from_sha"]
+
+
+def _kept(job):
+    """[(label, branch)] of a resumed job's kept helpers (al25 R6), else []."""
+    res = getattr(job, "resume", None) or {}
+    kept = list(res.get("kept") or [])
+    labels = list(res.get("labels") or [])
+    if len(labels) != len(kept):
+        labels = [None] * len(kept)
+    return list(zip(labels, kept))
+
+
+def _merges(job, done):
+    """The trial's helpers, each `{branch}`: the kept and the committed, in the first job's shard
+    order where the job's `resume` names it, the kept first where it does not (al25 R6)."""
+    got = [(lab, b) for lab, b in _kept(job)] + [(s.shard.label, r["branch"]) for s, r in done]
+    order = list((getattr(job, "resume", None) or {}).get("order") or [])
+    if order:
+        place = {lab: i for i, lab in enumerate(order)}
+        got = sorted(got, key=lambda g: place.get(g[0], len(order)))    # stable: the rest last
+    return [{"branch": b} for _lab, b in got]
+
+
+def _overlap_of(w, done, base=None):
     """The record's `overlap` (al23 R2) of the committed helpers `done`, (slot, record) pairs in
-    shard order; a raise in it reads as its `error`, and the job goes on."""
+    shard order, against `base` (al25 R6) or `from_sha`; a raise in it reads as its `error`, and
+    the job goes on."""
     from apilane import trial as _trial
     try:
-        return _trial.overlap(w["repo"], w["from_sha"], [
+        return _trial.overlap(w["repo"], base or w["from_sha"], [
             {"branch": r["branch"], "head": r.get("head"), "paths": r.get("paths")}
             for _s, r in done])
     except Exception as e:  # noqa: BLE001 -- the record says it
@@ -1120,10 +1150,11 @@ def _trial_of(job, w, done, ctx, lock, roots, key, state, proved):
     order; the job-level check run on the result where the probe proved the check (R5)."""
     from apilane import trial as _trial
     c = getattr(job, "check", None) or {}
+    base, helpers = _base(job, w), _merges(job, done)
     try:
         return _trial.run(
-            job=job, repo=w["repo"], from_sha=w["from_sha"],
-            helpers=[{"branch": r["branch"]} for _s, r in done], lock=lock, home=roots.home,
+            job=job, repo=w["repo"], from_sha=base,
+            helpers=helpers, lock=lock, home=roots.home,
             key=key, ctx=ctx, check=c.get("commands") if proved else None,
             stopped=state.stop.is_set,
             bounded=lambda: state.bound_hit or (state.bound_sec is not None and
@@ -1132,7 +1163,7 @@ def _trial_of(job, w, done, ctx, lock, roots, key, state, proved):
     except Exception as e:  # noqa: BLE001 -- the record says it; the exit code reads no trial
         why = "error:%s" % type(e).__name__     # review 1 B2: `trial.run` keeps its own record
         return {"worktree": os.path.join(w["repo"], ".claude", "worktrees", job.id + _trial.SUFFIX),
-                "branch": job.id + _trial.SUFFIX, "from_sha": w["from_sha"], "head": None,
-                "merged": [], "conflicts": [], "untried": [r["branch"] for _s, r in done],
+                "branch": job.id + _trial.SUFFIX, "from_sha": base, "head": None,
+                "merged": [], "conflicts": [], "untried": [h["branch"] for h in helpers],
                 "error": why, "verify": {"proof": "unverified", "why": why, "rounds": 0,
                                          "commands": []}}

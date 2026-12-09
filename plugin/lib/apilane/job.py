@@ -47,7 +47,7 @@ Job = collections.namedtuple(
     "resume", defaults=(None, None, None, None, None))
 # al25 R4, R6: a resumed job's `resume`, {from, first, base, kept}: the job it came from, the first
 # job's id, the first job's `from_sha` and the kept helpers' branches
-RESUME_KEYS = ("from", "first", "base", "kept")
+RESUME_KEYS = ("from", "first", "base", "kept", "labels", "order")
 RESUME_ID_WHY = (" is too long to resume, which names the new job <id>-rN: "
                  "at most %d characters" % 55)
 SHA_RE = re.compile(r"^[0-9a-f]{40}\Z")
@@ -325,8 +325,19 @@ def _resume(value, repo):
     kept = value.get("kept", [])
     if not isinstance(kept, list) or not all(isinstance(k, str) and k for k in kept):
         raise _shape("resume.kept", "kind")
-    return {"from": value["from"], "first": value["first"], "base": value["base"],
-            "kept": list(kept)}
+    out = {"from": value["from"], "first": value["first"], "base": value["base"],
+           "kept": list(kept)}
+    # al25 R6, build 2: `labels` names each kept branch's helper, `order` the first job's labels in
+    # its shard order, so the trial merges kept and new helpers in that order
+    for key in ("labels", "order"):
+        if key in value:
+            got = value[key]
+            if not isinstance(got, list) or not all(isinstance(k, str) and k for k in got):
+                raise _shape("resume.%s" % key, "kind")
+            out[key] = list(got)
+    if "labels" in out and len(out["labels"]) != len(out["kept"]):
+        raise _shape("resume.labels", "kind")
+    return out
 
 
 def to_obj(job):
