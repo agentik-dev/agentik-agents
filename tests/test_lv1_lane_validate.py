@@ -174,8 +174,12 @@ a = argv[1:]
 if a in (["--help"], ["fanout", "--help"]):
     print(usage_text())
     sys.exit(0)
-if a == ["doctor"]:
-    print("agents\n  wall       bwrap\n  probe      ok")
+if a == ["--version"] and SCEN.get("says_version"):
+    print("agentik-agents %s" % SCEN["says_version"])
+    sys.exit(0)
+if a in (["doctor"], ["doctor", "--all"]):
+    print("agents\n  probe      ok" if SCEN.get("doctor_short") and a == ["doctor"] else
+          "agents\n  wall       bwrap\n  probe      ok")
     sys.exit(0)
 if a == ["api", "status", "--json"]:
     if SCEN.get("status") == "bad":
@@ -1058,8 +1062,20 @@ class RefusedRunTest(Bench):
         self.scenario({"status": {"probe": {"ok": True, "cli_version": "2.1.0",
                                             "writer": {"ok": True, "type": "implement"}}}})
         rc, out, _e = self.lv("preflight", "--home-dir", self.fixture)
+        self.assertEqual(rc, 0, out)        # lv3: `api probe` proves implement alone; the lane proves mend
+        self.assertIn("probe reader True writer False", out)
+        self.scenario({"status": {"probe": {"ok": True, "cli_version": "2.1.0", "writer": {"ok": False}}}})
+        rc, out, _e = self.lv("preflight", "--home-dir", self.fixture)
         self.assertEqual(rc, 3, out)
         self.assertIn("step (session): the probe's writer pass for mend is owed", out)
+
+    def test_the_version_and_the_wall_of_a_lane_that_hides_them(self):
+        """lv3: a help with no version in its first line, and a doctor whose passing rows need --all."""
+        self.scenario({"says_version": "1.26.0", "doctor_short": True})
+        rc, out, _e = self.lv("preflight", "--home-dir", self.fixture)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("plugin 1.26.0, CLI 2.1.0, ", out)
+        self.assertIn(", wall bwrap, ", out)
 
     def test_a_refusal_keeps_the_lanes_line(self):
         """Review 2 B1: stderr in raw/<id>.err.txt, the first line in the record, the report and the exit-3 line."""

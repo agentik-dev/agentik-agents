@@ -2530,6 +2530,9 @@ def preflight(home, budget=None):
         return rec, steps
     _rc, out, err = lane(["--help"], timeout=120)
     rec["plugin_version"] = version_of((out or err).splitlines()[0] if (out or err).strip() else "")
+    rc, out, _err = lane(["--version"], timeout=120)    # lv3: the help's first line names no version now
+    if rc == 0 and version_of(out):
+        rec["plugin_version"] = version_of(out)
     rc, out, err = lane(["api", "status", "--json"], timeout=120)
     st = last_obj(out, STATUS_SCHEMA)
     if st is None:
@@ -2549,8 +2552,10 @@ def preflight(home, budget=None):
     max_day, spent = rec["ceilings"].get("max_day_usd"), rec["day_spent_usd"]
     if max_day is not None and spent is not None:       # the lane refuses past 1.5 times the ceiling
         rec["day_headroom_usd"] = round(max(0.0, SOFT * max_day - spent), 2)
-    _rc, out, _err = lane(["doctor"], timeout=120)
-    rec["backend"] = next((b for b in ("bwrap", "sandbox-exec") if re.search(r"\b%s\b" % b, out)), None)
+    for more in ([], ["--all"]):        # lv3: the doctor lists a row that passes under --all alone
+        if rec["backend"] is None:
+            _rc, out, _err = lane(["doctor"] + more, timeout=120)
+            rec["backend"] = next((b for b in ("bwrap", "sandbox-exec") if re.search(r"\b%s\b" % b, out)), None)
     helps = "\n".join(lane(a, timeout=120)[1] for a in (["--help"], ["fanout", "--help"]))
     rec["verbs"] = {v: "yes" if re.search(r"fanout\s+(\[[^\]]*\]\s+)?%s\b" % v, helps) else "no" for v in VERBS}
     # `fanout status ... [--json]` (review 1 note 6), kept beside `verbs` so lv1's report does not move
@@ -2620,9 +2625,12 @@ def preflight(home, budget=None):
         steps.append(("owner", "listed", "the fixture's repository is not listed: add the line `    - %s` "
                       "under `write_repos:` in the `api:` block of %s" % (repo, config)))
     wtype = get(probe, "writer", "type")
-    if rec["writer"] and isinstance(wtype, str) and wtype != rec["writer"]:
+    other = bool(rec["writer"] and rec["probe_writer"] and isinstance(wtype, str) and wtype != rec["writer"])
+    if other:
         rec["probe_writer"] = False         # the lane's verdict is per writing type (probe.writer_verdict)
-    if rec["writer"] and rec["listed"] and not rec["probe_writer"] and rec["probe_reader"]:
+    # lv3: `api probe` proves `implement` alone, so a pass that holds for another writing type is no step:
+    # the lane makes this type's own pass when its first job starts, and that pass spends nothing
+    if rec["writer"] and rec["listed"] and not rec["probe_writer"] and rec["probe_reader"] and not other:
         steps.append(("session", "probe", "the probe's writer pass for %s is owed: `agentik agents api probe` "
                       "(spends nothing)" % rec["writer"]))
     room = rec["day_headroom_usd"]
