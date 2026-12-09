@@ -398,15 +398,22 @@ class _Run(object):
 
     def _view(self, slot):
         v = dict(slot.view)
-        if slot.check_t0 is not None and v.get("phase") == "check":
+        if slot.check_t0 is not None and v.get("check"):
             v["check_sec"] = round(time.monotonic() - slot.check_t0, 1)
         return v
 
     def phase(self, slot, **fields):
-        """al24 R5: the helper's view moved, and the live record rewritten by one rename."""
+        """al24 R5: the helper's view moved, and the live record rewritten by one rename. A
+        `check` with no `phase` is a tool call's command, its seconds counted while the phase
+        stays; `slot` None is the job's own view, the trial's (phase 2)."""
+        if slot is None:
+            return self.trial_phase(fields.get("phase") or "trial", check=fields.get("check"))
         with self.cond:
-            if fields.get("phase") == "check":
+            if fields.get("phase") == "check" or ("phase" not in fields and fields.get("check")):
                 slot.check_t0 = time.monotonic()
+            elif "phase" not in fields and "check" in fields:
+                slot.check_t0 = None
+                fields.setdefault("check_sec", None)
             elif "phase" in fields:
                 slot.check_t0 = None
                 fields.setdefault("check", None)

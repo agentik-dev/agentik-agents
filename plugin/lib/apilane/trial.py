@@ -437,7 +437,12 @@ def _checked(rec, tree, repo, home, key, ctx, commands, run_dir, halt):
     if not _v._acquire(ctx):
         return _verify(halt() or "stopped")
     try:
-        results, code = _v._check_once(ctx, None, [list(a) for a in commands], tree, run_dir, 1)
+        # al24, phase 2: its events marked `trial`, the job-level view naming the command
+        started, told = _v.teller(ctx, run_dir, 1, lambda a: ctx.progress(
+            None, phase="trial", check=_v._shown(a)[:200]), trial=True, round=1)
+        results, code = _v._check_once(ctx, None, [list(a) for a in commands], tree, run_dir, 1,
+                                        started=started)
+        told(results)
     finally:
         _v._release(ctx)
     if any(r.get("cut") == "leak" for r in results):

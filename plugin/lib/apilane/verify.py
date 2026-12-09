@@ -330,38 +330,16 @@ def _steps(ctx, slot, state, box):
         round_no = end["made"] + 1      # the events' round: the lane's own after-turn runs
         run_round = _round(slot, run_dir)   # the runner's round, shared with the tool's calls
         ctx.progress(slot, phase="check", check=_shown(commands[0])[:200] if commands else None)
-        told = {"start": 0, "end": 0, "t0": None, "argv": None}
-
-        def started(n, argv):
-            # al24 review 1 B6: the view names the one command running and counts its seconds
-            # from its start; each command has its own check.start, and the one before it, which
-            # a check runs past only on exit 0 and no cut, has its check.end first
-            from apilane import check as _check
-            now = time.monotonic()
-            if n > 1 and told["start"] == n - 1 and told["end"] == n - 2:
-                ctx.event("check.end", run=slot.run, round=round_no, command=n - 1,
-                          argv=told["argv"], exit=0, cut=None, seconds=round(now - told["t0"], 3),
-                          log=os.path.join(os.path.realpath(run_dir), _check.LOG,
-                                           "round-%d-%d.log" % (run_round, n - 1)))
-                told["end"] = n - 1
-            ctx.progress(slot, phase="check", check=_shown(argv)[:200])
-            ctx.event("check.start", run=slot.run, round=round_no, command=n, argv=list(argv))
-            told.update(start=n, t0=now, argv=list(argv))
+        started, told = teller(ctx, run_dir, run_round,
+                               lambda argv: ctx.progress(slot, phase="check",
+                                                         check=_shown(argv)[:200]),
+                               run=slot.run, round=round_no)
         try:
             results, code = _check_once(ctx, slot, commands, tree, run_dir, run_round,
                                         started=started)
         finally:
             _release(ctx)
-        for i, r in enumerate(results, 1):     # what the callback did not say, from the records
-            if i > told["start"]:
-                ctx.event("check.start", run=slot.run, round=round_no, command=i,
-                          argv=r.get("argv"))
-                told["start"] = i
-            if i > told["end"]:
-                ctx.event("check.end", run=slot.run, round=round_no, command=i,
-                          argv=r.get("argv"), exit=r.get("exit"), cut=r.get("cut"), seconds=r.get("seconds"),
-                          log=r.get("log"))
-                told["end"] = i
+        told(results)
         end["made"] += 1
         end["last"] = results
         if any(r.get("cut") == "leak" for r in results):
@@ -602,6 +580,41 @@ def _screen_only(tree, paths, message):
     return False, SCREEN_ONLY
 
 
+def teller(ctx, run_dir, log_round, view, first=1, **marks):
+    """(started, told): the `check.start` and `check.end` events of one `_check_once` (al24 R6),
+    each with `marks` and `command`, its number (`first` for the run's first). `started` is the
+    runner's callback: the view names the one command running and counts its seconds from its
+    start (`view(argv)`), and the command before it, which a check runs past only on exit 0 and
+    no cut, has its `check.end` first (review 1 B6); `told(results)` says, from the records,
+    what the callback did not."""
+    from apilane import check as _check
+    box = {"start": 0, "end": 0, "t0": None, "argv": None}
+
+    def started(n, argv):
+        now = time.monotonic()
+        if n > 1 and box["start"] == n - 1 and box["end"] == n - 2:
+            ctx.event("check.end", command=first + n - 2, argv=box["argv"], exit=0, cut=None,
+                      seconds=round(now - box["t0"], 3),
+                      log=os.path.join(os.path.realpath(run_dir), _check.LOG,
+                                       "round-%d-%d.log" % (log_round, n - 1)), **marks)
+            box["end"] = n - 1
+        view(argv)
+        ctx.event("check.start", command=first + n - 1, argv=list(argv), **marks)
+        box.update(start=n, t0=now, argv=list(argv))
+
+    def told(results):
+        for i, r in enumerate(results, 1):
+            if i > box["start"]:
+                ctx.event("check.start", command=first + i - 1, argv=r.get("argv"), **marks)
+                box["start"] = i
+            if i > box["end"]:
+                ctx.event("check.end", command=first + i - 1, argv=r.get("argv"),
+                          exit=r.get("exit"), cut=r.get("cut"), seconds=r.get("seconds"),
+                          log=r.get("log"), **marks)
+                box["end"] = i
+    return started, told
+
+
 def _tool_work(ctx, slot, serve, idx, stop, n, deadline=None):
     """One call of the tool, on a thread of its own while the turn runs: a place among the
     job's checks, the screen of al21b's ruling 5 (`settle` with `split`, its commit step one
@@ -647,7 +660,7 @@ def _tool_work(ctx, slot, serve, idx, stop, n, deadline=None):
         results, code, short = [], None, False
         pre = _made_listing(w["worktree"])
         try:
-            got = _tool_cmds(ctx, slot, serve, cmds, w, run_dir, deadline, stop, results)
+            got = _tool_cmds(ctx, slot, serve, cmds, w, run_dir, deadline, stop, results, n)
         finally:
             post = _made_listing(w["worktree"]) if pre is not None else None
             if post is not None:     # al22 review 2 B3: kept for the turn's after-turn step
@@ -670,20 +683,30 @@ def _made_listing(tree):
     return set(changed) | set(ignored)
 
 
-def _tool_cmds(ctx, slot, serve, cmds, w, run_dir, deadline, stop, results):
+def _tool_cmds(ctx, slot, serve, cmds, w, run_dir, deadline, stop, results, call=None):
     """The commands of one call, in order, into `results`: (the lane's refusal code or None,
-    whether the call's time ran out), or None where the call was ended."""
+    whether the call's time ran out), or None where the call was ended. Each command's events
+    carry the shard's run and `call` (al24, phase 2), and the helper's view names the command
+    running and its seconds while its phase stays `turn`."""
     import time
     code, short = None, False
-    for argv in cmds:
+    for i, argv in enumerate(cmds, 1):
         left = deadline - _kept_sec() - time.monotonic()
         if left < 1:
             short = True
             break
         by_time = left < serve.cap_sec     # review 2 B1: the wall is what is left
-        got, code = _check_once(ctx, slot, [argv], w["worktree"], run_dir,
-                                _round(slot, run_dir), stop=stop,
-                                wall_sec=max(1, int(min(serve.cap_sec, left))))
+        log_round = _round(slot, run_dir)
+        started, told = teller(ctx, run_dir, log_round,
+                               lambda a: ctx.progress(slot, check=_shown(a)[:200]), first=i,
+                               run=slot.run, call=call)
+        try:
+            got, code = _check_once(ctx, slot, [argv], w["worktree"], run_dir, log_round,
+                                    stop=stop, wall_sec=max(1, int(min(serve.cap_sec, left))),
+                                    started=started)
+        finally:
+            ctx.progress(slot, check=None)
+        told(got)
         results += got
         if stop.is_set():
             return None

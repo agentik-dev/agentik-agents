@@ -674,6 +674,34 @@ class CommandNumberTest(Job):
         self.assertNotEqual(lines[0].split(" ", 1)[1], lines[2].split(" ", 1)[1])
 
 
+class ToolCallEventsTest(unittest.TestCase):
+    def test_a_tool_calls_commands_are_events_with_its_call_and_the_view_names_each(self):
+        from apilane import verify as VERIFY
+        events, views = [], []
+        ctx = al1.pytypes.SimpleNamespace(
+            event=lambda name, **f: events.append(dict(f, event=name)),
+            progress=lambda slot, **f: views.append(f))
+        slot = al1.pytypes.SimpleNamespace(run="c1-01")
+
+        def once(ctx, slot, cmds, tree, run_dir, round_no, started=None, **kw):
+            started(1, cmds[0])
+            return [{"argv": cmds[0], "exit": 0, "cut": None, "seconds": 0.1,
+                     "log": "/r/round-%d-1.log" % round_no}], None
+        with mock.patch.object(VERIFY, "_check_once", once), \
+                mock.patch.object(VERIFY, "_round", lambda slot, d: 4):
+            got = VERIFY._tool_cmds(ctx, slot, al1.pytypes.SimpleNamespace(cap_sec=60),
+                                    [["/bin/echo", "a"], ["/bin/echo", "b"]], {"worktree": "/w"},
+                                    "/r", time.monotonic() + 300, threading.Event(), [], 3)
+        self.assertEqual(got, (None, False))
+        self.assertEqual([(e["event"], e["run"], e["call"], e["command"], e["argv"][-1])
+                          for e in events],
+                         [("check.start", "c1-01", 3, 1, "a"), ("check.end", "c1-01", 3, 1, "a"),
+                          ("check.start", "c1-01", 3, 2, "b"), ("check.end", "c1-01", 3, 2, "b")])
+        self.assertNotIn("trial", events[0])
+        self.assertEqual(views, [{"check": "/bin/echo a"}, {"check": None},
+                                 {"check": "/bin/echo b"}, {"check": None}])   # no phase moved
+
+
 class JoinTest(Job):
     """Phase 2: al23's overlap report and trial merge are events, and the trial a job-level
     phase of the live record while it runs."""
@@ -688,7 +716,16 @@ class JoinTest(Job):
                    "start": {"pid": os.getpid(), "session": "sess-1"}}
             seen.append(RUNS.row(self.roots, rec, lambda *a: True))
             return real(**kw)
-        with mock.patch.object(TRIAL, "run", run):
+        from apilane import verify as VERIFY
+        real_once, in_check = VERIFY._check_once, []
+
+        def once(ctx, slot, *a, started=None, **kw):
+            def st(n, argv):
+                started(n, argv)
+                in_check.append(self.live())
+            return real_once(ctx, slot, *a, started=st if slot is None and started else started,
+                             **kw)
+        with mock.patch.object(TRIAL, "run", run), mock.patch.object(VERIFY, "_check_once", once):
             res = self.go()
         ev = self.job_events()
         self.assertEqual([e["n"] for e in ev], list(range(1, len(ev) + 1)))
@@ -707,6 +744,15 @@ class JoinTest(Job):
         from apilane import cli as CLI
         self.assertEqual(CLI.trial_line(seen[1]), "trial merge: running")
         self.assertNotIn("phase", self.live())      # the trial ended: no job-level phase
+        # the trial's check: its events marked apart, the job-level view naming its command
+        mid = ev[names.index("overlap") + 1:names.index("trial")]
+        self.assertEqual([(e["event"], e.get("trial"), e.get("command"), e.get("run"))
+                          for e in mid], [("check.start", True, 1, None),
+                                          ("check.end", True, 1, None)])
+        self.assertEqual(res.trial["verify"]["proof"], "verified", res.trial)
+        self.assertEqual(in_check[0]["phase"], "trial")
+        self.assertIn("test -f ok.txt", in_check[0]["check"])
+        self.assertIsInstance(in_check[0]["check_sec"], float)
 
     def test_a_job_of_one_writer_holds_neither(self):
         self.go(shards=1)
