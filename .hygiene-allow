@@ -95,6 +95,8 @@ plugin/lib/apilane/types.py: sibling
 plugin/lib/apilane/write.py: sibling
 tests/test_al9b_implement.py: sibling
 tests/test_al9b_implement.py: home
+# al20's test quotes the writing role's text, which names the ledger's file among the names never written.
+tests/test_al20_writers_job.py: sibling
 records: out
 # The rendered decisions block names its plugin.
 CLAUDE.md: sibling

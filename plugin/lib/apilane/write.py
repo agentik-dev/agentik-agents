@@ -10,8 +10,10 @@ with the list. Every git here runs as `G`: hooks and the fsmonitor off, pathspec
 The lane never pushes, merges, fetches or removes a worktree. Nothing here prints: a function
 returns a record or raises a `WriteError` with a `code` and `fields` (seams section 2).
 """
+import contextlib
 import fnmatch
 import os
+import re
 import shlex
 import stat
 import subprocess
@@ -82,8 +84,15 @@ def _first(text):
     return lines[0] if lines else ""
 
 
+def _fatal(text):
+    """git's own refusal among its lines (`fatal:`, `error:`), else its first line: a `worktree
+    add` says `Preparing worktree` before its refusal (al20)."""
+    lines = [l.strip() for l in (text or "").splitlines() if l.strip()]
+    return next((l for l in lines if l.startswith(("fatal:", "error:"))), _first(text))
+
+
 def writing(job):
-    """True when the job's one shard is of a writing type."""
+    """True when the job's shards are of a writing type."""
     from apilane import job as _job
     return any(_job.writes(s.type) for s in job.shards)
 
@@ -121,11 +130,99 @@ def _local_branch(repo, name):
     return _branch_sha(repo, name) if rc == 0 else None
 
 
+def names(job):
+    """Each shard's worktree and branch name (al20 R3): the job's id for one shard, else the
+    shard's run id, `<id>-01`, `<id>-02`, as `fanout.run` numbers its runs."""
+    n = len(job.shards)
+    return [job.id] if n == 1 else ["%s-%02d" % (job.id, i) for i in range(1, n + 1)]
+
+
+def _held_ids(roots):
+    """The job ids the lane holds: each reservation in its log and each run folder it keeps."""
+    from apilane import ledger, runs
+    held = set()
+    try:
+        held |= ledger.ids(roots)
+    except Exception:   # noqa: BLE001 -- an unreadable log holds no id here; the reserve judges
+        pass
+    try:
+        held |= {n for n in os.listdir(os.path.join(roots.state, runs.FOLDER))
+                 if not n.startswith(".")}
+    except OSError:
+        pass
+    return held
+
+
+# The suffix `names` gives a shard of several, `-01` to `-99`, then `-100` on (al20 review 2 N4)
+HELPER_RE = re.compile(r"^(.+)-(0[1-9]|[1-9][0-9]+)\Z")
+
+
+def _fold(name):
+    """A name as a volume that folds case (APFS's default) and git's loose refs on it see it: ids
+    that differ only by case name one folder and one branch (al20 review 2 B3)."""
+    return name.lower()
+
+
+def helper_clash(job, roots):
+    """N12 (al20 review 1 B4): a writing job's names may not be another job's helper's. An id
+    `<p>-NN` where the lane holds a job `<p>` would name that job's run `<p>-NN` and, for several
+    writers, its worktree and branch; a job of several writers whose `<id>-NN` the lane holds as a
+    job's id would name that job's worktree and branch. Every comparison folds case, and an id
+    that differs from a held one only by case is refused too (review 2 B3). Returns the
+    refusal's sentence, or None."""
+    held = {}
+    for h in sorted(_held_ids(roots) - {job.id}):
+        held.setdefault(_fold(h), h)
+    if _fold(job.id) in held:
+        return (" differs from job %s's only by case, and a volume that folds case names one "
+                "folder and one branch for both" % held[_fold(job.id)])
+    m = HELPER_RE.match(job.id)
+    if m and _fold(m.group(1)) in held:
+        owner = held[_fold(m.group(1))]     # review 3 N2: the helper as that job spells it
+        return (" would name the helper %s-%s of job %s, so an id may not end in -NN where "
+                "another job's id is the rest" % (owner, m.group(2), owner))
+    if len(job.shards) > 1:
+        for name in names(job):
+            if _fold(name) in held:
+                return (" would name its helper %s as the worktree and branch of job %s, so a "
+                        "job of several writers may not be named so" % (name, held[_fold(name)]))
+    return None
+
+
+def _folded_branches(repo):
+    """{folded name: name} of every local branch, loose or packed (review 2 B3)."""
+    rc, out, _err = git(repo, "for-each-ref", "--format=%(refname)", "refs/heads/")
+    got = {}
+    if rc == 0:
+        for ref in out.decode("utf-8", "replace").splitlines():
+            if ref.startswith("refs/heads/"):
+                got.setdefault(_fold(ref[len("refs/heads/"):]), ref[len("refs/heads/"):])
+    return got
+
+
+def _folded_entries(path):
+    """{folded name: name} of a folder's entries; none where it cannot be listed."""
+    try:
+        return {_fold(n): n for n in sorted(os.listdir(path))}
+    except OSError:
+        return {}
+
+
 def plan(job, lane, roots):
-    """The plan's checks of a writing job (A4, B6, B7), in order; the place it would make."""
+    """The plan's checks of a writing job (A4, B6, B7, al20 R2 to R4), in order: the places it
+    would make, one record a shard. A refusal names its cause and nothing is made."""
+    from apilane import job as _job
     listed = tuple(getattr(lane, "write_repos", ()) or ())
     if not listed:
         raise WriteError("write.off", config=roots.config)
+    readers = [s.type for s in job.shards if not _job.writes(s.type)]
+    if readers:
+        raise WriteError("write.shape", shards=len(job.shards), type=readers[0])
+    if len(job.shards) > 1 and len(job.id) > _job.WRITERS_ID_MAX:
+        raise WriteError("job.id", id=job.id, writers=_job.WRITERS_ID_WHY)
+    clash = helper_clash(job, roots)
+    if clash:
+        raise WriteError("job.id", id=job.id, writers=clash)
     real = os.path.realpath(job.repo)
     if not os.path.isabs(job.repo) or real not in [os.path.realpath(r) for r in listed]:
         raise WriteError("write.repo", repo=job.repo, why="unlisted")
@@ -135,13 +232,36 @@ def plan(job, lane, roots):
     from_sha = _local_branch(real, job.from_branch)
     if from_sha is None:
         raise WriteError("write.from", repo=real, **{"from": job.from_branch})
-    tree = os.path.join(real, ".claude", "worktrees", job.id)
-    if os.path.lexists(tree):
-        raise WriteError("write.taken", path=tree, id=job.id)
-    if _branch_sha(real, job.id) is not None:
-        raise WriteError("write.taken", path="branch " + job.id, id=job.id)
-    return {"repo": real, "worktree": tree, "branch": job.id, "from": job.from_branch,
-            "from_sha": from_sha}
+    out = []
+    # review 2 B3: a worktree folder or a branch that differs from a name only by case is taken
+    trees = os.path.join(real, ".claude", "worktrees")
+    entries, branches = _folded_entries(trees), _folded_branches(real)
+    for name in names(job):
+        rc, got, _err = git(real, "check-ref-format", "--branch", name)
+        if rc != 0 or got.decode("utf-8", "replace").strip() != name:
+            raise WriteError("write.branch", branch=name, id=job.id)
+        tree = os.path.join(trees, name)
+        if os.path.lexists(tree) or _fold(name) in entries:
+            raise WriteError("write.taken", path=os.path.join(
+                trees, entries.get(_fold(name), name)), id=job.id)
+        if _branch_sha(real, name) is not None or _fold(name) in branches:
+            raise WriteError("write.taken", path="branch " + branches.get(_fold(name), name),
+                             id=job.id)
+        out.append({"repo": real, "worktree": tree, "branch": name, "from": job.from_branch,
+                    "from_sha": from_sha})
+    return out
+
+
+def _held(lock):
+    return lock if lock is not None else contextlib.nullcontext()
+
+
+def hold(w, lock=None):
+    """The reservation's step (al20 R4): the shard's branch made at the base, so its name is
+    held from then. None when made, else the shard's reason."""
+    with _held(lock):
+        rc, _out, err = git(w["repo"], "branch", "--no-track", w["branch"], w["from_sha"])
+    return None if rc == 0 else "worktree:" + (_first(err) or "git exit %d" % rc)
 
 
 def _exclude(repo, rel):
@@ -162,11 +282,14 @@ def _exclude(repo, rel):
     return "added"
 
 
-def make(w, check_dirs=None, home=None):
-    """The worktree step, after the reservation (B6): None when made, else its reason."""
-    rc, _out, err = git(w["repo"], "worktree", "add", w["worktree"], "-b", w["branch"], w["from"])
+def make(w, check_dirs=None, home=None, lock=None, held=False):
+    """The worktree step, at the shard's start (B6, al20 R5): None when made, else its reason.
+    `held`: the branch `hold` made is checked out; else it is made here, from `from`."""
+    where = [w["branch"]] if held else ["-b", w["branch"], w["from"]]
+    with _held(lock):
+        rc, _out, err = git(w["repo"], "worktree", "add", w["worktree"], *where)
     if rc != 0:
-        return "worktree:" + (_first(err) or "git exit %d" % rc)
+        return "worktree:" + (_fatal(err) or "git exit %d" % rc)
     try:   # a worktree's .git is a file; a linked one the wall holds by its end (aw1's R2)
         mode = os.lstat(os.path.join(w["worktree"], ".git")).st_mode
     except OSError:
@@ -241,11 +364,20 @@ def nested(tree, changed, ignored):
     return sorted(set(bad))
 
 
-def _gate_lines(path):
+def _gate_lines(path, follow=True):
     """A list's lines as the session plugin reads them: stripped, an empty line or one that
-    starts with `#` dropped; a `#` anywhere else is part of the line."""
+    starts with `#` dropped; a `#` anywhere else is part of the line. The open never blocks and
+    a path that is no regular file reads as no list, so a FIFO hangs nothing; inside a worktree
+    (`follow` False) a link is never followed either (al20 R10)."""
+    flags = os.O_RDONLY | os.O_NONBLOCK | (0 if follow else os.O_NOFOLLOW)
     try:
-        with open(path, "rb") as fh:
+        fd = os.open(path, flags)
+    except OSError:
+        return []
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                return []
             raw = fh.read(LIST_CAP)
     except OSError:
         return []
@@ -352,7 +484,7 @@ def gated(tree, repo, home, changed):
     the repo's list matches `rel`, a folder's list the path from that folder, and the user's
     list the absolute path. Written here; nothing is imported from another plugin."""
     fold = _folds(tree)
-    mine = _gate_lines(os.path.join(tree, ".claude", "edit-gates"))
+    mine = _gate_lines(os.path.join(tree, ".claude", "edit-gates"), follow=False)
     above = gate_lists(repo, home)
     user = user_lines(home)
     bad = []
@@ -473,16 +605,18 @@ def committed(tree):
     return sorted(os.fsdecode(p) for p in out.split(b"\0") if p) if rc == 0 else []
 
 
-def settle(w, *, state, label, run, key=None, home=None, commit_step=None, kind="implement"):
+def settle(w, *, state, label, run, key=None, home=None, commit_step=None, kind="implement",
+           lock=None):
     """After the shard (R10, R11): the record R12 names. A refused run commits nothing and
     leaves the worktree as it is; the shard's `state` stands but for `empty` and `leak`. A
     changed or ignored path holding a control character is `refused:kind`, and every path the
-    record names is `shown`. `kind`, the shard's type, is named in the commit's body (al19 M3)."""
+    record names is `shown`. `kind`, the shard's type, is named in the commit's body (al19 M3).
+    `lock`, the job's one, is held over the add and the commit (al20 R5)."""
     return _shown_rec(_settle(w, state=state, label=label, run=run, key=key, home=home,
-                              commit_step=commit_step, shard_type=kind))
+                              commit_step=commit_step, shard_type=kind, lock=lock))
 
 
-def _settle(w, *, state, label, run, key, home, commit_step, shard_type="implement"):
+def _settle(w, *, state, label, run, key, home, commit_step, shard_type="implement", lock=None):
     rec = dict(w, head=w.get("from_sha"), paths=[], ignored=[], commit="none", refused=[],
                state=state)
     tree = w["worktree"]
@@ -522,7 +656,8 @@ def _settle(w, *, state, label, run, key, home, commit_step, shard_type="impleme
         return rec
     message = ("%s: %s" % (w["branch"], label),
                "api lane %s, run %s, state %s" % (shard_type, run, state))
-    ok, err = (commit_step or commit_paths)(tree, sorted(changed), message)
+    with _held(lock):
+        ok, err = (commit_step or commit_paths)(tree, sorted(changed), message)
     if not ok:
         rec.update(commit="refused:git", error=err)
         return rec

@@ -205,9 +205,24 @@ def _mtime(path):
         return None
 
 
+def _own_name(roots, fid):
+    """The run folder's own name for `fid`: on a volume that folds case `W1` opens the folder
+    `w1`, whose records are keyed by `w1` (al20 review 2 B3). An exact name wins; else the one
+    entry that differs only by case; else `fid` as it is."""
+    try:
+        here = os.listdir(os.path.join(roots.state, FOLDER))
+    except OSError:
+        return fid
+    if fid in here:
+        return fid
+    same = [n for n in here if n.lower() == fid.lower()]
+    return same[0] if len(same) == 1 else fid
+
+
 def read(roots, fid):
     """{id, folder, start, end, child, log} of a run, or None where it has no folder. An end older
     than the start is an earlier run's and no end of this one (R1-F3)."""
+    fid = _own_name(roots, check(fid))
     path = folder(roots, fid)
     if not os.path.isdir(path):
         return None
@@ -355,19 +370,27 @@ def row(roots, run, alive):
             "shards_ok": ok, "shards_failed": failed,
             "shards_done": None if total is None else ok + failed, "shards_total": total}
     if st == "lost":
-        rec = _write_rec(roots, run["id"])
-        if rec is not None:
-            from apilane import write as _write
-            found = _write.lost(rec, home=roots.home)
-            if found:
-                out["write"] = found
+        from apilane import write as _write
+        found = [f for f in (_write.lost(rec, home=roots.home)
+                             for rec in _write_recs(roots, run["id"])) if f]
+        if found:   # al20 R6: the one record as it was, a list for several writers
+            out["write"] = found[0] if len(found) == 1 else found
     return out
 
 
-def _write_rec(roots, fid):
-    """The writing shard's run.json of a fan-out, or None for a read run."""
-    rec = _read(os.path.join(roots.state, "runs", fid + "-01", "run.json"))
-    return rec if isinstance(rec, dict) and rec.get("worktree") else None
+def _write_recs(roots, fid):
+    """Each writing shard's run.json of a fan-out, in shard order; none for a read run."""
+    out = []
+    try:
+        names = sorted(n for n in os.listdir(os.path.join(roots.state, "runs"))
+                       if n.startswith(fid + "-") and n[len(fid) + 1:].isdigit())
+    except OSError:
+        return out
+    for name in names:
+        rec = _read(os.path.join(roots.state, "runs", name, "run.json"))
+        if isinstance(rec, dict) and rec.get("worktree"):
+            out.append(rec)
+    return out
 
 
 def left(roots, home=None, alive=None):
@@ -423,12 +446,11 @@ def inspect(path):
 def _write_shards(roots, run):
     """[(label, type, write record)] of a run's writing shards: its end's, else its shard's
     run.json while the run has none."""
-    out = [(s.get("label"), s.get("type"), s["write"]) for s in (run["end"] or {}).get("shards") or []
+    out = [(s.get("label"), s.get("type"), dict(s["write"], state=s.get("state")))
+           for s in (run["end"] or {}).get("shards") or []
            if isinstance(s, dict) and isinstance(s.get("write"), dict)]
     if not out and not run["end"]:
-        rec = _write_rec(roots, run["id"])
-        if rec is not None:
-            out = [(rec.get("label"), rec.get("type"), rec)]
+        out = [(rec.get("label"), rec.get("type"), rec) for rec in _write_recs(roots, run["id"])]
     return out
 
 
@@ -436,7 +458,9 @@ def diff(roots, word, *, session, alive=None):
     """`fanout diff` (al19 D1): each writing shard of the run `word` names, else of this session's
     newest run that has one: its base and head, the files it changed, the `git diff --stat` lines,
     those of them to read before a check, and the gate's command. A shard whose `commit` is not
-    `ok` raises `diff.commit`."""
+    `ok` is listed with its commit, no files, `ready` false and no gate (al20 review 2 B2);
+    `diff.commit` is raised only where no shard of the run committed, so one writer's is as it
+    was."""
     from apilane import write as _write
     if word is not None:
         run = read(roots, check(word))
@@ -451,13 +475,20 @@ def diff(roots, word, *, session, alive=None):
     shards = _write_shards(roots, run)
     if not shards:
         raise RunError("diff.read", id=run["id"])
-    for label, _kind, w in shards:
-        if w.get("commit") != "ok":
-            raise RunError("diff.commit", id=run["id"], label=label or "-",
-                           commit=w.get("commit") or "none")
+    if not any(w.get("commit") == "ok" for _label, _kind, w in shards):
+        label, _kind, w = next(s for s in shards if s[2].get("commit") != "ok")
+        raise RunError("diff.commit", id=run["id"], label=label or "-",
+                       commit=w.get("commit") or "none")
     out = []
     for label, kind, w in shards:
         tree, base, head = w.get("worktree"), w.get("from_sha"), w.get("head")
+        state = w.get("state") if isinstance(w.get("state"), str) else "unknown"
+        if w.get("commit") != "ok":
+            out.append({"label": label, "type": kind, "worktree": tree, "branch": w.get("branch"),
+                        "base": base, "head": head, "files": [], "stat": [],
+                        "inspect_before_check": [], "state": state,
+                        "commit": w.get("commit") or "none", "ready": False, "gate": None})
+            continue
         where = tree if isinstance(tree, str) and os.path.isdir(tree) else w.get("repo")
         span = "%s..%s" % (base, head)
         if not isinstance(where, str) or not isinstance(base, str) or not isinstance(head, str):
@@ -470,11 +501,17 @@ def diff(roots, word, *, session, alive=None):
             raise RunError("diff.git", base=base, head=head, path=where,
                            why=_write._first(why or why2) or "exit %d" % (rc or rc2))
         files = [n for n in names.decode("utf-8", "replace").split("\0") if n]
+        # al20 R11: the lane's own list of the paths a check runs joins this one, and a shard
+        # that did not end ok is not offered to the gate
+        lanes = set(_write.check_paths(files, []))
+        ready = state == "ok"
         out.append({"label": label, "type": kind, "worktree": tree, "branch": w.get("branch"),
                     "base": base, "head": head, "files": files,
                     "stat": stat.decode("utf-8", "replace").splitlines(),
-                    "inspect_before_check": [f for f in files if inspect(f)],
-                    "gate": "agentik session gate run %s --check" % shlex.quote(tree)})
+                    "inspect_before_check": [f for f in files if inspect(f) or f in lanes],
+                    "state": state, "commit": w.get("commit"), "ready": ready,
+                    "gate": "agentik session gate run %s --check" % shlex.quote(tree)
+                    if ready else None})
     return run["id"], out
 
 
