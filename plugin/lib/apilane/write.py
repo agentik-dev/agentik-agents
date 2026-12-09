@@ -160,6 +160,7 @@ def _held_ids(roots):
 
 # The suffix `names` gives a shard of several, `-01` to `-99`, then `-100` on (al20 review 2 N4)
 HELPER_RE = re.compile(r"^(.+)-(0[1-9]|[1-9][0-9]+)\Z")
+TRIAL = "-trial"    # a job of several writers names its trial merge `<id>-trial` (al23 R3)
 
 
 def _fold(name):
@@ -181,6 +182,14 @@ def helper_clash(job, roots):
     if _fold(job.id) in held:
         return (" differs from job %s's only by case, and a volume that folds case names one "
                 "folder and one branch for both" % held[_fold(job.id)])
+    if _fold(job.id).endswith(TRIAL) and _fold(job.id[:-len(TRIAL)]) in held:
+        owner = held[_fold(job.id[:-len(TRIAL)])]      # al23 R8, the refuter's N12
+        return (" would name the trial branch %s%s of job %s, so an id may not end in %s where "
+                "another job's id is the rest" % (owner, TRIAL, owner, TRIAL))
+    if len(job.shards) > 1 and _fold(job.id + TRIAL) in held:
+        return (" would name its trial branch %s%s as the worktree and branch of job %s, so a job "
+                "of several writers may not be named so" % (job.id, TRIAL,
+                                                             held[_fold(job.id + TRIAL)]))
     m = HELPER_RE.match(job.id)
     if m and _fold(m.group(1)) in held:
         owner = held[_fold(m.group(1))]     # review 3 N2: the helper as that job spells it
