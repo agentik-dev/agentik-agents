@@ -2709,6 +2709,75 @@ def report(d):
     return "\n".join(L[:REPORT_MAX - 3] + L[-3:] if len(L) > REPORT_MAX else L) + "\n"
 
 
+# -- compare --------------------------------------------------------------------------------------
+
+SKIP = ("schema", "run", "env", "types", "verbs", "left", "reading", "interval", "unscored_why", "states")
+
+
+def report_obj(path):
+    """The `agentik.lane.validate/1` object of a report's file or of a JSON file (ruling 6)."""
+    name = os.path.basename(path)
+    text = read_text(os.path.abspath(path))
+    if text is None:
+        raise Refused("lane-validate: cannot read %s" % name)
+    try:
+        got = json.loads(text)
+    except ValueError:
+        blocks = re.findall(r"```json\n(.*?)\n```", text, re.S)
+        try:
+            got = json.loads(blocks[-1]) if blocks else None
+        except ValueError:
+            got = None
+    if not isinstance(got, dict) or got.get("schema") != SCHEMA:
+        raise Refused("lane-validate: %s holds no %s object" % (name, SCHEMA))
+    return got
+
+
+def figures(obj, path=""):
+    """{dotted name: ("num", v) or ("frac", k, n)} of every figure an object holds."""
+    out = {}
+    if isinstance(obj, dict):
+        k, n = num(obj.get("passes")), num(obj.get("runs"))
+        if k is not None and n:
+            out[(path + "." if path else "") + "pass"] = ("frac", int(k), int(n))
+        for key, v in sorted(obj.items()):
+            if key not in SKIP and not (key in ("passes", "runs") and n):
+                out.update(figures(v, (path + "." if path else "") + str(key)))
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            out.update(figures(v, "%s.%d" % (path, i)))
+    elif num(obj) is not None:
+        out[path] = ("num", obj)
+    elif isinstance(obj, str) and re.match(r"\d+/\d+\Z", obj) and int(obj.split("/")[1]):
+        out[path] = ("frac", int(obj.split("/")[0]), int(obj.split("/")[1]))
+    return out
+
+
+def compare(old_path, new_path):
+    old, new = figures(report_obj(old_path)), figures(report_obj(new_path))
+    L = ["# API lane validation compared: OLD %s, NEW %s" % (
+        report_obj(old_path).get("run") or "n/a", report_obj(new_path).get("run") or "n/a"), "",
+        "| figure | old | new | change | 90% intervals overlap |", "|---|---|---|---|---|"]
+
+    def show(f):
+        return "%d/%d" % f[1:] if f[0] == "frac" else "%g" % f[1]
+    for name in sorted(set(old) & set(new)):
+        a, b = old[name], new[name]
+        if a[0] == "frac" and b[0] == "frac":
+            ia, ib = wilson(a[1], a[2]), wilson(b[1], b[2])
+            change = "%+.0f pp" % ((b[1] / b[2] - a[1] / a[2]) * 100)
+            overlap = "yes" if ia[0] <= ib[1] and ib[0] <= ia[1] else "no"
+        elif a[0] == "num" and b[0] == "num":
+            change, overlap = "%+g" % round(b[1] - a[1], 6), "n/a"
+        else:
+            change, overlap = "n/a", "n/a"
+        L.append("| %s | %s | %s | %s | %s |" % (name, show(a), show(b), change, overlap))
+    for side, mine, other in (("OLD", old, new), ("NEW", new, old)):
+        L += ["", "## Only in %s" % side, ""]
+        L += ["- %s: %s" % (n, show(mine[n])) for n in sorted(set(mine) - set(other))] or ["- none"]
+    return "\n".join(L) + "\n"
+
+
 # -- the command line -----------------------------------------------------------------------------
 
 def make_dir(path, flag):
@@ -2746,16 +2815,20 @@ def take_lock(d):
 
 
 USAGE = ("usage: lane-validate preflight [--home-dir D] | run --budget-usd N --out DIR [--home-dir D] "
-         "[--only a1|a2|a3|a4|b|slices|check|opus|ops|all]... [--repeat K] [--opus-usd N] [--new-budget] | report DIR")
+         "[--only a1|a2|a3|a4|b|slices|check|opus|ops|all]... [--repeat K] [--opus-usd N] [--new-budget] | report DIR | compare OLD NEW")
 
 
 NEEDED = "lane-validate: --budget-usd is needed: the run's whole budget in dollars; it has no default"
 
 
 def parse(argv):
-    if not argv or argv[0] not in ("preflight", "run", "report"):
+    if not argv or argv[0] not in ("preflight", "run", "report", "compare"):
         raise Refused("lane-validate: " + USAGE)
     verb, args = argv[0], list(argv[1:])
+    if verb == "compare":
+        if len(args) != 2 or any(a.startswith("-") for a in args):
+            raise Refused("lane-validate: " + USAGE)
+        return {"verb": verb, "old": args[0], "new": args[1]}
     opts = {"verb": verb, "home": "~/lane-validate", "budget": None, "out": None, "only": [], "repeat": REPEAT,
             "new_budget": False, "opus": None}
     if verb == "report":
@@ -2846,6 +2919,9 @@ def main(argv, out=sys.stdout, err=sys.stderr):
     lock = None
     try:
         opts = parse(argv)
+        if opts["verb"] == "compare":
+            out.write(compare(opts["old"], opts["new"]))
+            return 0
         if opts["verb"] == "report":
             out.write(report(os.path.abspath(opts["out"])))
             return 0

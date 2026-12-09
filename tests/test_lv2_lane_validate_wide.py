@@ -399,5 +399,41 @@ class JudgedTest(Bench):
         self.assertEqual(self.summary(rep)["judged"]["out-of-scope"], 2)
 
 
+class CompareTest(Bench):
+    """Acceptance: `compare` on two objects, one with a figure the other lacks; a report's file reads
+    as its object."""
+
+    def test_compare(self):
+        old = {"schema": LV.SCHEMA, "budget_usd": 50, "phases": {"b": {"passes": 3, "runs": 10, "booked_usd": 1.5,
+                                                                      "interval": [0.1, 0.6]}},
+               "writing": {"b1": {"pass": "1/3"}}}
+        new = {"schema": LV.SCHEMA, "phases": {"b": {"passes": 9, "runs": 10, "booked_usd": 2.0}},
+               "writing": {"b1": {"pass": "3/3"}}, "check": {"b1": {"verified": "2/3"}}}
+        a, b = os.path.join(self.tmp, "old.md"), os.path.join(self.tmp, "new.json")
+        with open(a, "w") as fh:
+            fh.write("# API lane validation\n\n```json\n%s\n```\n" % json.dumps(old))
+        with open(b, "w") as fh:
+            json.dump(new, fh)
+        rc, out, err = self.lv("compare", a, b)
+        self.assertEqual(rc, 0, err)
+        rows = {l.split("|")[1].strip(): [c.strip() for c in l.split("|")[2:-1]] for l in out.splitlines()
+                if l.startswith("| ") and not l.startswith("| figure")}
+        self.assertEqual(rows["phases.b.pass"], ["3/10", "9/10", "+60 pp", "no"])
+        self.assertEqual(rows["writing.b1.pass"], ["1/3", "3/3", "+67 pp", "yes"])
+        self.assertEqual(rows["phases.b.booked_usd"], ["1.5", "2", "+0.5", "n/a"])
+        self.assertNotIn("phases.b.interval", out)
+        only_new = out.split("Only in NEW")[1]
+        only_old = out.split("Only in OLD")[1].split("Only in NEW")[0]
+        self.assertIn("check.b1.verified", only_new)
+        self.assertIn("budget_usd", only_old)
+        with open(a, "w") as fh:
+            fh.write("no object here\n")
+        rc, _out, err = self.lv("compare", a, b)
+        self.assertEqual(rc, 2)
+        self.assertIn("old.md", err)
+        rc, _out, err = self.lv("compare", a)
+        self.assertEqual(rc, 2)
+
+
 if __name__ == "__main__":
     unittest.main()
