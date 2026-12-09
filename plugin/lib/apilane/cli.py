@@ -436,10 +436,11 @@ def _ends(job, lane, plan, rounds, sec):
 def plan_json(job, roots, lane, parts, stdout, err, detach, resumed=None):
     """al26 R1: `fanout plan JOB --json` and `fanout JOB --dry-run --json`, one object: the plan,
     with `probes` and `bound`, and `refusals`, every refusal the run would make in the order it
-    meets them, each al24's error object (a missing key is `key.none`, last, and the plan's
-    `key`). Nothing is reserved, run or written. Exit 0 with no
-    refusal, else the first's (2)."""
-    from apilane import fanout as _fanout, job as _jobs, key as _key, messages, runs
+    meets them, each al24's error object (a missing key is `key.none`, and the plan's `key`; a
+    used id is `id.taken` or `id.used`, review 1 B1). Nothing is reserved, run or written. Exit 0
+    with no refusal, else the first's (2)."""
+    from apilane import fanout as _fanout, job as _jobs, key as _key, ledger as _ledger
+    from apilane import messages, runs
     refs = []
     try:
         plan = (parts.plan(job, lane=lane, roots=roots, refusals=refs)
@@ -468,10 +469,18 @@ def plan_json(job, roots, lane, parts, stdout, err, detach, resumed=None):
     except runs.RunError as e:
         if detach and e.code not in [getattr(r, "code", None) for r in refs]:
             refs.append(e)
-    # al26 build 2: the run refuses with no key, so the plan lists it, last; `key` stays
+    # al26 review 1 B1: a used id where the run meets it: a folder of that id at `runs.make`,
+    # before the key; the day's log's reservation at `ledger.reserve`, after it
+    taken = runs.used(roots, job.id, alive=getattr(parts, "alive", None))
+    if taken is not None:
+        refs.append(taken)
+    # al26 build 2: the run refuses with no key, so the plan lists it; `key` stays
     missing = _key.missing(roots)
     if missing:
         refs.append(_key.KeyStoreError("key.none", store=roots.store))
+    logged = None if taken is not None else _ledger.used(roots, job.id)
+    if logged is not None:
+        refs.append(logged)
     if plan is not None:
         plan = dict(plan, probes=_fanout.probes_on_file(roots, job, check), bound=bound,
                     key="missing" if missing else "present")

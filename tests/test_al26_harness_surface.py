@@ -5,6 +5,7 @@ nothing: the helpers are stand-ins, the homes are temp folders."""
 import io
 import json
 import os
+import shutil
 import sys
 import unittest
 from unittest import mock
@@ -16,6 +17,8 @@ import test_al21b_check_step as al21b  # noqa: E402
 from apilane import cli as CLI  # noqa: E402
 from apilane import fanout as F  # noqa: E402
 from apilane import job as J  # noqa: E402
+from apilane import key as K  # noqa: E402
+from apilane import ledger as L  # noqa: E402
 from apilane import messages  # noqa: E402
 from apilane import resume as RESUME  # noqa: E402
 
@@ -219,7 +222,126 @@ class PlanTest(World):
             os.chdir(cwd)
 
 
-# -- ruling 2: fanout example [TYPE] -------------------------------------------------------------
+class IdTest(World):
+    """Review 1 B1: the plan lists a used id as the run refuses it, where the run meets it: the
+    folder's `id.taken` at `runs.make` (after the check's proof and the bound, before the key), the
+    day's log's `id.used` at `ledger.reserve` (after the key)."""
+
+    def parts(self):
+        p = super().parts()
+
+        def boom(*a, **k):
+            raise AssertionError("a shard ran")
+
+        def run(job, **k):
+            return F.run(job, lane=k["lane"], roots=k["roots"], session="s", claude="/bin/false",
+                         run_shard=boom, wrap=lambda a, **kk: list(a), key=k["key"],
+                         ensure_probe=lambda c: {"ok": True, "restricted": None},
+                         started=lambda pid: "s", emit=k["emit"], mark=False,
+                         check_dirs=lambda d, home: [os.path.realpath(x) for x in d],
+                         check_probe=lambda roots, wrap: F.check_on_file(roots) or [])
+        p.run, p.find_claude, p.started = run, (lambda: "/bin/false"), (lambda pid: "s")
+
+        def key_load(roots):
+            if K.missing(roots):
+                raise K.KeyStoreError("key.none", store=roots.store)
+            return "k"
+        p.key_load = key_load
+        return p
+
+    wfile, tree = PlanTest.wfile, PlanTest.tree
+
+    def taken(self, fid="c1"):
+        RUNS.make(self.roots, fid)
+        RUNS.write(self.roots, fid, "start.json", {"id": fid, "pid": 999999, "pid_started": "s",
+                                                   "session": "x"})
+
+    def logged(self, fid="c1"):
+        L.reserve(self.roots, fanout=fid, budget_usd=0.1, max_day_usd=10.0, session="x", pid=1,
+                  pid_started="s")
+        shutil.rmtree(RUNS.folder(self.roots, fid), True)
+
+    def both(self, argv, lane=None, unproved=False):
+        """(the plan's codes, its exit, its refusals) and the code the run raises with --yes."""
+        with mock.patch.object(F, "check_on_file", return_value=["landlock"] if unproved else []):
+            before = self.tree()
+            rc, out, _err = self.fan("plan", *argv, "--json", lane=lane)
+            self.assertEqual(self.tree(), before, "the plan wrote")
+            obj = json.loads(out)
+            with self.assertRaises(Exception) as got:
+                self.fan(*argv, "--yes", lane=lane)
+        return [r["code"] for r in obj["refusals"]], rc, obj["refusals"], got.exception
+
+    def test_a_used_folder_is_id_taken_at_the_runs_place(self):
+        path = self.wfile()
+        self.taken()
+        codes, rc, refs, run = self.both([path])
+        self.assertEqual((codes, rc, run.code), (["id.taken"], 2, "id.taken"))
+        self.assertEqual(refs[0]["fields"], run.fields)
+        self.assertEqual(refs[0]["fields"], {"id": "c1", "path": RUNS.folder(self.roots, "c1")})
+        self.assertEqual(refs[0]["text"], messages.say("id.taken", **run.fields))
+        # after the check's proof, which the run judges first
+        codes, _rc, _r, run = self.both([path], unproved=True)
+        self.assertEqual((codes, run.code), (["check.unproved", "id.taken"], "check.unproved"))
+        # after the bound a detached run judges, before it makes the folder
+        long = self.file(dict(READER, id="c1", timeout_sec=90000), name="long.json")
+        codes, _rc, _r, run = self.both([long, "--detach"])
+        self.assertEqual((codes, run.code), (["job.long", "id.taken"], "job.long"))
+        codes, _rc, _r, run = self.both([self.file(al21b.obj({"commands": [al21b.sh("true")]}, shards=2, repo=self.repo,
+                                                 timeout_sec=90000), name="longw.json"), "--detach"])
+        self.assertEqual((codes, run.code), (["job.long.check", "id.taken"], "job.long.check"))
+        # before the key, which the run loads only in the folder it made
+        os.unlink(self.roots.store)
+        codes, _rc, _r, run = self.both([path])
+        self.assertEqual((codes, run.code), (["id.taken", "key.none"], "id.taken"))
+        # a folder that never started is no used id: the run removes it and goes on
+        os.unlink(RUNS.folder(self.roots, "c1") + "/start.json")
+        old = 1e9
+        os.utime(RUNS.folder(self.roots, "c1"), (old, old))
+        rc, out, _err = self.fan("plan", path, "--json")
+        self.assertEqual([r["code"] for r in json.loads(out)["refusals"]], ["key.none"])
+
+    def test_a_reservation_in_the_days_log_is_id_used_after_the_key(self):
+        path = self.wfile()
+        self.logged()
+        codes, rc, refs, run = self.both([path])
+        self.assertEqual((codes, rc, run.code), (["id.used"], 2, "id.used"))
+        self.assertIsInstance(run, L.LedgerError)
+        self.assertEqual(refs[0]["fields"], run.fields)
+        self.assertEqual(sorted(run.fields), ["day", "id"])
+        os.unlink(self.roots.store)
+        codes, _rc, _r, run = self.both([path])
+        self.assertEqual((codes, run.code), (["key.none", "id.used"], "key.none"))
+        # a folder of that id too: `runs.make` refuses it as the log's `id.used`, once
+        self.taken()
+        codes, _rc, _r, run = self.both([path])
+        self.assertEqual((codes, run.code), (["id.used", "key.none"], "id.used"))
+        self.assertIsInstance(run, RUNS.RunError)
+        # --dry-run --json is the plan (the clock pinned: `bound.ends_by` reads it)
+        with mock.patch.object(CLI.time, "time", return_value=1.8e9):
+            self.assertEqual(self.fan(path, "--dry-run", "--json"), self.fan("plan", path, "--json"))
+
+    def test_a_resume_plan_judges_the_new_id(self):
+        info = {"from": "c1", "first": "c1", "base": "a" * 40, "budget_usd": 1.0,
+                "spent_usd": 0.0, "kept": [], "notes": []}
+        self.taken("c1")
+        with mock.patch.object(RESUME, "plan", return_value=(dict(READER, id="c1-r2"), info)):
+            rc, out, _err = self.fan("resume", "c1", "--dry-run", "--json")
+            self.assertEqual((rc, json.loads(out)["refusals"]), (0, []))
+            self.taken("c1-r2")
+            rc, out, _err = self.fan("resume", "c1", "--dry-run", "--json")
+        refs = json.loads(out)["refusals"]
+        self.assertEqual((rc, [r["code"] for r in refs], refs[0]["fields"]["id"]),
+                         (2, ["id.taken"], "c1-r2"))
+
+    def test_the_plan_makes_no_folder(self):
+        state = os.path.join(self.roots.state, RUNS.FOLDER)
+        shutil.rmtree(state, True)
+        self.fan("plan", self.wfile(), "--json")
+        self.assertFalse(os.path.exists(state))
+
+
+# -- ruling 2: fanout example [TYPE]-------------------------------------------------------------
 
 class ExampleTest(unittest.TestCase):
     def main(self, *argv, roots=None):

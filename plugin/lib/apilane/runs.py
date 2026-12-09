@@ -150,6 +150,17 @@ def _taken(roots, fid):
     return RunError("id.taken", id=fid, path=folder(roots, fid))
 
 
+def used(roots, fid, *, alive=None, now=None):
+    """al26 review 1 B1: the refusal `make` would raise for this id, judged as it judges, with no
+    mkdir, no lock and no write (`fanout plan`); None where `make` would take the folder."""
+    if not os.path.lexists(folder(roots, fid)):
+        return None
+    run = read(roots, fid)
+    if run is None or state(run, _alive(alive), now) != "never":
+        return _taken(roots, fid)
+    return None
+
+
 def make(roots, fid, *, alive=None, now=None):
     """The run's folder, made by an exclusive mkdir under the lock; returns (path, inode). A folder
     already there is a used id, but for one that never started (R1-F4), which is removed first."""

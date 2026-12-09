@@ -190,6 +190,19 @@ def _prune(roots, lines, dt):
     return kept
 
 
+def used(roots, fanout):
+    """al26 review 1 B1: the `id.used` refusal `reserve` would raise, read with no lock and no
+    write (`fanout plan`); None where the log holds no reservation of this id or does not read."""
+    try:
+        lines = _read(roots)
+    except LedgerError:
+        return None
+    for x in lines:
+        if x["kind"] == "reserve" and x["fanout"] == fanout:
+            return LedgerError("id.used", id=fanout, day=x["day"])
+    return None
+
+
 def reserve(roots, *, fanout, budget_usd, max_day_usd, session, pid, pid_started,
             now=None, soft=1.0, warn=None, max_month_usd=None, asked_usd=None):
     """Under the lock: refuse `id.used` or `budget.day`, the day held at `soft` times
