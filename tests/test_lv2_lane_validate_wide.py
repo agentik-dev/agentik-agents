@@ -89,7 +89,7 @@ def refuse(code, **kw):
            for sh in shards):
         obj["rc"] = 1
     if SCEN.get("overlap") is not None and len(job["shards"]) > 1:
-        obj["overlap"] = {"files": SCEN["overlap"]}'''),
+        obj["overlap"] = {"files": [{"path": p, "flagged": True} for p in SCEN["overlap"]]}'''),     # the lane's shape
     (r'''    print(open(end).read().strip())
     sys.exit(0)''', r'''    got = json.load(open(end))
     print(json.dumps(got))
@@ -397,7 +397,8 @@ class CheckTest(Bench):
         self.assertRegex(out, r"\| b1 fix \| 1/1 \|")
         self.assertIn("check runs median", out)                 # note 1 b: al21b's rounds counts check runs
         self.assertNotIn("check rounds", out)
-        self.assertIn("tidepool/text.py: the lane's overlap report names it; the script's merge found no conflict", out)
+        self.assertIn("round 1: tidepool/text.py: the lane's overlap report names it; the script's merge found no conflict", out)
+        self.assertIn("- unverified, the lane's reason: b2 rounds", out)     # lv6: the report says why
         self.assertIn("check", self.summary(out))
         jobs = [json.load(open(os.path.join(self.out, "raw", f))) for f in os.listdir(os.path.join(self.out, "raw"))
                 if f.endswith(".job.json")]
