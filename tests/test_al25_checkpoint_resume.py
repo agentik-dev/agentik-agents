@@ -313,6 +313,18 @@ class ResumeTest(Resume):
         self.assertEqual(e.exception.fields["running"], "c1-r2")
         self.assertEqual(self.plan()[0]["id"], "c1-r3")     # ended, and -r2 is held
 
+    def test_a_lane_killed_outright_reads_lost_and_resumes_from_the_last_round(self):
+        """Ruling 10: no fanout.json, a start.json whose process is gone; with
+        test_a_job_killed_between_rounds_resumes_from_its_checkpoint and CheckpointTest's
+        test_a_kill_between_rounds_leaves_the_branch_at_round_one_and_says_so."""
+        self.first()
+        run = RUNS.read(self.roots, "c1")
+        self.assertEqual((run.get("end"), RUNS.state(run, dead)), (None, "lost"))
+        cp = self.run_json("c1-02")["checkpoint"]
+        self.assertEqual((cp["round"], cp["head"]), (1, self.sha("c1-02")))
+        new, _i = self.plan()
+        self.assertEqual(new["shards"][0]["from"], cp["head"])
+
     def test_an_ended_job_keeps_its_end_when_marked(self):
         self.first(ended=True)
         RES.mark(self.roots, "c1", "c1-r2")
@@ -358,6 +370,71 @@ class ResumeTest(Resume):
         with self.assertRaises(RUNS.RunError) as e:
             self.plan("c9")
         self.assertEqual(e.exception.code, "run.path")
+
+
+# -- ruling 10: a full disk, a lane killed outright ---------------------------------------------
+
+class DiskTest(World):
+    """Two writers; helper 1's turn writes `run.json` as `running`, then one of its records cannot
+    be written. The record writes are the turn's own (`run._write`) against a folder where a file
+    goes, as NICE n196 and n205 reproduced them; helper 2 goes on."""
+
+    def go(self, fault, check=None):
+        job = J.from_obj(obj(check, shards=2, repo=self.repo))
+
+        def run_shard(shard, **k):
+            n = k["number"]
+            run = "%s-%02d" % (k["fanout"], n)
+            run_dir = os.path.join(self.roots.state, "runs", run)
+            os.makedirs(run_dir, exist_ok=True)
+            al21b.RUN._write_json(os.path.join(run_dir, "run.json"),
+                                  {"id": run, "type": shard.type, "state": "running"})
+            put(k["write"]["worktree"], "f%d.txt" % n)
+            if n == 1:
+                fault(run_dir)
+            return al21b.al9b.ShardResult(shard.label, shard.type, "ok", 0.01, False, None,
+                                          None, "m")
+        return self.fan(job, run_shard=run_shard)
+
+    def check_helper_one(self, res):
+        states = [(r.state, r.reason) for r in res.shards]
+        self.assertEqual(states[0], ("failed", "error:OSError"))
+        self.assertEqual(states[1][0], "ok")
+        self.assertEqual(res.write[1]["commit"], "ok")
+        rec = self.run_json("c1-01")
+        self.assertNotEqual(rec.get("state"), "running", rec)
+        self.assertEqual(self.ledger_day(), round(res.spent_usd, 6))
+
+    def ledger_day(self):
+        from apilane import ledger
+        return round(ledger.day(self.roots)["sum_usd"], 6)
+
+    def test_a_folder_at_a_records_path_fails_that_helper_alone(self):
+        def fault(run_dir):
+            os.mkdir(os.path.join(run_dir, "stderr.txt"))
+            al21b.RUN._write(os.path.join(run_dir, "stderr.txt"), b"x")
+        self.check_helper_one(self.go(fault))
+
+    def test_a_folder_at_the_tmp_name_fails_it_and_run_json_still_ends(self):
+        def fault(run_dir):
+            path = os.path.join(run_dir, "run.json")
+            os.mkdir("%s.tmp.%d" % (path, os.getpid()))
+            al21b.RUN._write_json(path, {"state": "running", "id": "c1-01"})
+        self.check_helper_one(self.go(fault))
+
+    def test_a_fault_of_the_events_write_fails_it(self):
+        def fault(run_dir):
+            os.mkdir(os.path.join(run_dir, "events-1.jsonl"))
+            with open(os.path.join(run_dir, "events-1.jsonl"), "ab") as fh:
+                fh.write(b"{}\n")
+        self.check_helper_one(self.go(fault, {"commands": [sh("true")], "rounds": 1}))
+
+    def test_a_settle_that_cannot_run_leaves_the_day_counting_the_job_whole(self):
+        from apilane import ledger
+        with mock.patch.object(ledger, "settle", side_effect=OSError(28, "full")):
+            with self.assertRaises(OSError):
+                self.go(lambda run_dir: None)
+        self.assertEqual(self.ledger_day(), 3.0)
 
 
 # -- ruling 6: a resumed job's base, overlap and trial ------------------------------------------

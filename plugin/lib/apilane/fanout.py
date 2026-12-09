@@ -292,6 +292,15 @@ def writer_types(job):
     return out
 
 
+def _why(error):
+    """A raised turn's reason: `error:<its code>`, and `error:OSError` for any fault of the
+    system's, a full disk's included (al25 R10)."""
+    code = getattr(error, "code", None)
+    if code is None:
+        code = "OSError" if isinstance(error, OSError) else type(error).__name__
+    return "error:%s" % code
+
+
 def _state(raw, error):
     return "failed" if error is not None else (getattr(raw, "state", None) or "failed")
 
@@ -445,6 +454,31 @@ class _Run(object):
         except (OSError, ValueError):
             pass
 
+    def unrun(self, slot, error):
+        """al25 R10: a turn that raised (a full disk at one of its records, a fault of its events'
+        write) leaves no `run.json` reading `running`: it reads `failed`, reason `error:<type>`,
+        written by one rename through a name of its own, so a folder at the turn's `.tmp.<pid>`
+        name does not stop it. Where nothing can be written the record stays as it was."""
+        path = os.path.join(self.roots.state, "runs", slot.run, "run.json")
+        tmp = "%s.end.%d" % (path, os.getpid())
+        try:
+            with open(path) as fh:
+                rec = json.load(fh)
+            if not isinstance(rec, dict) or rec.get("state") != "running":
+                return
+            rec.update(state="failed", reason=_why(error), ended=ledger.stamp(ledger.utcnow()))
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, (json.dumps(rec, sort_keys=True) + "\n").encode())
+            finally:
+                os.close(fd)
+            os.replace(tmp, path)
+        except (OSError, ValueError):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
     def event(self, name, **fields):
         _progress.add(self.events, name, **fields)
 
@@ -529,7 +563,7 @@ class _Run(object):
         state = getattr(raw, "state", None) or "failed"
         reason = getattr(raw, "reason", None)
         if error is not None:
-            state, reason = "failed", "error:%s" % getattr(error, "code", type(error).__name__)
+            state, reason = "failed", _why(error)
         result = ShardResult(slot.shard.label, slot.shard.type, state, cost, estimated,
                              getattr(raw, "result_path", None), reason,
                              getattr(raw, "model", None) or slot.model)
@@ -765,6 +799,8 @@ class _Run(object):
         finally:
             if serve is not None:   # a call still running when the turn ended is ended
                 serve.close()
+        if error is not None:
+            self.unrun(slot, error)
         self.turn_end(slot, raw)
         with self.cond:
             stopped = slot.booked           # a stop booked it failed, as a single stop does
