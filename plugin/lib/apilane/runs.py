@@ -150,10 +150,16 @@ def _taken(roots, fid):
     return RunError("id.taken", id=fid, path=folder(roots, fid))
 
 
-def used(roots, fid, *, alive=None, now=None):
+def used(roots, fid, *, alive=None, now=None, detach=False):
     """al26 review 1 B1: the refusal `make` would raise for this id, judged as it judges, with no
-    mkdir, no lock and no write (`fanout plan`); None where `make` would take the folder."""
-    if not os.path.lexists(folder(roots, fid)):
+    mkdir, no lock and no write (`fanout plan`); None where `make` would take the folder. Review 2
+    B1: None too where the foreground run's `sweep` removes the folder before `make` (`_swept`);
+    under `--detach` no sweep runs first, so the folder stands."""
+    path = folder(roots, fid)
+    if not os.path.lexists(path):
+        return None
+    if not detach and _swept(path, "start.json", _alive(alive),
+                             time.time() if now is None else now):
         return None
     run = read(roots, fid)
     if run is None or state(run, _alive(alive), now) != "never":
@@ -824,6 +830,15 @@ def sweep(roots, *, alive=None, now=None):
         pass
 
 
+def _swept(path, name, alive, now):
+    """True where `_sweep` removes this run's folder: a directory, not a link, older than the week,
+    its record's (`name`) pid not alive. `used` asks the same (al26 review 2 B1)."""
+    if not os.path.isdir(path) or os.path.islink(path):
+        return False
+    rec = _read(os.path.join(path, name)) or {}
+    return _age(path, now) > WEEK and not alive(rec.get("pid"), rec.get("pid_started"))
+
+
 def _sweep(roots, alive, now):
     from apilane import report
     for kind, name in ((FOLDER, "start.json"), ("runs", "run.json")):
@@ -834,10 +849,7 @@ def _sweep(roots, alive, now):
             continue
         for n in names:
             path = os.path.join(base, n)
-            if n.startswith(".") or not os.path.isdir(path) or os.path.islink(path):
-                continue
-            rec = _read(os.path.join(path, name)) or {}
-            if _age(path, now) > WEEK and not alive(rec.get("pid"), rec.get("pid_started")):
+            if not n.startswith(".") and _swept(path, name, alive, now):
                 shutil.rmtree(path, True)
     base = os.path.join(roots.state, "live")
     try:

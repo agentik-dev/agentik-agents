@@ -316,6 +316,34 @@ class IdTest(World):
         rc, out, _err = self.fan("plan", path, "--json")
         self.assertEqual([r["code"] for r in json.loads(out)["refusals"]], ["key.none"])
 
+    def aged(self, days, fid="c1"):
+        old = __import__("time").time() - days * 86400
+        top = RUNS.folder(self.roots, fid)
+        for root, _dirs, files in os.walk(top):
+            for n in files:
+                os.utime(os.path.join(root, n), (old, old))
+        os.utime(top, (old, old))
+
+    def test_a_dead_folder_the_runs_sweep_removes_is_no_used_id(self):
+        """Review 2 B1: a dead folder over a week old is swept before `runs.make` in the
+        foreground run, so the plan lists nothing and the run starts; under `--detach` no sweep
+        runs, so `id.taken` stands in the plan and the run."""
+        path = self.wfile()
+        self.taken()
+        # a day old: the sweep keeps it, and both refuse it
+        self.aged(1)
+        for argv in ([path], [path, "--detach"]):
+            codes, rc, _refs, run = self.both(argv)
+            self.assertEqual((codes, rc, run.code), (["id.taken"], 2, "id.taken"), argv)
+        self.aged(8)
+        codes, rc, _refs, run = self.both([path, "--detach"])
+        self.assertEqual((codes, rc, run.code), (["id.taken"], 2, "id.taken"))
+        rc, out, _err = self.fan("plan", path, "--json")
+        self.assertEqual((rc, json.loads(out)["refusals"]), (0, []))
+        rc, _out, err = self.fan(path, "--yes")
+        self.assertIn("fan-out c1:", err)
+        self.assertNotIn("id.taken", err)
+
     def test_a_reservation_in_the_days_log_is_id_used_after_the_key(self):
         path = self.wfile()
         self.logged()

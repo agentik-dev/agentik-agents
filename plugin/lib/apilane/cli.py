@@ -469,8 +469,9 @@ def plan_json(job, roots, lane, parts, stdout, err, detach, resumed=None):
         if detach and e.code not in [getattr(r, "code", None) for r in refs]:
             refs.append(e)
     # al26 review 1 B1: a used id where the run meets it: a folder of that id at `runs.make`,
-    # before the key; the day's log's reservation at `ledger.reserve`, after it
-    taken = runs.used(roots, job.id, alive=getattr(parts, "alive", None))
+    # before the key; the day's log's reservation at `ledger.reserve`, after it. Review 2 B1: a
+    # folder the foreground run's sweep removes first is none; `--detach` makes it with no sweep
+    taken = runs.used(roots, job.id, alive=getattr(parts, "alive", None), detach=detach)
     if taken is not None:
         refs.append(taken)
     # al26 build 2: the run refuses with no key, so the plan lists it; `key` stays
