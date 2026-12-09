@@ -1623,9 +1623,14 @@ def write_of(obj, label):
     return w if isinstance(w, dict) else None
 
 
+# lv6: the check names the interpreter the scores run (bwrap_runner): a bare python3 is searched on the lane's PATH,
+# where a version manager's shim under the home comes first and cannot run inside the lane's sandbox (exit 127)
+CHECK_PY = "/usr/bin/python3" if os.access("/usr/bin/python3", os.X_OK) else "python3"
+
+
 def check_for(task):
     """The lane's check for a writing task: its visible tests, the landed shape (al21b)."""
-    return {"commands": [["python3", "-m", "unittest"] + list(task[4] or VISIBLE)]}
+    return {"commands": [[CHECK_PY, "-m", "unittest"] + list(task[4] or VISIBLE)]}
 
 
 def check_ready(pre):
@@ -1956,16 +1961,18 @@ def run_slices(run, key, rounds, name="c", check=None):
         run.batch(ph, entries, counts)
         wall = time.monotonic() - t0 if entries else None
         objs = run.objs(ph, todo)
-        heads, shard_sec, lane_says, verified = [], 0.0, None, {}
+        heads, shard_sec, lane_says, verified, whys = [], 0.0, None, {}, {}
         for label in labels:
             obj = objs.get(tag if several else label)
             if check:
-                verified[label.split("-")[0]] = verify_of(obj, label)[0]
+                verified[label.split("-")[0]], _n, whys[label.split("-")[0]] = verify_of(obj, label)
             said_ = get(obj, "overlap") if isinstance(get(obj, "overlap"), (dict, list)) else get(obj, "merge")
             for part in (said_ if isinstance(said_, list) else [said_]):
                 files = get(part, "files")
                 if isinstance(files, list):
-                    lane_says = sorted(set(lane_says or []) | {f for f in files if isinstance(f, str)})
+                    # lv6: the lane's `overlap.files` are objects (trial.overlap); one it flagged is one it names
+                    lane_says = sorted(set(lane_says or []) | {f["path"] for f in files if isinstance(f, dict)
+                                                               and f.get("flagged") and isinstance(f.get("path"), str)})
             w = write_of(obj, label) if obj else None
             if isinstance(w, dict) and w.get("commit") == "ok" and isinstance(w.get("head"), str):
                 heads.append((label, w["head"]))
@@ -1977,7 +1984,7 @@ def run_slices(run, key, rounds, name="c", check=None):
                  shard_sec=round(shard_sec, 1), launches=counts["launches"], waits=counts["waits"],
                  lane_overlap=lane_says)
         if check:
-            s["verified"] = verified
+            s["verified"], s["check_why"] = verified, whys
         ph.rec["items"].append(s)
         ph.save()
     if check and any(isinstance(j, dict) and j.get("refused") == "check.unproved" for j in ph.rec["jobs"]):
@@ -2507,9 +2514,13 @@ def check_lines(recs):
             na(i.get("round")), sum(1 for x in v.values() if x is True), len(v), na(i.get("landed")),
             na(i.get("conflicts")), ", ".join("%s %d/%d" % (k, h[0], h[1]) for k, h in sorted((i.get("hidden") or {}).items()))
             or "not scored"))
-    for i in ((recs.get("c") or {}).get("items") or []) + ((kc or {}).get("items") or []):
-        for line in overlap_lines(i):
-            L.append("- " + line)
+    whys = ["%s %s" % (i.get("task"), i["check_why"]) for i in (kb or {}).get("items") or [] if i.get("check_why")]
+    whys += ["%s %s" % kv for i in (kc or {}).get("items") or [] for kv in sorted((i.get("check_why") or {}).items()) if kv[1]]
+    if whys:
+        L.append("- unverified, the lane's reason: " + ", ".join(whys))
+    for name in ("c", "kc"):
+        for i in (recs.get(name) or {}).get("items") or []:
+            L += ["- phase %s, round %s: %s" % (name, na(i.get("round")), line) for line in overlap_lines(i)]
     return L
 
 
@@ -2612,7 +2623,7 @@ def preflight(home, budget=None):
             rec["several_writers"] = "yes" if rc == 0 else "no" if refusal(err) == "write.shape" else "n/a"
             # the landed shape of the key, an object (al21b): a string is refused as job.shape kind
             chk = {"budget_usd": FLOORS[w], "repo": repo, "from": "main",
-                   "check": {"commands": [["python3", "-m", "unittest"]]},
+                   "check": {"commands": [[CHECK_PY, "-m", "unittest"]]},
                    "shards": [{"label": "one", "type": w, "prompt": "Say ok."}]}
             rc, err = trial("check", chk)
             # al21b's check.unproved: the key is known, the probe's check pass owed or failed
@@ -2917,7 +2928,7 @@ def report(d):
     if recs.get("kb") or recs.get("kc"):
         summary["check"] = {t[0]: {k: frac([i for i in (recs.get("kb") or {}).get("items") or [] if i.get("task") == t[0]], k)
                                    for k in ("verified", "pass")} for t in TASKS}
-        summary["check"]["slices"] = [{k: i.get(k) for k in ("verified", "conflicts", "hidden", "lane_overlap")}
+        summary["check"]["slices"] = [{k: i.get(k) for k in ("verified", "check_why", "conflicts", "hidden", "lane_overlap")}
                                       for i in (recs.get("kc") or {}).get("items") or []]
     L += ["```json", json.dumps(summary, sort_keys=True, separators=(",", ":")), "```"]
     return "\n".join(L[:REPORT_MAX - 3] + L[-3:] if len(L) > REPORT_MAX else L) + "\n"
@@ -3236,7 +3247,7 @@ def main(argv, out=sys.stdout, err=sys.stderr):
                 elif p == "kb":
                     run_writing(run, key, 1, name="kb", check=True)
                 elif p == "kc":
-                    run_slices(run, key, 1, name="kc", check={"commands": [["python3", "-m", "unittest"] + list(VISIBLE)]})
+                    run_slices(run, key, 1, name="kc", check={"commands": [[CHECK_PY, "-m", "unittest"] + list(VISIBLE)]})
                 else:
                     run_reading(run, p, key)
         except CapStop as e:
