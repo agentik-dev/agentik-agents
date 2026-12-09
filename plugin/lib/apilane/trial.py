@@ -357,29 +357,62 @@ def _run(rec, tried, *, job, repo, from_sha, helpers, lock, home, key, ctx, chec
     for h in helpers:
         if halt():
             break
-        rec["untried"].remove(h["branch"])
-        with _held(lock):
-            rc, _o, err = _write.git(tree, *(MERGE + (h["branch"],)))
-        if rc == 0:
-            rec["merged"].append(h["branch"])
-            rec["head"] = _write.head(tree) or rec["head"]
-            continue
-        paths = _unmerged(tree)
-        with _held(lock):
-            _write.git(tree, "merge", "--abort")
-        c = {"branch": h["branch"], "paths": paths}
-        if not paths:
-            c["error"] = _write._fatal(err) or "git exit %d" % rc
-        rec["conflicts"].append(c)
+        try:
+            _merge_one(rec, tree, h["branch"], lock)
+        except Exception as e:      # review 2 B1: the branch is recorded before the raise goes on
+            _merge_raised(rec, tree, h["branch"], e)
+            raise
+        finally:
+            rec["untried"].remove(h["branch"])
     rec["head"] = _write.head(tree) or from_sha
     if halt():      # B4: a halt that cut the merges skipped the trial; one after them did not
-        rec["verify"] = _verify(("skipped:" if rec["untried"] else "") + halt())
+        reason = halt()
+        if rec["untried"]:
+            rec["skipped"] = reason     # review 2 note 1: as every other skip
+        rec["verify"] = _verify(("skipped:" if rec["untried"] else "") + reason)
     elif not rec["merged"]:
         rec["verify"] = _verify("conflict")
     elif not check:
         rec["verify"] = _verify("no-check")
     else:
         rec["verify"] = _checked(rec, tree, repo, home, key, ctx, check, run_dir, halt)
+
+
+def _merge_one(rec, tree, branch, lock):
+    """One branch merged and recorded in `merged`, or taken back and recorded in `conflicts`."""
+    from apilane import write as _write
+    with _held(lock):
+        rc, _o, err = _write.git(tree, *(MERGE + (branch,)))
+    if rc == 0:
+        rec["merged"].append(branch)
+        rec["head"] = _write.head(tree) or rec["head"]
+        return
+    paths = _unmerged(tree)
+    with _held(lock):
+        _write.git(tree, "merge", "--abort")
+    c = {"branch": branch, "paths": paths}
+    if not paths:
+        c["error"] = _write._fatal(err) or "git exit %d" % rc
+    rec["conflicts"].append(c)
+
+
+def _merge_raised(rec, tree, branch, e):
+    """Review 2 B1: a raise during a branch's merge, its read or its abort. A branch recorded
+    already stays as it is; one the trial's head now holds is `merged`, the head moved; any other
+    is a conflict that names the error. Never in both lists."""
+    from apilane import write as _write
+    if branch in rec["merged"] or any(c.get("branch") == branch for c in rec["conflicts"]):
+        return
+    why = "error:%s" % type(e).__name__
+    try:
+        rc = _write.git(tree, "merge-base", "--is-ancestor", branch, "HEAD")[0]
+        if rc == 0:
+            rec["merged"].append(branch)
+            rec["head"] = _write.head(tree) or rec["head"]
+            return
+    except Exception:   # noqa: BLE001 -- read as a conflict below
+        pass
+    rec["conflicts"].append({"branch": branch, "paths": [], "error": why})
 
 
 def _checked(rec, tree, repo, home, key, ctx, commands, run_dir, halt):

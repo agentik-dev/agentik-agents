@@ -454,9 +454,14 @@ def trial_lines(obj):
     import shlex
     merged, conflicts = t.get("merged") or [], t.get("conflicts") or []
     untried = t.get("untried") or []
-    if t.get("error"):      # al23 review 1 B2: the trial ended on a raise
-        out = ["trial: ended on an error (%s)" % control_text(str(t["error"]))]
-    elif t.get("skipped"):
+    of = len(merged) + len(conflicts) + len(untried)
+    not_tried = "; not tried: " + ", ".join(map(str, untried)) if untried else ""
+    if t.get("error"):      # al23 review 1 B2, review 2 notes 2 and 3: what it did, then the error
+        at = " at %s" % t["head"][:7] if t.get("head") else ""
+        out = ["trial: branch %s%s, merged %d of %d%s" % (t.get("branch"), at, len(merged), of,
+                                                         not_tried),
+               "trial: ended on an error: %s" % control_text(str(t["error"]).split(":", 1)[-1])]
+    elif t.get("skipped") and not merged and not conflicts:
         why = "skipped (%s)" % control_text(str(t["skipped"]))
         detail = t.get("keys") or t.get("taken") or t.get("error")
         if detail:
@@ -466,8 +471,7 @@ def trial_lines(obj):
         proof = proof_text(t).replace("edited, not verified", "not verified")
         out = ["trial: branch %s at %s, merged %d of %d; %s" % (
             t.get("branch"), (t.get("head") or "")[:7], len(merged),
-            len(merged) + len(conflicts) + len(untried), proof)
-            + ("; not tried: " + ", ".join(map(str, untried)) if untried else "")]
+            of, proof) + not_tried]
     for c in conflicts:
         out.append("trial conflict: %s: %s" % (c.get("branch"), ", ".join(c.get("paths") or [])
                                                or c.get("error") or "no path"))

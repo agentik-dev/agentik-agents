@@ -409,7 +409,7 @@ class PairingTest(Several):
 class TrialErrorTest(Several):
     """B2: a raise in the trial keeps what it made, and the lines name it."""
 
-    def raised(self, where):
+    def raised(self, where, by=None):
         from apilane import trial as T, write as Wm
         real_routed, real_git, seen = T.routed, Wm.git, {"routed": 0, "merge": 0}
 
@@ -422,41 +422,75 @@ class TrialErrorTest(Several):
         def git(path, *args):
             if "merge" in args and "--no-ff" in args:
                 seen["merge"] += 1
-                if where == "between" and seen["merge"] == 2:
+                if seen["merge"] == 2 and where == "between":
                     raise OSError("made-up")
+                if seen["merge"] == 2 and where == "past":
+                    real_git(path, *args)
+                    raise OSError("made-up")
+            if where == "abort" and "--abort" in args:
+                raise OSError("made-up")
             return real_git(path, *args)
+        by = by or {1: lambda t: edit(t, "n.txt", 2, "one"), 2: lambda t: edit(t, "n.txt", 9, "two")}
         with mock.patch.object(T, "routed", routed), mock.patch.object(Wm, "git", git):
-            _r, obj = self.run_job({1: lambda t: edit(t, "n.txt", 2, "one"),
-                                    2: lambda t: edit(t, "n.txt", 9, "two")})
-        return obj["trial"], M.trial_lines(obj)
+            _r, obj = self.run_job(by)
+        t = obj["trial"]
+        self.assertEqual(len(t["merged"]) + len(t["conflicts"]) + len(t["untried"]), len(by), t)
+        return t, M.trial_lines(obj)
 
     def test_a_raise_before_worktree_add(self):
         t, lines = self.raised("before")
         self.assertEqual((t["verify"]["why"], t["branch"]), ("error:OSError", "c1-trial"), t)
-        self.assertEqual(lines, ["trial: ended on an error (error:OSError)"])
+        self.assertEqual(lines, ["trial: branch c1-trial, merged 0 of 2; not tried: c1-01, c1-02",
+                                 "trial: ended on an error: OSError"])
         self.assertNotIn("c1-trial", self.branches())
 
     def run_lines(self, lines):
-        for line in lines[1:]:
-            argv = line.split(": ", 1)[1].split()
-            self.assertEqual(subprocess.run(argv, capture_output=True).returncode, 0, line)
+        for line in lines:
+            if line.startswith("trial left: "):
+                argv = line.split(": ", 1)[1].split()
+                self.assertEqual(subprocess.run(argv, capture_output=True).returncode, 0, line)
 
     def test_a_raise_after_worktree_add(self):
         t, lines = self.raised("after")
         self.assertEqual((t["verify"]["why"], t["worktree"], t["merged"]),
                          ("error:OSError", os.path.join(self.repo, ".claude", "worktrees",
                                                         "c1-trial"), []), t)
-        self.assertEqual(lines[0], "trial: ended on an error (error:OSError)")
-        self.assertEqual(len(lines), 3, lines)
+        self.assertEqual(lines[1], "trial: ended on an error: OSError")
+        self.assertEqual(len(lines), 4, lines)
         self.run_lines(lines)
         self.assertNotIn("c1-trial", self.branches())
 
+    def three(self, same=False):
+        return {1: lambda t: edit(t, "n.txt", 2, "one"),
+                2: lambda t: edit(t, "n.txt", 2 if same else 5, "two"),
+                3: lambda t: edit(t, "n.txt", 9, "three")}
+
     def test_a_raise_between_two_merges(self):
         t, lines = self.raised("between")
-        self.assertEqual((t["verify"]["why"], t["merged"]), ("error:OSError", ["c1-01"]), t)
+        self.assertEqual((t["verify"]["why"], t["merged"], t["untried"]),
+                         ("error:OSError", ["c1-01"], []), t)
+        self.assertEqual(t["conflicts"], [{"branch": "c1-02", "paths": [], "error": "error:OSError"}])
         self.assertEqual(self.git("rev-parse", "c1-trial"), t["head"])
-        self.assertEqual(len(lines), 3, lines)
+        self.assertEqual(lines[0], "trial: branch c1-trial at %s, merged 1 of 2" % t["head"][:7])
+        self.assertEqual(len(lines), 5, lines)
         self.run_lines(lines)
+
+    def test_review_2_a_raise_before_merge_2_of_3(self):
+        t, lines = self.raised("between", self.three())
+        self.assertEqual((t["merged"], [c["branch"] for c in t["conflicts"]], t["untried"]),
+                         (["c1-01"], ["c1-02"], ["c1-03"]), t)
+        self.assertIn("merged 1 of 3; not tried: c1-03", lines[0])
+
+    def test_review_2_a_raise_after_merge_2_of_3(self):
+        t, _l = self.raised("past", self.three())
+        self.assertEqual((t["merged"], t["conflicts"], t["untried"]),
+                         (["c1-01", "c1-02"], [], ["c1-03"]), t)
+        self.assertEqual(self.git("rev-parse", "c1-trial"), t["head"])
+
+    def test_review_2_a_raise_in_merge_abort_of_3(self):
+        t, _l = self.raised("abort", self.three(same=True))
+        self.assertEqual((t["merged"], [c["branch"] for c in t["conflicts"]], t["untried"]),
+                         (["c1-01"], ["c1-02"], ["c1-03"]), t)
 
 
 class StaleTest(Several):
@@ -496,6 +530,7 @@ class HaltTest(Several):
         t = obj["trial"]
         self.assertEqual((t["merged"], t["untried"], t["verify"]["why"]),
                          (["c1-01"], ["c1-02", "c1-03"], "skipped:bound"), t)
+        self.assertEqual(t["skipped"], "bound")     # review 2 note 1
         self.assertIn("merged 1 of 3", M.trial_lines(obj)[0])
         self.assertIn("not tried: c1-02, c1-03", M.trial_lines(obj)[0])
 
