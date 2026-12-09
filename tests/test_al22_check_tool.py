@@ -438,6 +438,42 @@ class LaneTest(Tool):
                     pass
         self.assertLess(sec, own, text)
 
+    def made_by_check(self, calls):
+        """The records with the tool and with none of a turn that writes `ok.txt` and calls the
+        tool `calls` times, the check making a link (review 2 B3); and the calls' answers."""
+        answers = []
+
+        def script(h, n, turn):
+            if turn > 1:
+                return
+            put(h.tree, "ok.txt")
+            if "tick" in h.k:
+                for _ in range(calls):
+                    answers.append(h.ask([0])["text"])
+        out = []
+        for rec, job in ((TOOLREC, "c1"), (NOTOOL, "c2")):
+            ws, res = self.tool({"commands": [sh("ln -sf /etc/hosts made-link")], "rounds": 1},
+                                script, rec=rec, id=job)
+            v = dict(ws[0]["verify"])
+            v.pop("tool_calls", None)
+            out.append((ws[0]["commit"], ws[0]["paths"], v["rounds"], v.get("why"),
+                        [c.get("exit") for c in v["commands"]],
+                        [l.split(": ", 1)[1] for l in self.log(job)]))
+        return out, answers
+
+    def test_a_path_a_call_made_is_the_checks_and_the_record_is_as_with_no_tool(self):
+        (tool, none), answers = self.made_by_check(1)
+        self.assertEqual(tool, none)
+        self.assertEqual(tool[:4], ("refused:kind", ["ok.txt"], 1, "check-wrote:kind"), tool)
+        self.assertIn("Every command passed", answers[0])
+
+    def test_a_later_call_that_meets_the_checks_path_says_the_check_made_it(self):
+        (tool, none), answers = self.made_by_check(3)
+        self.assertEqual(tool, none)
+        for a in answers[1:]:
+            self.assertIn("made-link", a)
+            self.assertIn("the check's own commands made", a)
+
     def test_a_tool_that_cannot_be_set_up_gives_the_prompt_with_no_tool(self):
         from apilane import verify as V
         with mock.patch.object(V, "tool_turn", lambda serve: {}):

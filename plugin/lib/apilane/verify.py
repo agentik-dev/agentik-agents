@@ -214,11 +214,14 @@ def _steps(ctx, slot, state, box):
            "keep": None, "head": None}
     box["end"] = end
 
-    def settle(st, label=None):
-        # review 2 B2: each commit is made onto the lane's last one, the first onto `from_sha`
+    def settle(st, label=None, own=False):
+        # review 2 B2: each commit is made onto the lane's last one, the first onto `from_sha`;
+        # al22 review 2 B3: the helper's own settle leaves out what the tool's calls made
+        made = getattr(slot, "check_made", None) if own else None
+        extra = {"skip": frozenset(made)} if made else {}
         rec = ctx.settle(w, state=st, label=label or slot.shard.label, run=slot.run, key=ctx.key,
                          home=ctx.roots.home, kind=slot.shard.type, lock=ctx.lock, split=True,
-                         expect=end["head"])
+                         expect=end["head"], **extra)
         if rec.get("commit") == "ok":
             end["head"] = rec.get("head")
         if rec.get("commit") != "ok" and rec.get("commit") != "refused:git":
@@ -283,7 +286,7 @@ def _steps(ctx, slot, state, box):
     def stopped():
         return ctx.stop.is_set()
 
-    rec = settle(state)
+    rec = settle(state, own=True)
     if slot.turn is None or stopped():
         return done(rec, "stopped", final=state)
     if rec.get("commit", "").startswith("refused:") and rec["commit"] != "refused:git":
@@ -556,7 +559,7 @@ def _tool_work(ctx, slot, serve, idx, stop, n, deadline=None):
     (al22 R4, R5; review 1 B1, B2). `(text, error)`, or None where the call was ended, which is
     never answered."""
     import time
-    from apilane import checktool
+    from apilane import checktool, write as _write
     deadline = deadline if deadline is not None else time.monotonic() + checktool.LIMIT_SEC
     got = _place(ctx, stop, deadline)
     if got is None:
@@ -576,6 +579,13 @@ def _tool_work(ctx, slot, serve, idx, stop, n, deadline=None):
             return ("refused: leak: a changed file holds the lane's key; nothing ran", True)
         if commit == "refused:git" and rec.get("error") != SCREEN_ONLY:
             return ("refused: git: %s; nothing ran" % (rec.get("error") or "git failed"), True)
+        refused = set(rec.get("refused") or [])
+        made = {_write.shown(p) for p in getattr(slot, "check_made", ())}
+        if commit.startswith("refused:") and commit != "refused:git" and refused and \
+                refused <= made:    # al22 review 2 B3: the check's path, not the turn's
+            return ("refused: screen: %s: %s: the check's own commands made it in an earlier "
+                    "call, not your turn; nothing ran" % (commit.split(":", 1)[1],
+                                                          ", ".join(sorted(refused))), True)
         if commit.startswith("refused:") and commit != "refused:git":
             return ("refused: screen: %s: %s; nothing ran" % (
                 commit.split(":", 1)[1], ", ".join(rec.get("refused") or []) or "no path named"),
@@ -583,26 +593,54 @@ def _tool_work(ctx, slot, serve, idx, stop, n, deadline=None):
         cmds = [list(slot.cmds[i]) for i in idx]
         run_dir = os.path.realpath(os.path.join(ctx.roots.state, "runs", slot.run))
         results, code, short = [], None, False
-        for argv in cmds:
-            left = deadline - _kept_sec() - time.monotonic()
-            if left < 1:
-                short = True
-                break
-            by_time = left < serve.cap_sec     # review 2 B1: the wall is what is left
-            got, code = _check_once(ctx, slot, [argv], w["worktree"], run_dir,
-                                    _round(slot, run_dir), stop=stop,
-                                    wall_sec=max(1, int(min(serve.cap_sec, left))))
-            results += got
-            if stop.is_set():
-                return None
-            r = got[-1] if got else {}
-            if code is None and by_time and r.get("cut") == "wall":
-                short = True
-            if code is not None or r.get("cut") or r.get("refused") or r.get("exit") != 0:
-                break
+        pre = _made_listing(w["worktree"])
+        try:
+            got = _tool_cmds(ctx, slot, serve, cmds, w, run_dir, deadline, stop, results)
+        finally:
+            post = _made_listing(w["worktree"]) if pre is not None else None
+            if post is not None:     # al22 review 2 B3: kept for the turn's after-turn step
+                slot.check_made = set(getattr(slot, "check_made", ())) | (post - pre)
+        if got is None:
+            return None
+        code, short = got
         return tool_text(idx, cmds, results, code, ctx.key, short=short)
     finally:
         _release(ctx)
+
+
+def _made_listing(tree):
+    """The set of paths `write.listing` names, changed and ignored; None where git cannot say."""
+    from apilane import write as _write
+    try:
+        changed, ignored, _d = _write.listing(tree)
+    except _write.WriteError:
+        return None
+    return set(changed) | set(ignored)
+
+
+def _tool_cmds(ctx, slot, serve, cmds, w, run_dir, deadline, stop, results):
+    """The commands of one call, in order, into `results`: (the lane's refusal code or None,
+    whether the call's time ran out), or None where the call was ended."""
+    import time
+    code, short = None, False
+    for argv in cmds:
+        left = deadline - _kept_sec() - time.monotonic()
+        if left < 1:
+            short = True
+            break
+        by_time = left < serve.cap_sec     # review 2 B1: the wall is what is left
+        got, code = _check_once(ctx, slot, [argv], w["worktree"], run_dir,
+                                _round(slot, run_dir), stop=stop,
+                                wall_sec=max(1, int(min(serve.cap_sec, left))))
+        results += got
+        if stop.is_set():
+            return None
+        r = got[-1] if got else {}
+        if code is None and by_time and r.get("cut") == "wall":
+            short = True
+        if code is not None or r.get("cut") or r.get("refused") or r.get("exit") != 0:
+            break
+    return code, short
 
 
 def tool_text(idx, cmds, results, code, key=None, short=False):
