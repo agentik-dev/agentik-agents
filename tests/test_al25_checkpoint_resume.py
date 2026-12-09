@@ -966,6 +966,18 @@ if not base:
         base = f.read().strip()
 folder = os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "projects", os.getcwd().replace("/", "-"))
 sid = val("--resume")
+if sid is not None and os.path.exists(os.path.join(here, "cut")):
+    with open(os.path.join(here, "cut")) as f:
+        how = f.read().strip()
+    with open("half.txt", "w") as f:
+        f.write("half\n")
+    if how == "exit1":
+        sys.exit(1)
+    out({"type": "system", "subtype": "init", "session_id": sid})
+    if how == "wall":
+        import time
+        time.sleep(30)
+    sys.exit(0)
 if sid is not None:
     path = os.path.join(folder, sid + ".jsonl")
     if os.path.exists(os.path.join(here, "gone")) or not os.path.isfile(path):
@@ -1133,7 +1145,7 @@ class MendResumeTest(World):
         self.bin = resumer(top)
         put(self.bin, "writes")
 
-    def go(self, rec, gone=False, check=True):
+    def go(self, rec, gone=False, check=True, **kw):
         if gone:
             put(self.bin, "gone")
         self.stub = stubapi.Stub(reads=[])
@@ -1141,7 +1153,7 @@ class MendResumeTest(World):
         self.addCleanup(self.stub.stop)
         with open(os.path.join(self.bin, "url"), "w") as fh:
             fh.write(url)
-        job = self.cjob({"commands": [sh(FAIL_ONCE)]} if check else None)
+        job = self.cjob({"commands": [sh(FAIL_ONCE)]} if check else None, **kw)
         os.makedirs(os.path.join(self.roots.state, RUNS.FOLDER, job.id), 0o700)   # its events
         self.events = []
         res = F.run(job, lane=self.lane(), roots=self.roots, session="sess-1",
@@ -1206,6 +1218,66 @@ class MendResumeTest(World):
         self.assertEqual(turns, [("turn.start", 1, None), ("turn.end", 1, None),
                                  ("turn.start", 2, True), ("turn.end", 2, None),
                                  ("turn.start", 2, None), ("turn.end", 2, None)])
+
+    # review 2 B1: a resumed turn that reads no result line, or is cut at its timeout, is booked
+    # at its whole grant; where nothing is left the round ends as main's does for that turn
+
+    def cut(self, how, floor=1.0):
+        with open(os.path.join(self.bin, "cut"), "w") as fh:
+            fh.write(how)
+        with mock.patch.dict(T.FLOORS, {"implement": floor}):
+            return self.go(RESUME_REC, **({"timeout_sec": 3} if how == "wall" else {}))
+
+    def booked_whole(self, how, state):
+        w, v, res = self.cut(how)
+        first, second = argvs(self.bin)                 # two turns, no fresh one
+        self.assertIn("--resume", second)
+        self.assertNotIn("--resume", first)
+        self.assertEqual((v["proof"], v["why"], v["resumed"]),
+                         ("unverified", "state:%s" % state, 1), v)
+        self.assertFalse(v.get("fresh"), v)
+        rj = self.run_json()
+        self.assertEqual(rj["state"], state, rj)
+        self.assertAlmostEqual(rj["grant_usd"], 3.0)
+        self.assertAlmostEqual(rj["cost_usd"], rj["grant_usd"])
+        self.assertAlmostEqual(res.spent_usd, 3.0)
+        subject, *names = [x for x in self.git(
+            "show", "--name-only", "--format=%s", "c1").split("\n") if x]
+        self.assertIn("round 2", subject)
+        self.assertIn("half.txt", names)
+        self.assertEqual(self.git("-C", w["worktree"], "status", "--short").strip(), "")
+        from apilane import ledger
+        settles = [x["spent_usd"] for x in ledger._read(self.roots)
+                   if x["kind"] == "settle" and x["fanout"] == "c1"]
+        self.assertEqual(settles, [3.0])
+        with open(os.path.join(self.roots.state, "fanouts", "c1", "events.jsonl")) as fh:
+            ev = [json.loads(x) for x in fh if x.strip()]
+        self.assertEqual([(e.get("round"), e.get("resume")) for e in ev
+                          if e["event"] == "turn.start"], [(1, None), (2, True)])
+
+    def test_a_resumed_turn_that_exits_1_with_nothing_on_stdout_ends_its_round(self):
+        self.booked_whole("exit1", "failed")
+
+    def test_a_resumed_turn_with_no_result_line_commits_its_file_and_ends_failed(self):
+        self.booked_whole("noresult", "failed")
+
+    def test_a_resumed_turn_cut_at_its_timeout_commits_its_file_and_ends_timeout(self):
+        self.booked_whole("wall", "timeout")
+
+    def test_at_a_floor_a_resume_that_finds_no_session_still_runs_fresh(self):
+        with mock.patch.dict(T.FLOORS, {"implement": 1.0}):
+            w, v, res = self.go(RESUME_REC, gone=True)
+        self.assertEqual((v["proof"], v["rounds"], v["resumed"], v["fresh"]),
+                         ("verified", 2, 1, [2]), w)
+        self.assertEqual(len(argvs(self.bin)), 3)
+        self.assertAlmostEqual(res.spent_usd, 0.02)
+
+    def test_at_floor_0_a_turn_booked_whole_starts_no_fresh_turn_at_a_ceiling_of_0(self):
+        _w, v, res = self.cut("noresult", floor=0.0)
+        self.assertEqual(len(argvs(self.bin)), 2)
+        self.assertFalse(v.get("fresh"), v)
+        self.assertLessEqual(round(res.spent_usd, 6), 3.0)
+        self.assertLessEqual(round(self.run_json()["cost_usd"], 6), 3.0)
 
     def test_with_the_check_false_every_turn_is_mains_byte_for_byte(self):
         w, v, _res = self.go(FRESH_REC)

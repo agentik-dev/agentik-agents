@@ -448,17 +448,14 @@ def _steps(ctx, slot, state, box):
         est = est or e2
         if sid:
             end["resumed"] += 1
-            if getattr(raw2, "resumed", None) is not True:
-                # it did not start, or read no result line of a turn that did: once more, fresh,
-                # in the same round, with the whole prompt
+            left = float(slot.grant) - spent
+            if (getattr(raw2, "resumed", None) is not True and left > 0
+                    and left >= floor * FLOOR_PART and not stopped()):
+                # it did not start (a resume that finds no session, cost 0): once more, fresh,
+                # in the same round, with the whole prompt. Review 2 B1: a resumed turn booked
+                # at its whole grant (no result line, or cut at its timeout) leaves nothing for
+                # one; it is the round's turn, settled and committed as main's mend turn is
                 end["fresh"].append(end["turns"])
-                left = float(slot.grant) - spent
-                if left < floor * FLOOR_PART:
-                    end["raw"] = raw2
-                    return done(crec, "budget")
-                if stopped():
-                    end["raw"] = raw2
-                    return done(crec, "stopped")
                 raw2, c2, e2 = turn(prompt, left)
                 spent += c2
                 est = est or e2
