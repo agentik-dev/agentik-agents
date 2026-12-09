@@ -428,5 +428,82 @@ class JsonTest(Job):
         self.assertEqual(len(h["next"]), 3)
 
 
+# -- ruling 4: the probe's two passes read the stream ------------------------------------------
+import test_al9a_wall as al9a  # noqa: E402
+al2w = al9a.al2     # the al2 module whose `ProbeCase.cli` al9a's cases call
+from apilane import argv as ARGV  # noqa: E402
+
+RESULT_LINE = 'print(json.dumps({"type": "result", "result": "done", "terminal_reason": "completed"}))'
+STREAMED = ('print(json.dumps({"type": "system", "subtype": "init"}))\nprint("not json {")\n'
+            + RESULT_LINE)
+
+
+class ProbeTest(al2w.ProbeCase):
+    """The probe's reader's pass under the real wall, its CLI a stand-in that prints a stream."""
+
+    def test_the_lanes_argv_asks_for_the_stream(self):
+        a = ARGV.build(al1.pytypes.SimpleNamespace(label="p", type="explore", prompt="x"),
+                       claude="/x/claude", dirs=["/tmp"], ceiling_usd=0.05, run_dir="/r")
+        i = a.index("--output-format")
+        self.assertEqual(a[i:i + 3], ["--output-format", "stream-json", "--verbose"])
+
+    def test_the_readers_pass_reads_a_stream_and_records_its_format(self):
+        with mock.patch.object(al2w, "FAKE_CLI", al2w.FAKE_CLI.replace(RESULT_LINE, STREAMED)):
+            rec = self.run_probe("good")
+        self.assertEqual((rec["ok"], rec["format"]), (True, "stream-json"), rec)
+        self.assertEqual(self.checks(rec)["stream"], True)
+        self.assertEqual(rec["checks"][-1]["detail"], "the result line carries terminal_reason")
+
+    def test_a_stream_the_lane_cannot_read_fails_the_readers_pass(self):
+        for text in ('print(json.dumps({"type": "result", "result": "done"}))',
+                     'print("not json at all")'):
+            with mock.patch.object(al2w, "FAKE_CLI", al2w.FAKE_CLI.replace(RESULT_LINE, text)):
+                rec = self.run_probe("good")
+            self.assertEqual((rec["ok"], self.checks(rec)["stream"]), (False, False), text)
+
+    def test_a_json_format_record_is_owed_and_api_status_says_so(self):
+        P = self.probe
+        w = {"version": al2w.VERSION, "ok": True, "type": "implement", "tools": ["Edit", "Read"],
+             "checks": [{"name": n, "ok": True} for n in P.WRITER_CHECKS]}
+        rec = {"schema": P.SCHEMA, "cli_version": al2w.VERSION, "ok": True, "restricted": True,
+               "checks": [{"name": n, "ok": True} for n in P.CHECKS], "writer": w}
+        os.makedirs(self.roots.state, exist_ok=True)
+        with open(os.path.join(self.roots.state, "probe.json"), "w") as fh:
+            json.dump(rec, fh)
+        self.assertFalse(P.passed(self.roots, al2w.VERSION))
+        self.assertIsNone(P.writer_verdict(rec, al2w.VERSION))
+        self.assertTrue(P.passed(self.roots, al2w.VERSION) is False and P._passes(
+            dict(rec, format="stream-json"), al2w.VERSION))
+        lane = al1.pytypes.SimpleNamespace(
+            enabled=True, max_fanout_usd=2.0, max_day_usd=10.0, console_limit_usd=None,
+            proxy=None, ca_file=None, write_repos=())
+        parts = al1.pytypes.SimpleNamespace(key_present=lambda r: True, probe_read=lambda r: rec,
+                                            day=lambda r: {"sum_usd": 0.0},
+                                            alive=lambda pid: False)
+        with mock.patch.object(CLI, "old_forward", lambda path=None: None):
+            out = CLI.status(self.roots, lane, parts)
+        self.assertIn("probe:     owed again: the record at CLI %s is of the json format"
+                      % al2w.VERSION, out)
+        self.assertIn(al2w.M.say("step.probe") if hasattr(al2w, "M") else
+                      "agentik agents api probe", out)
+
+
+class WriterProbeTest(al9a.WriterCase):
+    """The probe's writer's pass under the real wall, its CLI a stand-in that prints a stream."""
+
+    def test_the_writers_pass_reads_a_stream_and_records_its_format(self):
+        with mock.patch.object(al9a, "FAKE_WRITER", al9a.FAKE_WRITER.replace(RESULT_LINE, STREAMED)):
+            rec = self.run_writer("good")
+        w = rec["writer"]
+        self.assertEqual((w["ok"], w["format"], self.wchecks(rec)["stream"]["ok"]),
+                         (True, "stream-json", True), w)
+
+    def test_a_stream_the_lane_cannot_read_fails_the_writers_pass(self):
+        with mock.patch.object(al9a, "FAKE_WRITER",
+                               al9a.FAKE_WRITER.replace(RESULT_LINE, 'print("not json")')):
+            rec = self.run_writer("good")
+        self.assertEqual((rec["writer"]["ok"], self.wchecks(rec)["stream"]["ok"]), (False, False))
+
+
 if __name__ == "__main__":
     unittest.main()

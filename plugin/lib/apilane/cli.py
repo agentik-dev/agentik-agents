@@ -1027,7 +1027,10 @@ def status(roots, lane, parts, *, as_json=False):
     gated, gates = _gated(roots)
     running = len(report.rows(roots, alive=parts.alive))
     live = _live(roots)
-    probe_ok = bool(probe and probe.get("ok"))
+    from apilane import probe as _probe
+    # al24 R4: a record of a pass made in another output format than the lane reads is owed
+    old_format = bool(probe and probe.get("ok") and probe.get("format") != _probe.FORMAT)
+    probe_ok = bool(probe and probe.get("ok")) and not old_format
     steps = []
     if lane.console_limit_usd is None:
         steps.append(messages.say("step.limit", config=roots.config))
@@ -1061,6 +1064,10 @@ def status(roots, lane, parts, *, as_json=False):
             "key:       " + ("set" if key else "not set")]
     if probe_ok:
         out.append("probe:     ok at CLI %s" % probe.get("cli_version"))
+    elif old_format:
+        out.append("probe:     owed again: the record at CLI %s is of the %s format, the lane "
+                   "reads %s; owed: agentik agents api probe" % (
+                       probe.get("cli_version"), probe.get("format") or "json", _probe.FORMAT))
     elif probe:
         out.append("probe:     failed at CLI %s; owed: agentik agents api probe" % probe.get("cli_version"))
     else:
