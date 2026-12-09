@@ -488,6 +488,52 @@ class ProbeTest(al2w.ProbeCase):
                       "agentik agents api probe", out)
 
 
+class PromptLineTest(unittest.TestCase):
+    """al24 R5: the session's prompt line and the status tool's rows, one a helper, a writer's
+    with its phase; a reader's as main's."""
+
+    def setUp(self):
+        import tempfile
+        import shutil
+        self.root = os.path.realpath(tempfile.mkdtemp(prefix="al24-line-"))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.roots = al1.pytypes.SimpleNamespace(home=self.root,
+                                                 state=os.path.join(self.root, "state"))
+        live = os.path.join(self.roots.state, "live", "sess-1")
+        os.makedirs(live)
+        shards = []
+        for n, (kind, phase, branch) in enumerate((("implement", "check", "f1-01"),
+                                                   ("implement", "turn", "f1-02"),
+                                                   ("explore", "turn", None)), start=1):
+            run = "f1-%02d" % n
+            os.makedirs(os.path.join(self.roots.state, "runs", run))
+            RUN._write_json(os.path.join(self.roots.state, "runs", run, "run.json"),
+                            {"id": run, "type": kind, "pid": 4242, "label": "s%d" % n,
+                             "started": "2026-12-08T00:00:00Z"})
+            shards.append({"run": run, "type": kind, "label": "s%d" % n, "phase": phase,
+                           "branch": branch, "turns": 3, "cost_usd": 0.02, "last": "Edit a.py",
+                           "changed": "2026-12-08T00:01:00Z"})
+        RUN._write_json(os.path.join(live, "f1.json"), {
+            "fanout": "f1", "pid": 4242, "pid_started": "s", "queued": 0, "ok": 0, "failed": 0,
+            "spent_usd": 0.05, "budget_usd": 1.0, "ended": None, "shards": shards,
+            "running": [{"run": s["run"], "type": s["type"]} for s in shards]})
+        from apilane import report
+        self.report = report
+
+    def test_the_prompt_line_gains_each_writers_phase(self):
+        got = self.report.line("sess-1", self.roots, alive=lambda pid, started: True)
+        self.assertEqual(got, "api lane: 3 agents running (2 implement: check/turn, 1 explore), "
+                              "$0.05 of $1.00 spent")
+
+    def test_one_row_a_helper_a_writers_with_its_phase(self):
+        rows = self.report.rows(self.roots, alive=lambda pid, started=None: True, now=0)
+        self.assertEqual([r["what"] for r in rows], ["api implement: s1 (check)",
+                                                     "api implement: s2 (turn)",
+                                                     "api explore: s3"])
+        self.assertEqual((rows[0]["turns"], rows[0]["last_tool"]), (3, "Edit a.py"))
+        self.assertEqual((rows[2]["turns"], rows[2]["last_tool"]), (None, None))
+
+
 class WriterProbeTest(al9a.WriterCase):
     """The probe's writer's pass under the real wall, its CLI a stand-in that prints a stream."""
 
