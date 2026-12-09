@@ -266,6 +266,27 @@ elif mode == "splice":
     time.sleep(0.3)
     out(json.dumps({"type": "system", "subtype": "z"}) + "\n")
     out(RESULT + "\n")
+elif mode == "errrace":   # review 2 B1: a grandchild still writes to the inherited stderr
+    size, secs, pidfile = int(args[0]), float(args[1]), args[2]
+    os.write(2, b"HEAD-MARK\n")
+    line = b"A" * 1023 + b"\n"
+    left = size
+    while left > 0:
+        left -= os.write(2, line * min(1024, max(1, left // 1024)))
+    os.write(2, b"TAIL-MARK\n")
+    pid = os.fork()
+    if pid == 0:
+        os.setsid()
+        os.close(0)
+        os.close(1)
+        end = time.time() + secs
+        while time.time() < end:
+            os.write(2, b"g" * 4096)
+            time.sleep(0.0001)
+        os._exit(0)
+    with open(pidfile, "w") as fh:
+        fh.write(str(pid))
+    out(RESULT + "\n")
 '''
 
 
@@ -376,6 +397,56 @@ class PlantedTest(Lane):
         self.assertIsNone(PROG.open_for(folder))
         with open(outside, "rb") as fh:
             self.assertEqual(fh.read(), b"USER FILE\n")
+
+
+class StderrTest(Lane):
+    """Review 2 B1 and note 13: the lane reads stderr back from its own offset, and a fault of
+    the events' write still takes the stderr file."""
+
+    def test_a_grandchild_still_writing_stderr_costs_none_of_the_childs_bytes(self):
+        size = 16 * 1024 * 1024
+        pidfile = os.path.join(self.root, "grandchild-%d.pid" % os.getpid())
+        try:
+            r = self.go("errrace", size, 2.0, pidfile, deadline=60)
+        finally:
+            try:
+                with open(pidfile) as fh:
+                    os.kill(int(fh.read()), 9)
+            except (OSError, ValueError):
+                pass
+        self.assertEqual(r.state, "ok")
+        got = self.read("stderr.txt").replace(b"g", b"")
+        want = b"HEAD-MARK\n" + (b"A" * 1023 + b"\n") * (size // 1024) + b"TAIL-MARK\n"
+        self.assertEqual(len(got), len(want), "short by %d B" % (len(want) - len(got)))
+        self.assertTrue(got == want, "the child's bytes are out of order")
+
+    def test_a_fault_of_the_events_write_still_takes_the_stderr_file(self):
+        events = os.path.join(self.run_dir, "events-1.jsonl")
+        real_write, real_fresh, made = os.write, RUN._fresh, []
+
+        def write(fd, data):
+            try:
+                hit = os.fstat(fd).st_ino == os.stat(events).st_ino
+            except OSError:
+                hit = False
+            if hit:
+                raise OSError(28, "No space left on device")
+            return real_write(fd, data)
+
+        def fresh(path, flags=0):
+            fd = real_fresh(path, flags)
+            made.append((path, fd, os.fstat(fd).st_ino))
+            return fd
+        with mock.patch.object(RUN, "_fresh", fresh), mock.patch.object(RUN.os, "write", write):
+            with self.assertRaises(OSError):
+                self.go("talk", deadline=30)
+        self.assertFalse(os.path.lexists(os.path.join(self.run_dir, ".stderr-1.part")))
+        (path, fd, ino), = [m for m in made if m[0].endswith(".stderr-1.part")]
+        try:
+            same = os.fstat(fd).st_ino == ino
+        except OSError:
+            same = False
+        self.assertFalse(same, "the stderr descriptor is still open")
 
 
 class ReadLoopTest(Lane):

@@ -245,14 +245,18 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
         # al21b N8: a stop that came before this process was recorded ends its group now
         _end_group(child)
 
-    got = _read_turn(child, shard.prompt.encode(), secret, timeout_sec, events_fd,
-                     tree=tree, tick=tick, note=note, stop=stop)
+    try:
+        got = _read_turn(child, shard.prompt.encode(), secret, timeout_sec, events_fd,
+                         tree=tree, tick=tick, note=note, stop=stop)
+    finally:
+        # review 2 note 13: a fault of the events' write or truncate still closes the stderr
+        # descriptor and takes the part file
+        if watch:   # the child is reaped: one byte, and the watcher signals no one (O2)
+            watch.communicate(b"x")
+        errtext = note_text + _take(err_fd, err_part)
     timed_out = got["timed_out"]
     rc = child.returncode
-    if watch:   # the child is reaped: one byte, and the watcher signals no one (O2)
-        watch.communicate(b"x")
     text = got["result"]
-    errtext = note_text + _take(err_fd, err_part)
     envelope = None if timed_out else got["envelope"]
     billed = _cost(envelope)
     record["stream"] = {"lines": got["lines"], "bad": got["bad"], "dropped": got["dropped"],
@@ -321,15 +325,19 @@ def _fresh(path, flags=0):
 
 def _take(fd, path):
     """The stderr file's text, read through the descriptor the lane made it with and never by
-    its path (review 1 B1); then the descriptor closed and the entry at the path removed."""
+    its path (review 1 B1); then the descriptor closed and the entry at the path removed.
+    Review 2 B1: the turn's processes share this descriptor's offset, so the lane reads with
+    `pread` from its own counter and never moves it, up to the size the file had when the read
+    began (the child has exited by then; a process that outlives it writes past that)."""
     chunks = []
     try:
-        os.lseek(fd, 0, os.SEEK_SET)
-        while True:
-            chunk = os.read(fd, 1 << 20)
+        end, offset = os.fstat(fd).st_size, 0
+        while offset < end:
+            chunk = os.pread(fd, min(1 << 20, end - offset), offset)
             if not chunk:
                 break
             chunks.append(chunk)
+            offset += len(chunk)
     except OSError:
         pass
     finally:
