@@ -326,7 +326,8 @@ def _raised_usd(job):
 
 
 def _foreground(job, roots, lane, parts, stdout, err, as_json):
-    from apilane import messages, report, runs
+    # bound here, before any closure reads them: `ensure_probe` asks `_fanout` (al20 review 1 B1)
+    from apilane import fanout as _fanout, messages, report, runs
     session = session_id()
     held = {}
     claude = parts.find_claude()
@@ -392,7 +393,7 @@ def _foreground(job, roots, lane, parts, stdout, err, as_json):
     if as_json:
         # review 1 F4: the JSON carries every notice the plain plan prints, and the month's are
         # marked said for the day only once it is written
-        from apilane import fanout as _fanout, month as _month
+        from apilane import month as _month
         stdout.write(json.dumps(dict(obj, **_fanout.notices(held.get("plan"), held.get("late")))) + "\n")
         stdout.flush()
         _month.mark(roots, _fanout.levels(held.get("plan") or {}))

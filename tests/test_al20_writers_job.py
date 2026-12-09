@@ -476,7 +476,160 @@ class ReadmeAndLinesTest(unittest.TestCase):
         self.assertIn("one new worktree a shard", M.say("fanout.help").replace("\n", " "))
 
 
+# -- review 1: a writing job through the CLI's foreground (B1, N2) --------------------------------
+
+GOLDEN_CLI = os.path.join(HERE, "al20-one-shard-cli.json")
+
+
+class Parts(CLI.Parts):
+    """The CLI's parts with nothing spent: each stand-in shard writes `f<n>.txt` in its worktree,
+    the probe passes and says which writing types it was asked for."""
+
+    def __init__(self, world, emit_raises=None):
+        self.world, self.probed, self.emit_raises = world, [], emit_raises
+
+    def wall_backend(self):
+        return "stand-in"
+
+    def find_claude(self):
+        return "/bin/false"
+
+    def key_load(self, roots):
+        return al9b.KEY
+
+    def started(self, pid):
+        return "s"
+
+    def alive(self, pid, started=None):
+        return False
+
+    def wrap(self, argv, **_k):
+        return list(argv)
+
+    def probe_ensure(self, **k):
+        self.probed.append(k.get("writer_type").name if k.get("writer_type") else None)
+        return {"ok": True, "restricted": None}
+
+    def run(self, job, **kw):
+        world = self.world
+
+        def run_shard(shard, **k):
+            n = k["number"]
+            run = "%s-%02d" % (k["fanout"], n)
+            run_dir = os.path.join(world.roots.state, "runs", run)
+            os.makedirs(run_dir, exist_ok=True)
+            RUN._write_json(os.path.join(run_dir, "run.json"), {"id": run, "type": shard.type})
+            al9b.put(os.path.join(k["write"]["worktree"], "f%d.txt" % n), "x\n")
+            return al9b.ShardResult(shard.label, shard.type, "ok", 0.01, False, None, None, "m")
+        kw.update(run_shard=run_shard, check_dirs=lambda d, home: [os.path.realpath(x) for x in d])
+        return F.run(job, **kw)
+
+
+def cli_run(world, n, *flags, child=False, kinds=None):
+    """`fanout -` with a job of `n` writers; `child` runs it as the detached child does, its stdout
+    the run folder's log.txt. Returns (rc, stdout, stderr)."""
+    from apilane import runs as _runs
+    al9b.put(world.roots.config, "api:\n  enabled: true\n  max_fanout_usd: 5\n  max_day_usd: 10\n"
+             "  console_limit_usd: 5\n  write_repos: [%s]\n" % world.repo)
+    kinds = kinds or ("implement",) * n
+    obj = {"id": "w1", "budget_usd": 3.0, "repo": world.repo,
+           "shards": [{"label": "s%d" % i, "type": t, "prompt": "p"}
+                      for i, t in enumerate(kinds, 1)]}
+    errs = []
+    stderr = type("Err", (), {"write": lambda _s, t: errs.append(t), "flush": lambda _s: None})()
+    world.parts = Parts(world)
+    argv = ["fanout", "-"] + list(flags)
+    with mock.patch.object(CLI, "session_id", lambda env=None: "sess-1"):
+        if not child:
+            out = io.StringIO()
+            rc = CLI.main(argv, roots=world.roots, parts=world.parts,
+                          stdin=io.StringIO(json.dumps(obj)), stdout=out, stderr=stderr)
+            return rc, out.getvalue(), "".join(errs)
+        folder = _runs.make(world.roots, "w1")[0]
+        _runs.write(world.roots, "w1", "child.json", {"pid": os.getpid(), "pid_started": "s"})
+        log = os.path.join(folder, "log.txt")
+        with open(log, "w") as out:
+            rc = CLI.main(argv, roots=world.roots, parts=world.parts,
+                          stdin=io.StringIO(json.dumps(obj)), stdout=out, stderr=stderr)
+        with open(log) as fh:
+            return rc, fh.read(), "".join(errs)
+
+
+def ledger_of(world):
+    """The day's reservations of job `w1` and whether each is settled."""
+    from apilane import ledger as _ledger
+    day = _ledger.day(world.roots)
+    with open(os.path.join(world.roots.state, "usage.jsonl")) as fh:
+        kinds = [json.loads(t).get("kind") for t in fh.read().splitlines() if '"w1"' in t]
+    return kinds, day["held_usd"], [u["fanout"] for u in day["unsettled"]]
+
+
+def one_shard_cli_record(world):
+    """The CLI's own stdout for one writer, plain and --json, its temp root read as `<root>`."""
+    rec = {}
+    for name, flags in (("plain", ("--yes",)), ("json", ("--yes", "--json"))):
+        rc, out, _err = cli_run(world, 1, *flags)
+        rec[name] = {"rc": rc, "stdout": out}
+        world.git("worktree", "remove", "--force", os.path.join(world.repo, ".claude", "worktrees",
+                                                                "w1"))
+        world.git("branch", "-D", "w1")
+        import shutil
+        shutil.rmtree(world.roots.state, True)
+    return json.loads(json.dumps(rec, sort_keys=True).replace(world.root, "<root>"))
+
+
+class CliOneWriterTest(Writers):
+    """B1 and N2: one writer through `cli._foreground`, plain, --json and the detached child."""
+
+    def test_plain(self):
+        rc, out, err = cli_run(self, 1, "--yes")
+        self.assertEqual(rc, 0, err)
+        lines = out.splitlines()
+        self.assertEqual(len(lines), 1, out)
+        self.assertRegex(lines[0], r"^ok .* s1  branch w1 at [0-9a-f]{7}, 1 path$")
+        self.assertEqual(self.parts.probed, ["implement"])
+        self.assertEqual(ledger_of(self), (["reserve", "shard", "settle"], 0.0, []))
+
+    def test_json(self):
+        rc, out, err = cli_run(self, 1, "--yes", "--json")
+        self.assertEqual(rc, 0, err)
+        obj = json.loads(out)
+        self.assertEqual(obj["rc"], 0)
+        w = obj["shards"][0]["write"]
+        self.assertEqual((w["branch"], w["commit"], w["paths"]), ("w1", "ok", ["f1.txt"]))
+        self.assertEqual(ledger_of(self), (["reserve", "shard", "settle"], 0.0, []))
+
+    def test_the_detached_childs_path(self):
+        rc, out, err = cli_run(self, 1, "--yes", child=True)
+        self.assertEqual(rc, 0, err + out)
+        self.assertRegex(out, r"(?m)^ok .* s1  branch w1 at [0-9a-f]{7}, 1 path$")
+        folder = os.path.join(self.roots.state, "fanouts", "w1")
+        with open(os.path.join(folder, "fanout.json")) as fh:
+            rec = json.load(fh)
+        self.assertEqual(rec["shards"][0]["write"]["commit"], "ok")
+        self.assertTrue(os.path.exists(os.path.join(folder, "start.json")))
+        self.assertEqual(ledger_of(self), (["reserve", "shard", "settle"], 0.0, []))
+
+    def test_the_clis_stdout_is_byte_equal_to_the_pins(self):
+        with open(GOLDEN_CLI) as fh:
+            pin = json.load(fh)
+        self.assertEqual(json.dumps(one_shard_cli_record(self), sort_keys=True, indent=1),
+                         json.dumps(pin, sort_keys=True, indent=1))
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--pin-cli"]:
+        case = Writers("run")
+        case.run = lambda: None
+        case.setUp()
+        try:
+            rec = one_shard_cli_record(case)
+        finally:
+            case.doCleanups()
+        with open(sys.argv[2], "w") as fh:
+            json.dump(rec, fh, sort_keys=True, indent=1)
+            fh.write("\n")
+        sys.exit(0)
     if sys.argv[1:2] == ["--pin"]:
         case = Writers("run")
         case.run = lambda: None
