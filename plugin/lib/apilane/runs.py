@@ -18,6 +18,7 @@ import io
 import json
 import math
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -982,8 +983,21 @@ def helper(roots, shard, repo=None):
                                                      shlex.quote(w["worktree"])))
     if w.get("branch") and repo:
         nxt.append("git -C %s branch -D %s" % (shlex.quote(repo), shlex.quote(w["branch"])))
+    # al25 R11: a writing helper that is not kept by `fanout resume`'s rule is resumed with it
+    fid = rec.get("fanout") or s.get("fanout") or (
+        re.sub(r"-[0-9]{2}\Z", "", run_id) if isinstance(run_id, str) else None)
+    if w.get("branch") and repo and fid and not _kept(out, v):
+        nxt.append("agentik agents fanout resume %s" % shlex.quote(fid))
     out["next"] = nxt
     return out
+
+
+def _kept(out, v):
+    """`fanout resume`'s rule (al25 R4): verified where the helper had a check, else `ok` with
+    commit `ok`."""
+    if v is not None:
+        return v.get("proof") == "verified" and out.get("state") == "ok"
+    return out.get("state") == "ok" and out.get("commit") == "ok"
 
 
 def helpers(roots, end):

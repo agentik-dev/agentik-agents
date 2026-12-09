@@ -566,6 +566,24 @@ class JsonTest(Resume):
         self.assertEqual((rc, json.loads(lines[0])["code"]), (2, "lane.usage"))
 
 
+class TellTest(Resume):
+    """Ruling 11: `next` names the resume where a helper is not kept; `--help` names the verb."""
+
+    def test_next_names_the_resume_of_a_helper_not_verified_alone(self):
+        self.first()
+        hs = [RUNS.helper(self.roots, {"run": r, "write": self.run_json(r)})
+              for r in ("c1-01", "c1-02")]
+        self.assertNotIn("agentik agents fanout resume c1", hs[0]["next"])
+        self.assertEqual(hs[1]["next"][-1], "agentik agents fanout resume c1", hs[1]["next"])
+
+    def test_the_help_names_the_verb_its_flags_and_what_is_kept(self):
+        from apilane import messages as M
+        h = M.say("fanout.help")
+        for word in ("fanout resume ID [--budget-usd N] [--only LABEL --prompt-file FILE]",
+                     "[--detach] [--dry-run]", "is kept", "last whole round", "--budget-usd"):
+            self.assertIn(word, h)
+
+
 class IdTest(Resume):
     def test_an_id_past_55_characters_is_not_resumed(self):
         jid = "j" * 56
