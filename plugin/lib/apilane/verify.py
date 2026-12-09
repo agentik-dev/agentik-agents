@@ -580,6 +580,7 @@ def _tool_work(ctx, slot, serve, idx, stop, n, deadline=None):
             if left < 1:
                 short = True
                 break
+            by_time = left < serve.cap_sec     # review 2 B1: the wall is what is left
             got, code = _check_once(ctx, slot, [argv], w["worktree"], run_dir,
                                     _round(slot, run_dir), stop=stop,
                                     wall_sec=max(1, int(min(serve.cap_sec, left))))
@@ -587,6 +588,8 @@ def _tool_work(ctx, slot, serve, idx, stop, n, deadline=None):
             if stop.is_set():
                 return None
             r = got[-1] if got else {}
+            if code is None and by_time and r.get("cut") == "wall":
+                short = True
             if code is not None or r.get("cut") or r.get("refused") or r.get("exit") != 0:
                 break
         return tool_text(idx, cmds, results, code, ctx.key, short=short)
@@ -602,8 +605,7 @@ def tool_text(idx, cmds, results, code, key=None, short=False):
     for k, (i, argv) in enumerate(zip(idx, cmds)):
         head = "command %d `%s`" % (i, _shown(argv))
         if k >= len(results):
-            parts.append("%s: not run%s" % (head, ": the call's time ran out" if short and k ==
-                                            len(results) else ""))
+            parts.append("%s: not run%s" % (head, ": the call's time ran out" if short else ""))
             ok = False
             continue
         r = results[k]
@@ -613,7 +615,10 @@ def tool_text(idx, cmds, results, code, key=None, short=False):
             parts.append("%s: refused by the lane: %s" % (head, r["refused"]))
             ok = False
             continue
-        if r.get("cut"):
+        if r.get("cut") and short and k == len(results) - 1:
+            how = "cut because the call's time ran out"     # review 2 B1: not the cap
+            ok = False
+        elif r.get("cut"):
             how = "cut at the %s cap" % ("wall-clock" if r["cut"] == "wall" else str(r["cut"]))
             ok = False
         else:

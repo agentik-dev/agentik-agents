@@ -370,15 +370,23 @@ class LaneTest(Tool):
             self.assertEqual(got[0][0], "none", got)
 
     def test_a_call_past_its_time_answers_the_last_command_not_run(self):
+        # review 2 B1: `sleep 5` is longer than the whole patched call, so its cut is the call's
+        # time whatever the scheduling; it never reads the wall-clock cap
+        from apilane import run as R
         answers = []
 
         def script(h, n, turn):
             put(h.tree, "ok.txt")
             answers.append(h.ask())
-        with mock.patch.object(CT, "LIMIT_SEC", 2.5):
-            self.tool({"commands": [sh("sleep 1"), sh("sleep 1"), ["true"]], "rounds": 1},
+        with mock.patch.object(CT, "LIMIT_SEC", 5), mock.patch.object(R, "GRACE_SEC", 0.5):
+            self.tool({"commands": [sh("sleep 0.2"), sh("sleep 5"), ["true"]], "rounds": 1},
                       script)
-        self.assertIn("command 2 `true`: not run: the call's time ran out", answers[0]["text"])
+        text = answers[0]["text"]
+        self.assertIn("command 0 `/bin/sh -c 'sleep 0.2'`: exit 0", text)
+        self.assertRegex(text, r"command 1 `/bin/sh -c 'sleep 5'`: (cut because the call's time "
+                               r"ran out after|not run: the call's time ran out)")
+        self.assertIn("command 2 `true`: not run: the call's time ran out", text)
+        self.assertNotIn("wall-clock", text)
 
     def test_a_tool_that_cannot_be_set_up_gives_the_prompt_with_no_tool(self):
         from apilane import verify as V
