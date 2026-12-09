@@ -383,6 +383,7 @@ class _Slot(object):
         self.settling = False
         self.settled = threading.Event()    # set once its record is in `wrec` (review 1 B3)
         self.hold_why = None
+        self.turns_base = 0     # al26 R8: the turns of its rounds before this one
         self.made = False       # the lane's `worktree add` made its worktree
         self.roots_state = None
         self.cmds = None        # its check's commands (al21b)
@@ -829,13 +830,21 @@ class _Run(object):
         cost = cost if isinstance(cost, (int, float)) and not isinstance(cost, bool) \
             and math.isfinite(cost) else 0.0
         self.phase(slot, cost_usd=round(float(slot.view.get("cost_usd") or 0.0) + cost, 6))
+        t = slot.view.get("turns")
+        slot.turns_base = t if isinstance(t, int) and not isinstance(t, bool) else slot.turns_base
         self.event("turn.end", run=slot.run, round=turn,
                    state=getattr(raw, "state", None) or "failed", cost_usd=cost,
                    turns=slot.view.get("turns"))
 
     def _work_steps(self, slot, run_shard, kwargs):
         raw = error = None
-        slot.note = lambda **f: self.phase(slot, **f)
+        def note(**f):
+            # al26 R8 (n190): `turns` is summed over the helper's rounds, never down at a mend turn
+            t = f.get("turns")
+            if isinstance(t, int) and not isinstance(t, bool):
+                f = dict(f, turns=slot.turns_base + t)
+            self.phase(slot, **f)
+        slot.note = note
         kwargs = dict(kwargs, note=slot.note)
         if slot.w is not None:
             kwargs = dict(kwargs, write=slot.w)
@@ -1064,7 +1073,8 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
             ctx.resume = _probe.resume_verdict(record) is True      # al25 R8
             for slot, w in zip(slots, ws):
                 slot.w, slot.roots_state = w, roots.state
-                slot.view.update(branch=w.get("branch"), head=w.get("from_sha"))
+                slot.view.update(branch=w.get("branch"), head=w.get("from_sha"),
+                                 from_sha=w.get("from_sha"))
                 slot.cmds = _jobmod.shard_check(job, slot.shard)
                 slot.view["rounds"] = ctx.rounds if slot.cmds else None
                 if slot.cmds:   # R4 a: the first turn's prompt names the commands

@@ -1189,6 +1189,8 @@ def show(verb, res, as_json, timeout, stdout, err, roots=None):
                          exclude=end.get("exclude")))
         rc = end.get("rc") if end.get("rc") in (0, 1) else 1
     else:
+        if as_json and verb == "wait" and roots is not None:     # al26 R8: each helper
+            row = dict(row, helpers=runs.helpers_of(roots, fid))
         stdout.write((json.dumps(row) if as_json else fid) + "\n")
         groups = res.get("groups", 0)
         if kind == "lost":

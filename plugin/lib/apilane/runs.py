@@ -1044,4 +1044,27 @@ def helpers_of(roots, fid):
         return []
     if run["end"]:
         return helpers(roots, run["end"])
-    return [v for v in _live(roots, run).get("shards") or [] if isinstance(v, dict)]
+    return [running_helper(roots, fid, v) for v in _live(roots, run).get("shards") or []
+            if isinstance(v, dict)]
+
+
+ENDED_KEYS = ("state", "verify", "commit", "branch", "head", "from_sha", "paths", "rounds",
+              "turns", "cost_usd", "seconds", "result", "result_path", "events_path", "logs",
+              "next")
+
+
+def running_helper(roots, fid, view):
+    """al26 R8 (n193): a running helper's live view with every key of an ended one's beside it:
+    what is known so far holds its value (the view's own keys keep theirs; `events_path` and
+    `logs` as `helper` reads the folder), what is not known yet is None, and `next` the watch
+    and wait lines."""
+    run_id = view.get("run")
+    known = helper(roots, {"run": run_id}) if isinstance(run_id, str) else {}
+    out = {k: None for k in ENDED_KEYS}
+    out.update((k, known.get(k)) for k in ("turns", "cost_usd", "events_path", "logs"))
+    out.update(view)
+    if out.get("state") is None:
+        out["state"] = "running"
+    out["next"] = ["agentik agents fanout watch %s" % shlex.quote(fid),
+                   "agentik agents fanout wait %s" % shlex.quote(fid)]
+    return out

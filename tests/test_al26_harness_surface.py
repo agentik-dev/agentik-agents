@@ -243,5 +243,53 @@ class ExampleTest(unittest.TestCase):
         self.assertIn("agentik agents fanout example [TYPE]", text)
 
 
+# -- ruling 8: one shape, running or ended --------------------------------------------------------
+
+import test_al24_progress_events as al24  # noqa: E402
+from apilane import runs as RUNS  # noqa: E402
+
+
+class ShapeTest(al24.Job):
+    def main(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        parts = al1.pytypes.SimpleNamespace(alive=lambda pid, started: True)
+        with mock.patch.object(CLI, "agents_cli", None):
+            rc = CLI.main(["fanout"] + list(argv), roots=self.roots, parts=parts, stdout=out,
+                          stderr=err)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_turns_never_go_down_across_a_mend_turn(self):
+        res = self.go(shards=1, fail_first=True)
+        turns = [v["shards"][0]["turns"] for v in self.lives]
+        self.assertEqual(turns, sorted(turns))
+        self.assertEqual(turns, [1, 3])
+        self.assertEqual(CLI.result_obj(res, "sess-1")["shards"][0]["state"], "ok")
+
+    def test_a_running_helper_holds_every_key_of_an_ended_one(self):
+        self.go(shards=1, fail_first=True)
+        live = dict(self.lives[-1])
+        path = os.path.join(self.roots.state, "live", "sess-1", "c1.json")
+        with open(path, "w") as fh:
+            json.dump(live, fh)
+        RUNS.write(self.roots, "c1", "start.json", {"id": "c1", "pid": os.getpid(),
+                                                    "pid_started": "s", "session": "sess-1"})
+        rc, out, err = self.main("status", "c1", "--json")
+        self.assertEqual(rc, 0, err)
+        row = json.loads(out)["runs"][0]
+        self.assertEqual(row["state"], "running")
+        h = row["helpers"][0]
+        for key in RUNS.ENDED_KEYS:
+            self.assertIn(key, h)
+        for key, value in live["shards"][0].items():
+            self.assertEqual(h[key], value, key)       # the live view's keys keep their values
+        self.assertEqual((h["state"], h["verify"], h["commit"]), ("running", None, None))
+        self.assertEqual(h["from_sha"], live["shards"][0]["from_sha"])
+        self.assertEqual(len(h["from_sha"]), 40)
+        self.assertEqual(h["next"], ["agentik agents fanout watch c1", "agentik agents fanout wait c1"])
+        rc, out, err = self.main("wait", "c1", "--timeout", "0", "--json")
+        got = json.loads(out)
+        self.assertEqual(got["helpers"], row["helpers"], err)
+
+
 if __name__ == "__main__":
     unittest.main()
