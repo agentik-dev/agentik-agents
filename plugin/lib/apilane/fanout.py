@@ -127,6 +127,7 @@ def plan(job, *, lane, roots, models=None, check_dirs=None, now=None):
     from apilane import write as _write
     if _write.writing(job):
         w = _write.plan(job, lane, roots)     # write.* before the money checks (design/32 A4)
+        w = w[0] if len(w) == 1 else w        # al20 R4: one record a shard, the one as it was
     if check_dirs is None:
         from apilane import wall
         check_dirs = wall.check_dirs
@@ -183,6 +184,28 @@ def plan(job, *, lane, roots, models=None, check_dirs=None, now=None):
     return out
 
 
+def writes_of(p):
+    """A plan's write records as a list in shard order, or None for a reading job (al20 R4)."""
+    w = p.get("write")
+    if w is None:
+        return None
+    return list(w) if isinstance(w, list) else [w]
+
+
+def writer_types(job):
+    """The job's writing types, each once, in the order its shards name them (al20 R7)."""
+    from apilane import job as _job
+    out = []
+    for s in job.shards:
+        if _job.writes(s.type) and s.type not in out:
+            out.append(s.type)
+    return out
+
+
+def _state(raw, error):
+    return "failed" if error is not None else (getattr(raw, "state", None) or "failed")
+
+
 class _Slot(object):
     def __init__(self, number, shard, run, model):
         self.number = number
@@ -192,10 +215,20 @@ class _Slot(object):
         self.grant = 0.0
         self.state = "queued"   # queued, running, done
         self.booked = False
+        self.counted = False    # its grant is settled in the pool (review 3)
         self.result = None
         self.signalled = None
         self.thread = None
         self.why = None
+        self.w = None           # a writing shard's record of its worktree and branch (al20)
+        self.held = False       # its branch was made at the reservation
+        self.exclude = None
+        self.wrec = None        # its settled record
+        self.settling = False
+        self.settled = threading.Event()    # set once its record is in `wrec` (review 1 B3)
+        self.hold_why = None
+        self.made = False       # the lane's `worktree add` made its worktree
+        self.roots_state = None
 
 
 class _Run(object):
@@ -218,6 +251,7 @@ class _Run(object):
         self.closed = False
         self.last_write = 0.0
         self.prepare = None     # a writing job's worktree step: None when made, else a reason
+        self.settle_one = None  # a writing shard's screen and commit, on its own thread (al20 R5)
         folder = os.path.join(roots.state, "live", session)
         self.live = os.path.join(folder, job.id + ".json")
 
@@ -277,6 +311,7 @@ class _Run(object):
         except Exception:
             pass  # the reservation already counts this shard whole
         self.pool.settle(slot.grant, r.cost_usd)
+        slot.counted = True
 
     def _end(self, slot, result):
         with self.cond:
@@ -361,11 +396,61 @@ class _Run(object):
                     os.killpg(s.signalled, signal.SIGKILL)
                 except OSError:
                     pass
-        for s in running:
-            result = ShardResult(s.shard.label, s.shard.type, "failed", s.grant, True,
-                                 None, reason, s.model)
+        results = [ShardResult(s.shard.label, s.shard.type, "failed", s.grant, True, None,
+                               reason, s.model) for s in running]
+        for s, result in zip(running, results):   # each booked before any line (review 3 B1)
             self._book(s, result)
+        for s, result in zip(running, results):
             self._end(s, result)
+
+    def halt(self):
+        """A raise after the reservation (al20 review 2 B1): stop every running shard as a stop
+        does, wait inside the stop's own bound for each to end and settle its tree, so the pool's
+        `settled` is what was spent or may still be. A shard that was never started frees its
+        grant; one the stop books keeps its whole grant counted, ended or not. The lines said
+        here never raise: the first fault is the one that goes up."""
+        slots = getattr(self, "slots", None)
+        if not slots:
+            return
+        say = self.emit
+
+        def quiet(*a, **k):
+            try:
+                say(*a, **k)
+            except BaseException:   # noqa: BLE001 -- a second interrupt ends no stop (review 3)
+                pass
+        self.emit = quiet
+        self.stop.set()
+        with self.cond:
+            unstarted = [s for s in slots
+                         if s.state == "running" and s.thread is None and not s.booked]
+            for s in unstarted:
+                s.booked = True
+        for s in unstarted:     # marked running, its start line raised: nothing was launched
+            self.pool.settle(s.grant, 0.0)
+            s.counted = True
+            self._end(s, ShardResult(s.shard.label, s.shard.type, "skipped", 0.0, False, None,
+                                     "stopped", s.model))
+        self.stop_all()
+        end = time.time() + STOP_GRACE_SEC
+        for s in slots:
+            if s.thread is not None:
+                s.thread.join(max(0.0, end - time.time()))
+        if self.settle_one is not None:
+            for s in slots:     # a worker that ended without its settle: this thread settles it
+                if (s.w is not None and s.result is not None and s.result.state != "skipped"
+                        and s.thread is not None and not s.thread.is_alive()
+                        and not s.settled.is_set()):
+                    self.settle_one(s, s.result.state)
+
+    def floor(self):
+        """What a settle after a raise counts (review 3): the pool's `settled` plus the whole
+        grant of every shard whose grant no booking has settled, running or marked `booked`,
+        whether or not `halt` finished. The grants are read first, so a booking that lands
+        between the two reads is counted twice, never missed."""
+        out = sum(s.grant for s in list(getattr(self, "slots", None) or ())
+                  if s.grant and not s.counted)
+        return self.pool.settled + out
 
     # -- the loop ---------------------------------------------------------
     def wait(self, ready):
@@ -409,7 +494,7 @@ class _Run(object):
                 why = self.prepare(slot)
                 if why:
                     self.pool.settle(grant, 0.0)
-                    slot.booked, slot.why = True, why
+                    slot.booked, slot.why, slot.counted = True, why, True
                     self._end(slot, ShardResult(slot.shard.label, slot.shard.type, "skipped",
                                                 0.0, False, None, "worktree", slot.model))
                     continue
@@ -444,12 +529,20 @@ class _Run(object):
 
     def _work(self, slot, run_shard, kwargs):
         raw = error = None
+        if slot.w is not None:
+            kwargs = dict(kwargs, write=slot.w)
         try:
             raw = run_shard(slot.shard, grant_usd=slot.grant, fanout=self.job.id,
                             number=slot.number, **kwargs)
         except Exception as e:  # a shard that raises is a failed shard
             error = e
+        with self.cond:
+            stopped = slot.booked           # a stop booked it failed, as a single stop does
         self.finish(slot, raw, error)
+        if slot.w is not None and self.settle_one is not None:
+            # al20 R5: the screen and the commit on this shard's own thread, once its process
+            # has ended; the record's `empty` or `leak` reaches the result at the job's end
+            self.settle_one(slot, "failed" if stopped else _state(raw, error))
 
     def on_signal(self, signum, _frame):
         try:
@@ -461,15 +554,30 @@ class _Run(object):
             self.cond.notify_all()
 
 
-def _write_end(slot, w, value, roots, settle):
-    """The lane's commit for a writing job's one shard, once its process has ended (R10, R11):
-    the record, written into the shard's run.json too."""
+def _hold_signals():
+    """{signal: its handler} after each stop signal is set ignored; none off the main thread."""
+    held = {}
+    if threading.current_thread() is threading.main_thread():
+        for name in STOP_SIGNALS:
+            sig = getattr(signal, name)
+            try:
+                held[sig] = signal.signal(sig, signal.SIG_IGN)
+            except (OSError, ValueError):
+                pass
+    return held
+
+
+def _write_end(slot, settle_one):
+    """A writing shard's record once the fan-out is over (R10, R11, al20 R5, R6): the one its
+    own thread settled; for a shard that never started, the base it was given and whether the
+    lane made its branch or its worktree, which it leaves."""
     from apilane import run as _run
-    path = os.path.join(roots.state, "runs", slot.run, "run.json")
+    path = os.path.join(slot.roots_state, "runs", slot.run, "run.json")
+    w = slot.w
     if slot.result is None or slot.result.state == "skipped":
         rec = dict(w, head=w["from_sha"], paths=[], ignored=[], commit="none", refused=[],
                    state="skipped", error=slot.why)
-        if os.path.lexists(w["worktree"]):
+        if slot.made:
             # The worktree step refused after `worktree add` made it (the wall's check, or a
             # `.git` that is no regular file): the record names the worktree and the branch
             # left, and the lane removes neither.
@@ -479,20 +587,17 @@ def _write_end(slot, w, value, roots, settle):
                 _run._write_json(path, dict(rec, id=slot.run, type=slot.shard.type))
             except OSError:
                 pass
+        if slot.held:
+            rec["branch_left"] = True       # made at the reservation, at the base (al20 R4)
         return rec
     if slot.thread is not None:
         slot.thread.join(60)
-    rec = settle(w, state=slot.result.state, label=slot.shard.label, run=slot.run, key=value,
-                 home=roots.home, kind=slot.shard.type)
+    # a thread that did not settle in time: this one does, or waits on the settle in flight
+    # (review 1 B3), so the record is never None
+    settle_one(slot, slot.result.state)
+    rec = slot.wrec
     if rec["state"] != slot.result.state:
         slot.result = slot.result._replace(state=rec["state"])
-    try:
-        with open(path) as fh:
-            run_rec = json.load(fh)
-        run_rec.update(rec)
-        _run._write_json(path, run_rec)
-    except (OSError, ValueError):
-        pass
     return rec
 
 
@@ -509,15 +614,18 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
     if wrap is None:
         from apilane import wall
         wrap = wall.wrap
-    w = p.get("write")
+    ws = writes_of(p)
     if ensure_probe is None:
         from apilane import probe
 
         def ensure_probe(c):
-            if w is not None:     # a writing job spends nothing before a writer's pass (C12)
-                from apilane import types as _types
-                return probe.ensure(claude=c, roots=roots, wrap=wrap, emit=emit, writer=True,
-                                    writer_type=_types.TYPES[job.shards[0].type])
+            if ws is not None:    # a writing job spends nothing before a writer's pass (C12),
+                from apilane import types as _types     # one a writing type it holds (al20 R7)
+                rec = None
+                for name in writer_types(job):
+                    rec = probe.ensure(claude=c, roots=roots, wrap=wrap, emit=emit, writer=True,
+                                       writer_type=_types.TYPES[name])
+                return rec
             return probe.ensure(claude=c, roots=roots, wrap=wrap, emit=emit)
     record = ensure_probe(claude) or {}
     restricted = record.get("restricted") is not None
@@ -541,55 +649,134 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
                           max_day_usd=lane.max_day_usd, session=session, pid=os.getpid(),
                           pid_started=pid_started, now=now, soft=SOFT, warn=planned,
                           max_month_usd=getattr(lane, "max_month_usd", None))
-    warned = held["warn"]
-    # review 1 F3: a day warning the plan did not print, said at the reserve, before any shard
-    late = [w for w in day_warn(job.budget_usd, asked, held["day_sum_usd"], lane.max_day_usd,
-                                held["hard_usd"]) if w["code"] in warned and w["code"] not in planned]
-    from apilane import month as _month
-    if mark:
-        _month.mark(roots, levels(p), now=now)
-    emit("reserved", fanout=job.id, budget_usd=job.budget_usd,
-         day_sum_usd=ledger.day(roots, now=now)["sum_usd"], **({"warn": warned} if warned else {}),
-         **({"late": late} if late else {}))
-
-    cwd = _runs.cwd_for((w or {}).get("repo") or getattr(job, "repo", None),
-                        p.get("dirs") or getattr(job, "dirs", None))
-    state = _Run(job, lane, roots, session, emit, now, started, pid_started, cwd=cwd)
-    slots = [_Slot(n, s, "%s-%02d" % (job.id, n), p["shards"][n - 1]["model"])
-             for n, s in enumerate(job.shards, start=1)]
-    kwargs = dict(session=session, roots=roots, lane=lane, claude=claude,
-                  dirs=p["dirs"], timeout_sec=job.timeout_sec, restricted=restricted,
-                  wrap=wrap, key=lambda: value)
-    wrec = None
-    if w is not None:
-        from apilane import write as _write
-        if check_dirs is None:
-            from apilane import wall
-            check_dirs = wall.check_dirs
-        state.prepare = lambda slot: _write.make(w, check_dirs, roots.home)
-        settle_write = settle_write or _write.settle
-        kwargs["write"] = w
-    previous = {}
-    if threading.current_thread() is threading.main_thread():
-        for name in STOP_SIGNALS:
-            sig = getattr(signal, name)
-            previous[sig] = signal.signal(sig, state.on_signal)
+    # al20 review 1 B2: from here a raise, in a caller's line or the lane's own code, settles the
+    # reservation with what was booked before it goes on up, so no day holds a job's whole budget;
+    # review 2 B1: first it stops the shards still running and counts each one's grant (`halt`)
+    booked = [lambda: 0.0]
+    halt = [None]
     try:
-        state.go(slots, run_shard, kwargs)
-        if w is not None:
-            excl = w.pop("exclude", None)   # the done line's, never a record's (al9e)
-            wrec = _write_end(slots[0], w, value, roots, settle_write)
-            emit("write.end", run=slots[0].run, write=wrec)
-        spent = round(state.pool.settled, 6)
-        ledger.settle(roots, fanout=job.id, spent_usd=spent, now=now,
-                      max_month_usd=getattr(lane, "max_month_usd", None))
-        state.close_live()
-    finally:
-        for sig, handler in previous.items():
-            signal.signal(sig, handler)
+        warned = held["warn"]
+        # review 1 F3: a day warning the plan did not print, said at the reserve, before any shard
+        late = [w for w in day_warn(job.budget_usd, asked, held["day_sum_usd"], lane.max_day_usd,
+                                    held["hard_usd"]) if w["code"] in warned and w["code"] not in planned]
+        from apilane import month as _month
+        if mark:
+            _month.mark(roots, levels(p), now=now)
+        emit("reserved", fanout=job.id, budget_usd=job.budget_usd,
+             day_sum_usd=ledger.day(roots, now=now)["sum_usd"], **({"warn": warned} if warned else {}),
+             **({"late": late} if late else {}))
+
+        cwd = _runs.cwd_for((ws or [{}])[0].get("repo") or getattr(job, "repo", None),
+                            p.get("dirs") or getattr(job, "dirs", None))
+        state = _Run(job, lane, roots, session, emit, now, started, pid_started, cwd=cwd)
+        booked[0], halt[0] = state.floor, state.halt
+        slots =[_Slot(n, s, "%s-%02d" % (job.id, n), p["shards"][n - 1]["model"])
+                 for n, s in enumerate(job.shards, start=1)]
+        kwargs = dict(session=session, roots=roots, lane=lane, claude=claude,
+                      dirs=p["dirs"], timeout_sec=job.timeout_sec, restricted=restricted,
+                      wrap=wrap, key=lambda: value)
+        wrecs = excl = None
+        if ws is not None:
+            from apilane import run as _run, write as _write
+            if check_dirs is None:
+                from apilane import wall
+                check_dirs = wall.check_dirs
+            settle_write = settle_write or _write.settle
+            lock = threading.Lock()     # every git call that writes in the repo (al20 R5)
+            for slot, w in zip(slots, ws):
+                slot.w, slot.roots_state = w, roots.state
+                why = _write.hold(w, lock)      # each branch held from the reservation (al20 R4)
+                slot.held, slot.hold_why = why is None, why
+
+            def prepare(slot):
+                if slot.hold_why:
+                    return slot.hold_why
+                before = os.path.lexists(slot.w["worktree"])
+                why = _write.make(slot.w, check_dirs, roots.home, lock=lock, held=True)
+                slot.made = not before and os.path.lexists(slot.w["worktree"])
+                slot.exclude = slot.w.pop("exclude", None)  # the done line's, never a record's (al9e)
+                return why
+
+            def settle_one(slot, shard_state):
+                """Settle the shard once; a second caller waits on the settle in flight, so a
+                record is there when this returns (review 1 B3)."""
+                with state.cond:
+                    mine = not slot.settling
+                    slot.settling = True
+                if not mine:
+                    slot.settled.wait()
+                    return
+
+                def failed(why):
+                    return dict(slot.w, head=slot.w["from_sha"], paths=[], ignored=[],
+                                commit="refused:git", refused=[], state=shard_state, error=why)
+                try:
+                    try:
+                        rec = settle_write(slot.w, state=shard_state, label=slot.shard.label,
+                                           run=slot.run, key=value, home=roots.home,
+                                           kind=slot.shard.type, lock=lock)
+                    except Exception as e:   # noqa: BLE001 -- the record says it; the others go on
+                        rec = failed("error:%s" % type(e).__name__)
+                    if not isinstance(rec, dict) or not rec.get("commit"):
+                        rec = failed("error:record")
+                    slot.wrec = rec
+                    path = os.path.join(roots.state, "runs", slot.run, "run.json")
+                    try:
+                        with open(path) as fh:
+                            run_rec = json.load(fh)
+                        run_rec.update(rec)
+                        _run._write_json(path, run_rec)
+                    except (OSError, ValueError):
+                        pass
+                finally:
+                    if slot.wrec is None:   # a BaseException in the settle: still a record
+                        slot.wrec = failed("error:interrupted")
+                    slot.settled.set()
+                state.emit("write.end", run=slot.run, write=slot.wrec)
+
+            state.prepare, state.settle_one = prepare, settle_one
+        previous = {}
+        if threading.current_thread() is threading.main_thread():
+            for name in STOP_SIGNALS:
+                sig = getattr(signal, name)
+                previous[sig] = signal.signal(sig, state.on_signal)
+        try:
+            state.go(slots, run_shard, kwargs)
+            if ws is not None:
+                wrecs = [_write_end(slot, settle_one) for slot in slots]
+                excl = next((s.exclude for s in slots if s.exclude), None)
+            spent = round(state.pool.settled, 6)
+            booked[0] = None     # the settle below is the one; a raise in it is not settled twice
+            ledger.settle(roots, fanout=job.id, spent_usd=spent, now=now,
+                          max_month_usd=getattr(lane, "max_month_usd", None))
+            state.close_live()
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+    except BaseException:
+        if booked[0] is not None:
+            # review 3 B2: a second Ctrl-C or stop ends neither the stop nor the settle; the
+            # signals are held ignored for their length, then restored
+            held_sigs = _hold_signals()
+            try:
+                if halt[0] is not None:
+                    try:
+                        halt[0]()
+                    except BaseException:   # noqa: BLE001 -- the settle below still runs
+                        pass
+                try:
+                    ledger.settle(roots, fanout=job.id, spent_usd=round(booked[0](), 6),
+                                  now=now, max_month_usd=getattr(lane, "max_month_usd", None))
+                except BaseException:   # noqa: BLE001 -- the first fault is the one that goes up
+                    pass
+            finally:
+                for sig, handler in held_sigs.items():
+                    signal.signal(sig, handler)
+        raise
     shards = [s.result for s in slots]
     ok = sum(1 for r in shards if r.state == "ok")
     emit("done", fanout=job.id, ok=ok, failed=len(shards) - ok, spent_usd=spent,
-         budget_usd=job.budget_usd, **({"exclude": excl} if w is not None and excl else {}))
-    rc = 0 if ok == len(shards) and (wrec is None or wrec["commit"] == "ok") else 1
-    return FanoutResult(job.id, rc, spent, job.budget_usd, shards, wrec)
+         budget_usd=job.budget_usd, **({"exclude": excl} if excl else {}))
+    # al20 R6: 0 only where every shard ended ok and every commit is ok
+    rc = 0 if ok == len(shards) and all(r["commit"] == "ok" for r in wrecs or []) else 1
+    return FanoutResult(job.id, rc, spent, job.budget_usd, shards, wrecs)

@@ -160,7 +160,7 @@ class World(unittest.TestCase):
 
     def worktree(self, id="w1", frm="main"):
         """The plan and the worktree step, as the fan-out takes them."""
-        w = W.plan(self.job(id=id, frm=frm), self.lane(), self.roots)
+        w = W.plan(self.job(id=id, frm=frm), self.lane(), self.roots)[0]
         self.assertIsNone(W.make(w))
         return w
 
@@ -216,7 +216,8 @@ class TypeTest(unittest.TestCase):
         self.assertEqual(T.EFFORT["implement"], "high")
         role = T.ROLES["implement"]
         for words in ("working folder", "no shell", ".git", "CLAUDE.md", "DECISIONS.md",
-                      "settings.json", "hooks/", "fifty lines", "which test proves it",
+                      "settings.json", "hooks/", "Build the whole of what the brief asks",
+                      "which test or command would prove it",
                       "Read and Edit", "empty old_string", "new_string"):
             self.assertIn(words, role)
 
@@ -350,8 +351,9 @@ class JobRefusedTest(World):
         self.assertEqual(self.tree_of(self.repo), before)
 
     def test_shape(self):
-        with self.assertRaises(J.JobError) as cm:
-            J.from_obj(self.obj(shards=[{"type": "implement", "prompt": "p"}] * 2))
+        with self.assertRaises(J.JobError) as cm:   # al20 R2: several writers are one job
+            J.from_obj(self.obj(shards=[{"type": "explore", "prompt": "p"},
+                                        {"type": "implement", "prompt": "p"}]))
         self.assertEqual(cm.exception.code, "write.shape")
         with self.assertRaises(J.JobError) as cm:
             J.from_obj(self.obj(shards=[{"type": "implement", "prompt": "p"},
@@ -437,8 +439,8 @@ class HookTest(World):
         self.assertEqual(self.line("api:\n  enabled: true\n  write_repos: []\n"), on)
         self.assertEqual(self.line("api:\n  enabled: true\n  write_repos: [%s]\n" % self.repo),
                          on + " A writing type, implement on Opus or mend on Sonnet, "   # al19 M2
-                         "edits one new worktree of a listed repo and the lane commits it on a branch of the job's id; it has no "
-                         "shell and never pushes.")
+                         "edits a listed repo, one new worktree a shard, and the lane commits each on its own branch; "
+                         "it has no shell and never pushes.")   # al20 R8
 
 
 # -- 12, 14, 16, 17, 25, 26, 27, 30: the fan-out's steps and the commit ----------------------------
@@ -456,7 +458,7 @@ class OrderTest(World):
         self.assertEqual((res.shards[0].state, res.shards[0].reason), ("skipped", "worktree"))
         self.assertEqual(res.spent_usd, 0.0)
         self.assertEqual(self.calls, ["probe", "key"])
-        self.assertEqual(res.write["commit"], "none")
+        self.assertEqual(res.write[0]["commit"], "none")
 
     def test_order_and_dry_run(self):
         p = F.plan(self.job(), lane=self.lane(), roots=self.roots)
@@ -469,7 +471,7 @@ class OrderTest(World):
         res = self.fan(self.job(), writes=lambda t: seen.append(os.path.isdir(t)))
         self.assertEqual(seen, [True])
         self.assertEqual(self.calls, ["probe", "key", "shard"])
-        self.assertEqual(res.write["commit"], "none")
+        self.assertEqual(res.write[0]["commit"], "none")
         self.assertEqual(res.shards[0].state, "empty")
         self.no_marks()
 
@@ -486,7 +488,7 @@ class OrderTest(World):
         with mock.patch.object(W, "git", git):
             res = self.fan(self.job())
         self.assertEqual(res.shards[0].reason, "worktree")
-        self.assertIn(".git is not a regular file", res.write["error"])
+        self.assertIn(".git is not a regular file", res.write[0]["error"])
         self.assertNotIn("shard", self.calls)
 
 
@@ -532,7 +534,7 @@ class CommitTest(World):
                   read_bytes(os.path.join(self.repo, ".git", "index")), self.tree_of(self.repo),
                   self.tree_of(other))
         res = self.fan(self.job(), writes=self.writes)
-        w = res.write
+        w = res.write[0]
         self.assertEqual(w["commit"], "ok", w)
         tree = os.path.join(self.repo, ".claude", "worktrees", "w1")
         self.assertEqual(sorted(w["paths"]), ["README.md", "a/b/c/deep.txt", "new.txt"])
@@ -562,11 +564,11 @@ class CommitTest(World):
                         ".gitattributes", "out.log"):
                 put(os.path.join(t, rel))
         res = self.fan(self.job(), writes=writes)
-        line = M.shard(res.shards[0], res.write)
+        line = M.shard(res.shards[0], res.write[0])
         self.assertIn("read before any check: .claude/notes, .gitattributes, .github/ci.yml, "
                       "Makefile, scripts/x", line)
         self.assertIn("ignored, not committed: out.log", line)
-        self.assertEqual(res.write["ignored"], ["out.log"])
+        self.assertEqual(res.write[0]["ignored"], ["out.log"])
         self.assertNotIn("out.log", self.git("show", "--name-only", "--format=", "w1"))
         self.assertEqual(M.say("doctor.row", name="x", value="y").strip()[:1], "x")
 
@@ -574,14 +576,14 @@ class CommitTest(World):
         self.fan(self.job(), writes=self.writes)
         res = self.fan(self.job(id="w1-2", frm="w1"), writes=lambda t: put(
             os.path.join(t, "new.txt"), "again\n"))
-        self.assertEqual(res.write["commit"], "ok")
+        self.assertEqual(res.write[0]["commit"], "ok")
         self.assertEqual(self.git("rev-parse", "w1-2~1"), self.git("rev-parse", "w1"))
         self.no_marks()
 
     def test_end_states(self):
         for n, state in enumerate(("timeout", "ceiling", "failed")):
             res = self.fan(self.job(id="e%d" % n), writes=self.writes, state=state)
-            self.assertEqual(res.write["commit"], "ok")
+            self.assertEqual(res.write[0]["commit"], "ok")
             self.assertIn("state %s" % state, self.git("log", "-1", "--format=%B", "e%d" % n))
 
     def test_no_identity(self):
@@ -589,7 +591,7 @@ class CommitTest(World):
                                           "GIT_AUTHOR_NAME": "", "EMAIL": ""}):
             self.git("config", "user.useConfigOnly", "true")
             res = self.fan(self.job(), writes=self.writes)
-        w = res.write
+        w = res.write[0]
         self.assertEqual(w["commit"], "refused:git")
         self.assertTrue(w["error"])
         self.assertEqual(res.shards[0].state, "ok")
@@ -602,7 +604,7 @@ class CommitTest(World):
             return W.commit_paths(tree, paths + ["extra.txt"], message)
         res = self.fan(self.job(), writes=self.writes,
                        settle_write=lambda w, **k: W.settle(w, commit_step=step, **k))
-        w = res.write
+        w = res.write[0]
         self.assertEqual(w["commit"], "refused:mismatch")
         self.assertIn("extra.txt", w["committed"])
         self.assertEqual(self.git("rev-parse", "w1"), w["head"])
@@ -611,7 +613,7 @@ class CommitTest(World):
 
     def test_lane_end_on_json_and_wait(self):
         res = self.fan(self.job(), writes=self.writes)
-        obj = {"shards": [dict(res.shards[0]._asdict(), write=res.write)]}
+        obj = {"shards": [dict(res.shards[0]._asdict(), write=res.write[0])]}
         out = io.StringIO()
         RUNS_run = {"id": "w1", "end": dict(obj, rc=0, spent_usd=0.01, budget_usd=1.0),
                     "log": None}
@@ -696,7 +698,7 @@ class RefusedTest(World):
         put(os.path.join(self.repo, ".claude", "edit-gates"), "deep/**/*.lock\n")
         self.git("add", ".claude/edit-gates")
         self.git("commit", "-q", "-m", "gates")
-        w = W.plan(self.job(id="g1", frm="gates"), self.lane(), self.roots)
+        w = W.plan(self.job(id="g1", frm="gates"), self.lane(), self.roots)[0]
         self.assertIsNone(W.make(w))
         put(os.path.join(w["worktree"], "deep", "a", "b", "x.lock"))
         rec = self.settle(w)
@@ -902,7 +904,7 @@ class LeftTest(World):
 
     def left_run(self, id, writes, pid=None):
         """A writing run's worktree and run.json; its fan-out's start.json names `pid`."""
-        w = W.plan(self.job(id=id), self.lane(), self.roots)
+        w = W.plan(self.job(id=id), self.lane(), self.roots)[0]
         self.assertIsNone(W.make(w))
         writes(w["worktree"])
         self.record(id, dict(w, state="running"), pid)
@@ -931,7 +933,7 @@ class LeftTest(World):
         self.removal_alone(w)
 
     def test_settle_refused_as_leak_prints_removal_alone(self):
-        w = W.plan(self.job(id="lk8"), self.lane(), self.roots)
+        w = W.plan(self.job(id="lk8"), self.lane(), self.roots)[0]
         self.assertIsNone(W.make(w))
         put(os.path.join(w["worktree"], "notes.txt"), "x " + KEY)
         rec = self.settle(w)
@@ -1032,7 +1034,7 @@ class GateTableTest(World):
             "~/deep/mid/gp/user.txt\n%s/deep/mid/gp/abs/*.txt\ngp/rel-in-user.txt\n" % self.home)
 
     def worktree_of(self, id):
-        w = W.plan(self.job(id=id, repo=self.deep), self.lane([self.deep]), self.roots)
+        w = W.plan(self.job(id=id, repo=self.deep), self.lane([self.deep]), self.roots)[0]
         self.assertIsNone(W.make(w))
         return w
 
@@ -1124,7 +1126,7 @@ class SmallTest(World):
         rec = self.run_json()
         self.assertEqual((rec["worktree"], rec["branch"], rec["commit"]), (tree, "w1", "none"))
         self.assertEqual(rec["error"], "worktree:wall.dir")
-        line = M.shard(res.shards[0], res.write)
+        line = M.shard(res.shards[0], res.write[0])
         self.assertIn("worktree left: %s, branch w1" % tree, line)
         self.assertTrue(os.path.isdir(tree))
         self.assertEqual(self.git("rev-parse", "w1"), self.git("rev-parse", "main"))
@@ -1177,8 +1179,8 @@ class RealWallTest(World):
         res = self.fan(self.job(), run_shard=RUN.run_shard, wrap=wall.wrap,
                        check_dirs=wall.check_dirs)
         self.assertEqual(res.shards[0].state, "ok", self.run_json())
-        self.assertEqual(res.write["commit"], "ok", res.write)
-        self.assertEqual(sorted(res.write["paths"]), ["README.md", "a/b/c/deep.txt", "new.txt"])
+        self.assertEqual(res.write[0]["commit"], "ok", res.write[0])
+        self.assertEqual(sorted(res.write[0]["paths"]), ["README.md", "a/b/c/deep.txt", "new.txt"])
         self.no_marks()
 
     def fan(self, job, **kw):

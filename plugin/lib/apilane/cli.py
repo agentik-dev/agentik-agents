@@ -326,7 +326,8 @@ def _raised_usd(job):
 
 
 def _foreground(job, roots, lane, parts, stdout, err, as_json):
-    from apilane import messages, report, runs
+    # bound here, before any closure reads them: `ensure_probe` asks `_fanout` (al20 review 1 B1)
+    from apilane import fanout as _fanout, messages, report, runs
     session = session_id()
     held = {}
     claude = parts.find_claude()
@@ -338,7 +339,9 @@ def _foreground(job, roots, lane, parts, stdout, err, as_json):
             held["late"] = fields.get("late") or []
             pid = os.getpid()
             plan = held.get("plan") or {}
-            repo = (plan.get("write") or {}).get("repo") or getattr(job, "repo", None)
+            # one record a shard for several writers, one record for one (al20 review 1 B2)
+            repo = ((_fanout.writes_of(plan) or [{}])[0].get("repo")
+                    or getattr(job, "repo", None))
             dirs = plan.get("dirs") or getattr(job, "dirs", None)
             runs.write(roots, job.id, "start.json", {
                 "schema": runs.START_SCHEMA, "id": job.id, "pid": pid,
@@ -362,11 +365,14 @@ def _foreground(job, roots, lane, parts, stdout, err, as_json):
             err(messages.say("done", **fields))
 
     def ensure_probe(path):
-        if getattr(job, "repo", None):   # a writing job waits on a writer's pass (design/32 C12)
-            from apilane import types as _types
-            return parts.probe_ensure(claude=path, roots=roots, build_argv=parts.build_argv,
-                                      build_env=parts.build_env, wrap=parts.wrap, emit=emit,
-                                      writer=True, writer_type=_types.TYPES[job.shards[0].type])
+        if getattr(job, "repo", None):   # a writing job waits on a writer's pass (design/32 C12),
+            from apilane import types as _types     # one a writing type it holds (al20 R7)
+            rec = None
+            for name in _fanout.writer_types(job):
+                rec = parts.probe_ensure(claude=path, roots=roots, build_argv=parts.build_argv,
+                                         build_env=parts.build_env, wrap=parts.wrap, emit=emit,
+                                         writer=True, writer_type=_types.TYPES[name])
+            return rec
         return parts.probe_ensure(claude=path, roots=roots, build_argv=parts.build_argv,
                                   build_env=parts.build_env, wrap=parts.wrap, emit=emit)
 
@@ -374,12 +380,8 @@ def _foreground(job, roots, lane, parts, stdout, err, as_json):
                        key=lambda: parts.key_load(roots), ensure_probe=ensure_probe,
                        started=parts.started, emit=emit, **({"mark": False} if as_json else {}))
     shards = list(result.shards or [])
-    obj = {"schema": "agentik.fanout/1", "id": result.id, "rc": result.rc,
-           "session": session, "spent_usd": result.spent_usd,
-           "budget_usd": result.budget_usd, "shards": [_as_dict(s) for s in shards]}
-    wrec = getattr(result, "write", None)
-    if wrec is not None and obj["shards"]:
-        obj["shards"][0]["write"] = wrec
+    obj = result_obj(result, session)
+    wrecs = getattr(result, "write", None) or [None] * len(shards)
     try:
         # the done line's note rides in the record too, so a detached run's `wait` says it (ab1 R2)
         note = {"exclude": held["exclude"]} if held.get("exclude") else {}
@@ -393,15 +395,27 @@ def _foreground(job, roots, lane, parts, stdout, err, as_json):
     if as_json:
         # review 1 F4: the JSON carries every notice the plain plan prints, and the month's are
         # marked said for the day only once it is written
-        from apilane import fanout as _fanout, month as _month
+        from apilane import month as _month
         stdout.write(json.dumps(dict(obj, **_fanout.notices(held.get("plan"), held.get("late")))) + "\n")
         stdout.flush()
         _month.mark(roots, _fanout.levels(held.get("plan") or {}))
     else:
-        for n, s in enumerate(shards):
-            stdout.write(messages.shard(s, wrec if n == 0 else None) + "\n")
+        for s, w in zip(shards, wrecs):
+            stdout.write(messages.shard(s, w) + "\n")
     stdout.flush()
     return result.rc
+
+
+def result_obj(result, session):
+    """The fan-out's record, fanout.json's and `--json`'s: each writing shard carries its own
+    `write` record (al20 R6)."""
+    obj = {"schema": "agentik.fanout/1", "id": result.id, "rc": result.rc,
+           "session": session, "spent_usd": result.spent_usd,
+           "budget_usd": result.budget_usd, "shards": [_as_dict(s) for s in result.shards or []]}
+    for s, w in zip(obj["shards"], getattr(result, "write", None) or []):
+        if w is not None:
+            s["write"] = w
+    return obj
 
 
 def default_child(env=None):
@@ -579,6 +593,11 @@ def status_line(row, now=None):
     return line
 
 
+def _founds(found):
+    """A lost run's found records: one, or a list for several writers (al20 R6)."""
+    return found if isinstance(found, list) else [found] if found else []
+
+
 def _shard(s):
     return types.SimpleNamespace(state=s.get("state"), cost_usd=s.get("cost_usd"),
                                  estimated=s.get("estimated"), result_path=s.get("result_path"),
@@ -586,11 +605,15 @@ def _shard(s):
 
 
 def _write_lost_lines(found):
-    """A lost writing run's worktree, its changed paths and the lines a person runs (F19)."""
+    """A lost writing run's worktrees, each one's changed paths and the lines a person runs
+    (F19), for each writing shard (al20 R6)."""
     from apilane import messages
-    return [messages.say("write.left", worktree=found["worktree"],
-                         paths=", ".join(found["paths"]) or "none")] + [
-        "  " + line for line in found["lines"]]
+    out = []
+    for f in _founds(found):
+        out += [messages.say("write.left", worktree=f["worktree"],
+                             paths=", ".join(f["paths"]) or "none")] + [
+            "  " + line for line in f["lines"]]
+    return out
 
 
 def run_verbs(picked, roots, parts, stdout, err):
@@ -662,28 +685,36 @@ def run_verbs(picked, roots, parts, stdout, err):
 
 def show_diff(roots, word, session, as_json, stdout, err):
     """`fanout diff` (al19 D1): 0 with each writing shard's diff, 1 where a shard's commit is not
-    ok, 2 where no run or no writing shard is named or git cannot diff."""
+    ok (each shard still listed where another committed, al20 review 2 B2), 2 where no run or no
+    writing shard is named or git cannot diff."""
     from apilane import messages, runs
     try:
         fid, shards = runs.diff(roots, word, session=session)
     except runs.RunError as e:
         err(messages.say(e.code, **e.fields))
         return 1 if e.code == "diff.commit" else 2
+    rc = 0 if all(s["commit"] == "ok" for s in shards) else 1
     if as_json:
         stdout.write(json.dumps({"schema": RUNS_SCHEMA, "ok": True, "tool": "agents", "id": fid,
                                  "shards": shards}) + "\n")
     else:
         for s in shards:
-            stdout.write("%s %s (%s): %s, branch %s, %s..%s\n" % (
-                fid, s["label"], s["type"], s["worktree"], s["branch"], s["base"][:12],
-                s["head"][:12]))
+            stdout.write("%s %s (%s): %s, branch %s, %s..%s, state %s, commit %s\n" % (
+                fid, s["label"], s["type"], s["worktree"], s["branch"], str(s["base"])[:12],
+                str(s["head"])[:12], s["state"], s["commit"]))
             for line in s["stat"]:
                 stdout.write(line + "\n")
             if s["inspect_before_check"]:
                 stdout.write("inspect_before_check: %s\n" % ", ".join(s["inspect_before_check"]))
-            stdout.write("gate: %s\n" % s["gate"])
+            if s["commit"] != "ok":
+                why = ("none: the shard's commit is %s, not ok; nothing of it was committed to "
+                       "check" % s["commit"])
+            else:
+                why = "none: the shard ended %s, not ok; read its branch before any check" % (
+                    s["state"])
+            stdout.write("gate: %s\n" % (s["gate"] or why))
     stdout.flush()
-    return 0
+    return rc
 
 
 def _live_rows(roots, parts, stdout):

@@ -50,11 +50,12 @@ HELP = (
     # al19 M2: mend on Sonnet, the second writing type, and no "fable" for it
     "The types are review, analyze and design on Opus and explore on Sonnet, which only read, and "
     "implement on Opus\n"
-    'and mend on Sonnet, which each edit one new worktree of a repo api.write_repos lists (the job '
-    'names "repo" and\n'
-    '"from"). A shard of any type but explore and mend may carry "fable": true, for work that is '
-    "really complex: it\n"
-    "then runs on Fable.\n"
+    # al20 R8: one new worktree a shard
+    "and mend on Sonnet, which edit a repo api.write_repos lists, one new worktree a shard, each "
+    "committed on its own\n"
+    'branch (the job names "repo" and "from"; its shards are all of a writing type). A shard of any '
+    "type but explore\n"
+    'and mend may carry "fable": true, for work that is really complex: it then runs on Fable.\n'
     # al17 B5: the floors, the soft ceilings and the month
     "A job under its floors is raised to them before it runs, with a line saying so: a raise warns and is never refused,\n"
     "past any bound. The floors: mend $3; explore $5; review, analyze, design and implement $10;\n"
