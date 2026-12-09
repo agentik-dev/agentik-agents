@@ -10,7 +10,8 @@ file, a command whose folder the wall cannot guard, an argument the file system'
 cannot encode or of more than `WORD_MAX` bytes, a command whose argv and variables pass the
 system's `ARG_MAX`), `check.env` (a name that is not `[A-Za-z_][A-Za-z0-9_]*`, a value that is
 no string, holds a NUL, cannot be encoded or is more than `WORD_MAX` bytes) and `check.folder`
-(the worktree, the run's folder or its log folder is a link or no real folder, read by `lstat` as
+(the worktree or the run's folder is not an absolute path in its `normpath` spelling;
+the worktree, the run's folder or its log folder is a link or no real folder, read by `lstat` as
 given before any real path is taken; the run's folder is in the worktree, or the worktree in
 `<run>/check` or `<run>/log`; the check's folder is there at round 1, or is no real folder at a
 later round). The one refusal raised after a command has run is `check.folder` with `command`,
@@ -258,6 +259,16 @@ def _real_folder(path, why):
         raise CheckError("check.folder", path=path, why=why + ", and it is gone")
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
         raise CheckError("check.folder", path=path, why=why + ", and it is no real folder")
+
+
+def _spelled(path, why):
+    """`path` is absolute and its own `normpath`: no trailing separator, no `.` or `..` part, no
+    doubled separator (review 2's B1: `<link>/` or `<link>/.` makes `lstat` follow the link);
+    `check.folder`."""
+    if not isinstance(path, str) or not os.path.isabs(path) or path.startswith("//") \
+            or os.path.normpath(path) != path:
+        raise CheckError("check.folder", path=path if isinstance(path, str) else repr(path),
+                         why=why + ", which is not an absolute path in its normal spelling")
 
 
 def _folder(given, why):
@@ -596,6 +607,9 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
     if home is None:
         home = pwd.getpwuid(os.getuid()).pw_dir
     grace = _run.GRACE_SEC if grace_sec is None else grace_sec
+    # a folder the caller gives is spelled as its `normpath` before it is read (review 2's B1)
+    _spelled(worktree, "the worktree")
+    _spelled(run_dir, "the run's folder")
     for name, v in (("wall_sec", wall_sec), ("memory_mb", memory_mb), ("round_no", round_no)):
         if isinstance(v, bool) or not isinstance(v, (int, float)) or not v > 0:
             raise ValueError("check.run: %s is a number above 0, not %r" % (name, v))

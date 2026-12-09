@@ -8,6 +8,7 @@ injected. No test starts a CLI, reads the live state or sends a byte off the mac
 with their reason, as tests/test_al2b_linux.py does.
 """
 
+import errno
 import importlib.util
 import io
 import json
@@ -494,6 +495,51 @@ class SwapTest(Case):
                 self.check_run([["/bin/echo", "x"]], worktree=wt, round_no=2)
             self.assertEqual(cm.exception.code, "check.folder")
             shutil.rmtree(os.path.join(self.run_dir, leaf))
+
+
+class SpellingTest(Case):
+    """Review 2's B1: a worktree or run folder that is not absolute and its own `normpath` (a
+    trailing `/` or `/.` makes `lstat` follow a final link) is refused as `check.folder` before
+    anything else."""
+
+    SWAP_WT = SwapTest.SWAP_WT
+    sandboxed = SwapTest.sandboxed
+    folder_refused = SwapTest.folder_refused
+
+    def test_the_reviewers_spellings_at_round_two(self):
+        self.sandboxed()
+        for tail in ("/", "/."):
+            with self.subTest(tail=tail):
+                self.wt = self.home.mkdir("state", "wt-%d" % len(tail))
+                self.run_dir = self.home.mkdir("state", "run-%d" % len(tail))
+                self.home.mkdir("state", "wt-%d" % len(tail), ".git")
+                c = os.path.join(self.run_dir, "check")
+                rec = self.check_run([["/bin/sh", "-c", self.SWAP_WT, "x", self.wt, c,
+                                       self.outside]])
+                self.assertEqual((rec[0]["exit"], rec[0]["tail"]), (0, "swapped\n"), rec)
+                f = self.folder_refused([["/bin/sh", "-c", 'echo pwned > "$PWD/pwned.txt"']],
+                                        worktree=self.wt + tail, round_no=2)
+                self.assertEqual(f["path"], self.wt + tail)
+                self.assertEqual(os.listdir(self.outside), [])
+
+    def test_the_run_folder_as_a_link_and_a_slash_at_round_one(self):
+        link = os.path.join(self.home.root, "state", "run-link")
+        os.symlink(self.outside, link)
+        self.refused("check.folder", [["/bin/echo", "x"]], run_dir=link + "/")
+        self.assertEqual(os.listdir(self.outside), [])
+
+    def test_other_spellings(self):
+        rel = os.path.relpath(self.wt)
+        state = os.path.dirname(self.wt)
+        for kw in (dict(worktree=rel), dict(worktree=self.wt + "/../wt"),
+                   dict(worktree=state + "//wt"), dict(worktree=self.wt + "/./"),
+                   dict(worktree="/" + self.wt), dict(run_dir=self.run_dir + "/"),
+                   dict(run_dir=state + "/./run"), dict(worktree=5), dict(run_dir=None)):
+            with self.subTest(**{k: str(v) for k, v in kw.items()}):
+                f = self.refused("check.folder", [["/bin/echo", "x"]], **kw)
+                self.assertIn("absolute", f["why"])
+        # refused before the commands are read
+        self.refused("check.folder", [], worktree=self.wt + "/")
 
 
 class CapTest(Case):
