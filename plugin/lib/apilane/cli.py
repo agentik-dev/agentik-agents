@@ -765,7 +765,7 @@ def api(rest, roots, lane, parts, stdin, stdout, err, t=None):
         return 0
     if sub == "probe" and len(rest) == 1:
         claude = parts.find_claude()
-        writer = {"writer": True} if getattr(lane, "write_repos", ()) else {}   # R7
+        writer = {"writer": True, "check": True} if getattr(lane, "write_repos", ()) else {}   # R7, al21
         rec = parts.probe_run(claude=claude, roots=roots, build_argv=parts.build_argv,
                               build_env=parts.build_env, wrap=parts.wrap, **writer) or {}
         if term is not None:
@@ -784,6 +784,12 @@ def api(rest, roots, lane, parts, stdin, stdout, err, t=None):
                                           name="writer " + str(c.get("name")),
                                           detail=c.get("detail") or "") + "\n")
             ok = ok and w.get("ok") is True
+        if isinstance(rec.get("check"), dict):     # al21 R11: said, never counted in `ok`
+            for c in rec["check"].get("checks") or []:
+                stdout.write(messages.say("probe.check", mark=ok_mark if c.get("ok") is True
+                                          else bad_mark, name="check " + str(c.get("name")),
+                                          detail=c.get("detail") or "") + "\n")
+            stdout.write(_check_said(rec, "probe") + "\n")
         stdout.write(messages.say("probe.ok" if ok else "probe.bad", version=rec.get("cli_version")) + "\n")
         return 0 if ok else 1
     if sub == "key" and rest[1:2] == ["set"]:
@@ -892,7 +898,8 @@ def status(roots, lane, parts, *, as_json=False):
                            "gated": gated, "steps_left": len(steps), "month": month,
                            "spent_month_usd": spent_month_usd,
                            "month_ceiling_usd": month_ceiling_usd,
-                           "last_refusal": last_refusal})
+                           "last_refusal": last_refusal,
+                           "check": probe.get("check") if isinstance(probe, dict) else None})
     out = []
     if steps:
         out += [messages.say("first.run"), "Steps left:"] + steps
@@ -905,6 +912,7 @@ def status(roots, lane, parts, *, as_json=False):
         out.append("probe:     failed at CLI %s; owed: agentik agents api probe" % probe.get("cli_version"))
     else:
         out.append("probe:     owed: agentik agents api probe")
+    out.append(_check_said(probe, "status"))
     if lane.console_limit_usd is None:
         out.append(messages.say("limit.none"))
     else:
@@ -930,6 +938,21 @@ def status(roots, lane, parts, *, as_json=False):
     if not gated:
         out.append(messages.say("gates.note", config=roots.config, gates=gates))
     return "\n".join(out)
+
+
+def _check_said(rec, where):
+    """al21 R11: the check step's one line, from the record's check pass: proved on its backend,
+    not proved with the failed names, or owed where the record holds no pass."""
+    from apilane import messages, probe as _probe
+    if _probe.check_verdict(rec):
+        return messages.say(where + ".check_proved", backend=rec["check"].get("backend"))
+    failed = _probe.check_failed(rec)
+    if failed is None:
+        return messages.say("status.check_owed") if where == "status" else \
+            messages.say("probe.check_unproved", failed="no pass")
+    if not failed:
+        failed = ["its platform, backend or version"]
+    return messages.say(where + ".check_unproved", failed=", ".join(failed))
 
 
 def _writer_verdict(probe):

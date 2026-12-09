@@ -294,7 +294,8 @@ class KeyTest(World):
         self.assertEqual(lane.write_repos, ("/a/b", "/c"))
         self.assertEqual(lane[:6], (True, 20.0, 50.0, None, None, None))   # al17: the defaults
         self.assertEqual(C.DEFAULTS.write_repos, ())
-        self.assertEqual(C.Lane._fields[-2:], ("write_repos", "max_month_usd"))   # al17 B3
+        self.assertEqual(C.Lane._fields[-4:], ("write_repos", "max_month_usd", "check_wall_sec",
+                                               "check_memory_mb"))   # al17 B3; al21 R9
 
     def test_refused(self):
         for value in ("[a/b]", "3", "/a/b", "[[/a]]", "[/a, 3]"):
