@@ -32,6 +32,12 @@ def patched(text, pairs):
 
 
 FAKE2 = patched(T1.FAKE, (
+    (r'''def refuse(code, **kw):
+    sys.stderr.write(messages.say(code, **kw) + "\n")''', r'''def refuse(code, **kw):
+    if code == "check.unproved":      # al21b's sentence, which main's messages.py does not hold
+        sys.stderr.write("agentik agents: the check step is not proved here: run the probe again\n")
+        sys.exit(2)
+    sys.stderr.write(messages.say(code, **kw) + "\n")'''),
     (r'''"".join("  fanout %s [ID]\n" % v for v in VERBS))''',
      r'''"".join("  fanout %s [ID]%s\n" % (v, " [--json]" if v == "status" and SCEN.get("status_json") else "")
              for v in VERBS))'''),
@@ -205,6 +211,63 @@ class MergeTest(Repo):
         self.assertEqual((rec["files"], rec["parses"]), (2, False))
 
 
+    def test_no_configuration_runs(self):
+        """Review 1 note 9: a merge driver, a filter with `process` and `core.fsmonitor`, named in the
+        system file, in an `include.path` file and in the XDG file, and hooks: none runs."""
+        mk = os.path.join(self.tmp, "ran")
+        os.makedirs(mk)
+        evil = os.path.join(self.tmp, "evil.gitconfig")
+        with open(evil, "w") as fh:
+            fh.write('[merge "evil"]\n\tdriver = touch %s/merge-included; exit 1\n'
+                     '[filter "evil"]\n\tsmudge = touch %s/smudge-included; cat\n\tclean = cat\n'
+                     '\tprocess = touch %s/process-included\n[core]\n\tfsmonitor = touch %s/fsmonitor-included\n'
+                     % (mk, mk, mk, mk))
+        home = os.path.join(self.tmp, "fakehome")
+        os.makedirs(os.path.join(home, ".config", "git"))
+        with open(os.path.join(home, ".gitconfig"), "w") as fh:
+            fh.write('[include]\n\tpath = %s\n' % evil)
+        with open(os.path.join(home, ".config", "git", "config"), "w") as fh:
+            fh.write('[filter "evil"]\n\tprocess = touch %s/process-xdg\n[core]\n\tfsmonitor = touch %s/fsmonitor-xdg\n'
+                     % (mk, mk))
+        with open(os.path.join(home, ".config", "git", "attributes"), "w") as fh:
+            fh.write("* merge=evil filter=evil\n")
+        sysconf = os.path.join(self.tmp, "system.gitconfig")
+        with open(sysconf, "w") as fh:
+            fh.write('[merge "evil"]\n\tdriver = touch %s/merge-system; exit 1\n[filter "evil"]\n'
+                     '\tprocess = touch %s/process-system\n[core]\n\tfsmonitor = touch %s/fsmonitor-system\n'
+                     % (mk, mk, mk))
+        with open(os.path.join(self.repo, ".gitattributes"), "w") as fh:
+            fh.write("* merge=evil filter=evil\n")
+        git(self.repo, "add", ".gitattributes")
+        git(self.repo, "commit", "-q", "-m", "attributes")
+        os.makedirs(os.path.join(self.tmp, "hooks"))
+        for h in ("post-merge", "post-checkout", "pre-merge-commit"):
+            with open(os.path.join(self.tmp, "hooks", h), "w") as fh:
+                fh.write("#!/bin/sh\ntouch %s/hook-%s\n" % (mk, h))
+            os.chmod(os.path.join(self.tmp, "hooks", h), 0o755)
+        base = git(self.repo, "rev-parse", "main")
+        units = LV.REPO_FILES["tidepool/units.py"]
+        x = self.branch("x", {"tidepool/units.py": units.replace("both included", "both kept")})
+        y = self.branch("y", {"tidepool/units.py": units.replace("* 5 / 9", "* 5.0 / 9")})
+        git(self.repo, "config", "include.path", evil)
+        git(self.repo, "config", "core.hooksPath", os.path.join(self.tmp, "hooks"))
+        keys = ("HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "XDG_CONFIG_HOME")
+        was = {k: os.environ.get(k) for k in keys}
+        os.environ.update(HOME=home, GIT_CONFIG_SYSTEM=sysconf, XDG_CONFIG_HOME=os.path.join(home, ".config"))
+        for k in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"):
+            os.environ.pop(k, None)
+        try:
+            s = LV.score_merge(self.repo, base, [("x", x), ("y", y)], host_runner, ("c3",))
+        finally:
+            for k, v in was.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        self.assertEqual(sorted(os.listdir(mk)), [])
+        self.assertEqual((s["merged"], s["conflicts"], s["parses"]), (["x", "y"], 0, True))
+
+
 class SlicesTest(Bench):
     """Acceptance: phase c on a fake lane with and without several writers a job."""
 
@@ -263,6 +326,8 @@ class CheckTest(Bench):
         self.assertEqual(kc[0]["lane_overlap"], ["tidepool/station.py", "tidepool/text.py"])
         self.assertIn("## The lane's check (phase k)", out)
         self.assertRegex(out, r"\| b1 fix \| 1/1 \|")
+        self.assertIn("check runs median", out)                 # note 1 b: al21b's rounds counts check runs
+        self.assertNotIn("check rounds", out)
         self.assertIn("tidepool/text.py: the lane's overlap report names it; the script's merge found no conflict", out)
         self.assertIn("check", self.summary(out))
         jobs = [json.load(open(os.path.join(self.out, "raw", f))) for f in os.listdir(os.path.join(self.out, "raw"))
@@ -270,6 +335,20 @@ class CheckTest(Bench):
         checks = [j["check"] for j in jobs if "check" in j]
         self.assertEqual(len(checks), 9)
         self.assertTrue(all(isinstance(c, dict) and c["commands"][0][:3] == ["python3", "-m", "unittest"] for c in checks))
+
+    def test_check_unproved_at_the_run_reads_na(self):
+        """Review 1 note 1 g: a kb or kc job refused check.unproved at the run is n/a, not exit 3."""
+        refuse = {"-kb-b%d-r1" % n: "check.unproved" for n in range(1, 9)}
+        refuse.update({"-kc-c%d-r1" % n: "check.unproved" for n in range(1, 5)})
+        self.scenario(dict(CHECKED, refuse=refuse))
+        rc, out, err = self.run_lv("--budget-usd", "50", "--only", "check")
+        self.assertEqual(rc, 0, err + out[-600:])
+        self.assertEqual(self.starts(), [])
+        self.assertEqual(LV.refusal("agentik agents: the check step is not proved here: x"), "check.unproved")
+        for p in ("kb", "kc"):
+            self.assertEqual((self.phase(p)["whole"], self.phase(p)["note"]),
+                             (True, "n/a: check.unproved: the lane refused the check at the run"))
+        self.assertIn("n/a: check.unproved", out.split("## The lane's check (phase k)")[1].split("\n## ")[0])
 
     def test_no_check_reads_na(self):
         rc, out, err = self.run_lv("--budget-usd", "50", "--only", "check")
@@ -659,6 +738,21 @@ class CompareTest(Bench):
         rc, _out, err = self.lv("compare", a)
         self.assertEqual(rc, 2)
 
+    def test_a_figure_it_cannot_read(self):
+        """Review 1 note 3: a count past its total, or a figure that is no finite number, exits 2."""
+        good = {"schema": LV.SCHEMA, "x": {"pass": "1/3"}}
+        for bad, name in (({"x": {"pass": "5/3"}}, "x.pass"), ({"y": {"passes": 5, "runs": 3}}, "y.pass"),
+                          ({"z": float("nan")}, "z"), ({"y": {"passes": 1.5, "runs": 3}}, "y.pass")):
+            pa, pb = os.path.join(self.tmp, "a.json"), os.path.join(self.tmp, "b.json")
+            with open(pa, "w") as fh:
+                json.dump(dict(bad, schema=LV.SCHEMA), fh)
+            with open(pb, "w") as fh:
+                json.dump(good, fh)
+            rc, out, err = self.lv("compare", pa, pb)
+            self.assertEqual((rc, out), (2, ""), bad)
+            self.assertEqual(len(err.strip().splitlines()), 1)
+            self.assertIn("figure %s cannot be read" % name, err)
+
 
 NEW_SECTIONS = ("## Parallel slices (phase c)", "## The lane's check (phase k)", "## Opus sample (phase d)",
                 "## Operations (phase e)", "## Judged notes (a model's judgment, no measurement)")
@@ -727,6 +821,9 @@ class PageTest(unittest.TestCase):
         self.assertEqual(len(held), 1)
         self.assertFalse(held[0].startswith("|"))
         self.assertNotIn("\u2014", page)
+        self.assertIn("is held by the budget", page)                     # review 1 note 7
+        for w in ("n/a: the lane has no mend type", "COPY_MIN", "stopped by its cap", "seen: refused"):
+            self.assertIn(w if w != "COPY_MIN" else "20 characters", page)
 
 
 if __name__ == "__main__":

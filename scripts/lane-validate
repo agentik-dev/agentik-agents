@@ -283,11 +283,16 @@ REFUSALS = (("the day's hard bound", "budget.day"), ("the fan-out's hard bound",
             ("is taken:", "id.taken"), ("is wrong:", "job.shape"))
 
 
+# refusals of a lane newer than the main this script is tested against (al21b's check step), kept out of
+# REFUSALS, whose every code lv1's RefusalTest holds to main's messages.py (review 1 note 1 g)
+LATER_REFUSALS = (("the check step is not proved here", "check.unproved"),)
+
+
 def refusal(err):
     """A refusal's code, from its stderr text: the lane prints refusals as text, never JSON. A
     sentence the table does not know is `other`; its line is kept by `said` (review 2 B1)."""
     t = err or ""
-    for words, c in REFUSALS:
+    for words, c in REFUSALS + LATER_REFUSALS:
         if words in t:
             return c
     return "other"
@@ -1775,6 +1780,9 @@ def run_writing(run, key, repeat, name="b", check=False):
         ph.rec["left"] = refused + queue
         ph.save()
         raise
+    if check and any(isinstance(j, dict) and j.get("refused") == "check.unproved" for j in ph.rec["jobs"]):
+        # the lane refused the check at the run: n/a for the comparison, and the run goes on (review 1 note 1 g)
+        ph.rec["note"], refused = "n/a: check.unproved: the lane refused the check at the run", []
     ph.rec["left"] = refused
     ph.rec["whole"] = not refused
     if ph.rec["whole"]:
@@ -1973,6 +1981,9 @@ def run_slices(run, key, rounds, name="c", check=None):
             s["verified"] = verified
         ph.rec["items"].append(s)
         ph.save()
+    if check and any(isinstance(j, dict) and j.get("refused") == "check.unproved" for j in ph.rec["jobs"]):
+        # the lane refused the check at the run: n/a for the comparison, and the run goes on (review 1 note 1 g)
+        ph.rec["note"], refused = "n/a: check.unproved: the lane refused the check at the run", []
     ph.rec["left"] = refused
     ph.rec["whole"] = not refused
     if ph.rec["whole"]:
@@ -2480,7 +2491,7 @@ def check_lines(recs):
                 notes.append("- " + r[k])
     if notes and not ((kb or {}).get("items") or (kc or {}).get("items")):
         return notes
-    L = notes + ([""] if notes else []) + ["| task | verified by the lane | pass with the check | pass without (phase b) | check rounds median | "
+    L = notes + ([""] if notes else []) + ["| task | verified by the lane | pass with the check | pass without (phase b) | check runs median | "
          "cost median with | cost median without |", "|---|---|---|---|---|---|---|"]
     for t in TASKS:
         it = [i for i in (kb or {}).get("items") or [] if i.get("task") == t[0]]
@@ -2601,7 +2612,7 @@ def preflight(home, budget=None):
                    "shards": [{"label": "one", "type": w, "prompt": "Say ok."}]}
             rc, err = trial("check", chk)
             # al21b's check.unproved, which main's messages do not hold yet: the key is known, the pass owed
-            unproved = rc != 0 and "the check step is not proved here" in err
+            unproved = rc != 0 and refusal(err) == "check.unproved"
             rec["check_key"] = ("no" if re.search(r"\bcheck\b[^\n]*\bunknown\b", err) else
                                 "yes" if rc == 0 or unproved else "n/a")
             if unproved:
@@ -2926,11 +2937,21 @@ def report_obj(path):
     return got
 
 
+def unreadable(name, what):
+    raise Refused("lane-validate: compare: the figure %s cannot be read (%s); nothing printed" % (name[:80], what))
+
+
 def figures(obj, path=""):
-    """{dotted name: ("num", v) or ("frac", k, n)} of every figure an object holds."""
+    """{dotted name: ("num", v) or ("frac", k, n)} of every figure an object holds. A fraction whose
+    count passes its total, or a figure that is no finite number, is refused (review 1 note 3)."""
     out = {}
     if isinstance(obj, dict):
         k, n = num(obj.get("passes")), num(obj.get("runs"))
+        for v in (k, n):
+            if v is not None and not (math.isfinite(v) and v >= 0 and v == int(v)):
+                unreadable((path + "." if path else "") + "pass", "%s of %s" % (obj.get("passes"), obj.get("runs")))
+        if k is not None and n and k > n:
+            unreadable((path + "." if path else "") + "pass", "%d of %d" % (k, n))
         if k is not None and n:
             out[(path + "." if path else "") + "pass"] = ("frac", int(k), int(n))
         for key, v in sorted(obj.items()):
@@ -2939,9 +2960,13 @@ def figures(obj, path=""):
     elif isinstance(obj, list):
         for i, v in enumerate(obj):
             out.update(figures(v, "%s.%d" % (path, i)))
+    elif isinstance(obj, float) and not math.isfinite(obj):
+        unreadable(path, str(obj))
     elif num(obj) is not None:
         out[path] = ("num", obj)
     elif isinstance(obj, str) and re.match(r"\d+/\d+\Z", obj) and int(obj.split("/")[1]):
+        if int(obj.split("/")[0]) > int(obj.split("/")[1]):
+            unreadable(path, obj)
         out[path] = ("frac", int(obj.split("/")[0]), int(obj.split("/")[1]))
     return out
 
