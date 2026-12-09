@@ -793,6 +793,25 @@ class JsonTest(Job):
         self.assertTrue(h["next"][0].startswith("git -C ") and " merge --no-ff " in h["next"][0], h["next"])
         self.assertEqual(len(h["next"]), 3)
 
+    def test_wait_and_status_json_carry_overlap_trial_and_tool_calls(self):
+        # phase 2: the record's `overlap` and `trial` (al23) and `verify.tool_calls` (al22)
+        obj = CLI.result_obj(self.go(), "sess-1")
+        self.assertIsNotNone(obj["trial"])
+        self.assertIsNotNone(obj["overlap"])
+        obj["shards"][0]["write"]["verify"]["tool_calls"] = 2
+        RUNS.write(self.roots, "c1", "start.json", {"id": "c1", "pid": 1, "session": "sess-1"})
+        time.sleep(0.01)
+        RUNS.write(self.roots, "c1", "fanout.json", obj)
+        want = json.loads(json.dumps(obj))
+        for verb in ("wait", "status"):
+            rc, lines, _ = self.main(verb, "c1", "--json")
+            got = json.loads(lines[0])
+            if verb == "status":
+                got = got["runs"][0]
+            self.assertEqual((got["overlap"], got["trial"]), (want["overlap"], want["trial"]),
+                             verb)
+            self.assertEqual(got["helpers"][0]["verify"]["tool_calls"], 2, verb)
+
 
 # -- ruling 4: the probe's two passes read the stream ------------------------------------------
 import test_al9a_wall as al9a  # noqa: E402

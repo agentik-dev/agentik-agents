@@ -725,6 +725,9 @@ def run_verbs(picked, roots, parts, stdout, err):
             if word is not None:    # al24 R5, R8: each helper of the job named
                 for r in rows:
                     r["helpers"] = runs.helpers_of(roots, r["id"])
+                    # phase 2: an ended job's `overlap` and `trial` (al23), where it holds them
+                    end = (runs.read(roots, r["id"]) or {}).get("end") or {}
+                    r.update((k, end[k]) for k in ("overlap", "trial") if k in end)
             if as_json:
                 stdout.write(json.dumps({"schema": RUNS_SCHEMA, "ok": True, "tool": "agents",
                                          "running": sum(len(r["running"]) for r in rows),
