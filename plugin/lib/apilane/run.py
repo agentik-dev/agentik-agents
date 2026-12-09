@@ -453,17 +453,19 @@ def _read_turn(child, prompt, secret, timeout_sec, fd, *, tree=None, tick=None,
     last_tick = time.monotonic()
     try:
         while True:
+            # review 1 B2: each wait ends at the next tick, so `tick` is never late
+            wait = max(0.0, min(WAKE_SEC, last_tick + WAKE_SEC - time.monotonic()))
             if eof:
                 # review 1 B3: stdout ended, the process may live on; the loop wakes as before
                 # (the deadline, the stop, `tick`) until it exits, with no second timeout
                 try:
-                    child.wait(WAKE_SEC)
+                    child.wait(wait)
                     break
                 except subprocess.TimeoutExpired:
                     item = False
             else:
                 try:
-                    item = q.get(timeout=WAKE_SEC)
+                    item = q.get(timeout=wait)
                 except queue.Empty:
                     item = False
             if item is None:
@@ -498,7 +500,9 @@ def _read_turn(child, prompt, secret, timeout_sec, fd, *, tree=None, tick=None,
                     except Exception:   # noqa: BLE001 -- a view's fault never ends a turn
                         pass
             now = time.monotonic()
-            if tick is not None and now - last_tick >= WAKE_SEC:
+            if now - last_tick >= WAKE_SEC and tick is None:
+                last_tick = now
+            elif now - last_tick >= WAKE_SEC:
                 try:
                     extra = tick()
                 except Exception:   # noqa: BLE001

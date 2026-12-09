@@ -202,7 +202,7 @@ class PipeTest(Stream):
         r = self.turn(["sleep 2.5", result()], tick=tick, timeout=1)
         self.assertEqual(r.state, "ok")
         gaps = [b - a for a, b in zip(calls, calls[1:])]
-        self.assertTrue(gaps and max(gaps) < 0.5, gaps)
+        self.assertTrue(gaps and max(gaps) < 0.3, gaps)     # review 1 B2
 
     def test_no_tick_the_deadline_holds(self):
         r = self.turn(["sleep 20", result()], timeout=1)
@@ -394,6 +394,14 @@ class ReadLoopTest(Lane):
                 tick=lambda: times.append(time.monotonic()) or 0.0)
         self.assertLess(self.took, 1.6)
         self.assertGreaterEqual(len(times), 2, "the tick is called while the child lives")
+
+    def test_the_tick_is_never_late_while_lines_arrive(self):
+        times = []
+        r = self.go("every", 0.19, 3.0, deadline=30,
+                    tick=lambda: times.append(time.monotonic()) or 0.0)
+        self.assertEqual(r.state, "ok")
+        gaps = [b - a for a, b in zip(times, times[1:])]
+        self.assertTrue(gaps and max(gaps) < 0.3, gaps)
 
 
 class EnvTest(Stream):
