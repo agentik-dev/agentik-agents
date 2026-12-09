@@ -857,8 +857,8 @@ def _resume(step, wtype, tree, base):
             got.append(_attempt(**dict(step, build_argv=build_argv, run_dir=run_dir),
                                 restricted=True, shard=shard, dirs=[tree],
                                 write=[run_dir, tree], cwd=tree,
-                                calls=[] if n else [{"tool": "Read",
-                                                     "path": os.path.join(tree, "README")}]))
+                                calls=[] if n else [{"tool": "Read", "input": {
+                                    "file_path": os.path.join(tree, "README")}}]))
             if not n and got[0]["session_id"] is None:
                 return False, "the first turn's result line named no session id (rc %s)" \
                     % got[0]["rc"]
