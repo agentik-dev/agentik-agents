@@ -449,6 +449,7 @@ def _read_turn(child, prompt, secret, timeout_sec, fd, *, tree=None, tick=None,
     box = {"lines": 0, "bad": 0, "dropped": 0, "turns": 0, "last": None, "ids": set(),
            "envelope": None, "result": "", "leak": False, "timed_out": False, "seen": False}
     size, carry, part, ended, eof = 0, b"", b"", False, False
+    start, cut = 0, False     # the size where the line began; whether it is dropped
     deadline = time.monotonic() + timeout_sec
     last_tick = time.monotonic()
     try:
@@ -483,11 +484,19 @@ def _read_turn(child, prompt, secret, timeout_sec, fd, *, tree=None, tick=None,
                     continue
                 carry = data[-len(needle):] if needle else b""
                 box["lines"] += 1 if whole else 0
-                if size + len(data) <= STREAM_CAP:
+                # review 1 B4: a line's fate is decided once; a line one of whose pieces does
+                # not fit is counted once, and its pieces written before are taken back
+                if not cut and size + len(data) <= STREAM_CAP:
                     os.write(fd, data)
                     size += len(data)
-                elif whole:
+                elif not cut:
+                    cut = True
                     box["dropped"] += 1
+                    if size > start:
+                        os.ftruncate(fd, start)
+                        size = start
+                if whole:
+                    cut, start = False, size
                 if not whole:
                     part += data if len(part) < PIECE else b""
                     continue

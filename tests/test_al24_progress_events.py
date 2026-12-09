@@ -403,6 +403,22 @@ class ReadLoopTest(Lane):
         gaps = [b - a for a, b in zip(times, times[1:])]
         self.assertTrue(gaps and max(gaps) < 0.3, gaps)
 
+    def test_a_long_line_partly_past_the_bound_is_dropped_whole_and_counted_once(self):
+        # B4: a line's fate is decided once; the CLI writes it in three parts, the second past
+        # the bound
+        with mock.patch.object(RUN, "PIECE", 300), mock.patch.object(RUN, "STREAM_CAP", 1000):
+            r = self.go("splice", 500, deadline=30)
+        self.assertEqual(r.state, "ok")
+        wrote = {json.dumps({"type": "system", "subtype": "a", "pad": "a" * 150}).encode(),
+                 b'{"type": "user", "x": "' + b"L" * 500 + b"M" * 500 + b"N" * 50 + b'"}',
+                 json.dumps({"type": "system", "subtype": "z"}).encode()}
+        got = self.read("events-1.jsonl")
+        self.assertTrue(got.endswith(b"\n"), got[-80:])
+        for line in got.splitlines():
+            self.assertTrue(line in wrote or line.startswith(b'{"type": "result"'), line[:80])
+        self.assertNotIn(b"LLLN", got)
+        self.assertEqual(self.run_rec()["stream"]["dropped"], 1)
+
 
 class EnvTest(Stream):
     def test_the_switch_is_in_every_turns_environment(self):
