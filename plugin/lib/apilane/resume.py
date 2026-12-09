@@ -135,6 +135,33 @@ def _int(v):
     return v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v < 10 ** 6 else 0
 
 
+def failed_check(roots, evs, run_id, v):
+    """The helper's last failing check (review 1 B5): its end record's last command where it
+    ended, else the last `check.end` event of its own (a kill between rounds), where that exited
+    non-zero or was cut: {argv, exit, cut, tail}, the tail the log's last lines, read as
+    `_read_own` reads from the helper's own log folder; else None."""
+    from apilane import check as _check, verify as _verify
+    bad = _verify.failing(v) if v else None
+    if bad is None and not v:
+        last = [e for e in evs if e.get("event") == "check.end" and e.get("run") == run_id
+                and not e.get("trial")]
+        e = last[-1] if last else None
+        if e and (e.get("cut") or e.get("exit") != 0):
+            bad = e
+    if not isinstance(bad, dict):
+        return None
+    tail = bad.get("tail") if isinstance(bad.get("tail"), str) else None
+    log, logs = bad.get("log"), os.path.realpath(os.path.join(roots.state, "runs", run_id, "log"))
+    if tail is None and isinstance(log, str) and os.path.dirname(log) == logs:
+        raw = _runs.own_bytes(log, _check.TAIL_BYTES, tail=True)
+        tail = _check.tail_text(raw) if raw is not None else None
+    argv = bad.get("argv")
+    return {"argv": [str(a) for a in argv] if isinstance(argv, list) else None,
+            "exit": bad.get("exit") if isinstance(bad.get("exit"), int) else None,
+            "cut": bad.get("cut") if isinstance(bad.get("cut"), str) else None,
+            "tail": tail or ""}
+
+
 def _start(repo, branch, since, from_branch):
     """(the shard's `from`, the plan's note): the old branch's tip where it holds a commit past
     the helper's `from_sha` (`since`) and is not merged into the job's `from`, else None (the
@@ -219,7 +246,7 @@ def plan(roots, fid, *, alive, budget_usd=None, only=None, prompt=None):
     if who:
         raise ResumeError("resume.live", id=run["id"], running=who)
     checked = _job.has_check(old)
-    from apilane import fanout as _fanout, verify as _verify, write as _write
+    from apilane import fanout as _fanout, write as _write
     names = _write.names(old)
     run_ids = ["%s-%02d" % (old.id, k) for k in range(1, len(old.shards) + 1)]
     repo = os.path.realpath(old.repo)
@@ -254,7 +281,7 @@ def plan(roots, fid, *, alive, budget_usd=None, only=None, prompt=None):
         v = w.get("verify") if isinstance(w.get("verify"), dict) else {}
         cp = rec.get("checkpoint") if isinstance(rec.get("checkpoint"), dict) else {}
         rounds = _int(v.get("rounds")) or _int(cp.get("round"))
-        bad = _verify.failing(v) or None
+        bad = failed_check(roots, evs, run_id, v)
         text = (prompt if prompt is not None else s.prompt) + section(
             old.id, repo, since, tip, cut, rounds, bad)
         shard = {k: v for k, v in _job.to_obj(old._replace(shards=(s,)))["shards"][0].items()

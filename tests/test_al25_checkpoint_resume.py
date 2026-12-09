@@ -766,6 +766,49 @@ class MarkTest(Resume):
         self.assertEqual((rc, json.loads(lines[0])["code"]), (2, "resume.live"))
 
 
+class KillTest(Resume):
+    """Review 1 B5 and B4 (`probe_kill.py turn2`): a lane killed in helper 2's second turn, its
+    records as the kill leaves them: no `shard.end` for it and none of its events after round
+    1's check, `run.json` still `running` with its checkpoint at round 2's turn, round 1 alone on
+    its branch, the check's log as round 1 wrote it."""
+
+    def killed(self):
+        job = J.from_obj(obj({"commands": [sh("printf NO-%s-SAID CHECK; test -f fixed.txt")],
+                              "rounds": 2}, shards=2, repo=self.repo))
+        RUNS.make(self.roots, job.id)
+        RUNS.write(self.roots, job.id, "start.json", {"schema": RUNS.START_SCHEMA, "id": job.id,
+                                                      "pid": 1, "pid_started": "x",
+                                                      "budget_usd": 3.0})
+        self.fan(job, writes=lambda t, n, k: put(t, "fixed.txt" if n == 1 else "a.txt")
+                 if k == 1 else None)
+        cut = {}
+
+        def go(e):
+            if e.get("run") == "c1-02" and "n" in cut or e["event"] in ("trial", "done"):
+                return None
+            if (e["event"], e.get("run")) == ("check.end", "c1-02"):
+                cut["n"] = e["n"]
+            return e
+        self.events_edit(go)
+        path = os.path.join(self.roots.state, "runs", "c1-02", "run.json")
+        rec = self.run_json("c1-02")
+        for k in ("verify", "cost_usd"):
+            rec.pop(k, None)
+        rec.update(state="running", grant_usd=1.0, checkpoint=dict(
+            rec["checkpoint"], phase="turn", round=2, head=self.sha("c1-02")))
+        al21b.RUN._write_json(path, rec)
+        return self.plan()
+
+    def test_a_kill_between_rounds_puts_the_last_failing_check_in_the_prompt(self):
+        new, _i = self.killed()
+        p = new["shards"][0]["prompt"]
+        self.assertEqual(new["shards"][0]["from"], self.sha("c1-02"))
+        self.assertIn("The last check failed: %s exited 1." % json.dumps(
+            sh("printf NO-%s-SAID CHECK; test -f fixed.txt")), p)
+        self.assertIn("NO-CHECK-SAID", p.split("The last check failed")[1])
+        self.assertNotIn("tail", self.run_json("c1-02").get("checkpoint") or {})
+
+
 class TellTest(Resume):
     """Ruling 11: `next` names the resume where a helper is not kept; `--help` names the verb."""
 
