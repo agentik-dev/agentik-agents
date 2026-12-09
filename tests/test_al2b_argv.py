@@ -107,8 +107,10 @@ class BwrapArgvTest(unittest.TestCase):
     def test_loopback_alone_unshares_the_network(self):
         pairs, _ = ops(self.wrap(net="loopback"))
         self.assertEqual([n for n, _ in pairs].count("--unshare-net"), 1)
+        pairs, _ = ops(self.wrap(net="none"))     # al21 R1: none is the loopback namespace
+        self.assertEqual([n for n, _ in pairs].count("--unshare-net"), 1)
         with self.assertRaises(ValueError):
-            self.wrap(net="none")
+            self.wrap(net="other")
 
     def test_the_home_and_temp_folders_are_emptied_before_any_bind_inside(self):
         job = self.home.mkdir("work", "job")

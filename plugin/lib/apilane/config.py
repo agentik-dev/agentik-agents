@@ -17,10 +17,13 @@ import stat
 
 Lane = collections.namedtuple(
     "Lane", "enabled max_fanout_usd max_day_usd console_limit_usd proxy ca_file write_repos "
-    "max_month_usd", defaults=(None,))
+    "max_month_usd check_wall_sec check_memory_mb", defaults=(None, 600, 4096))
 DEFAULTS = Lane(False, 20.0, 50.0, None, None, None, ())   # al17: a lane with no ceilings set runs a $5 or $10 job
 KEYS = ("enabled", "max_fanout_usd", "max_day_usd", "console_limit_usd", "proxy", "ca_file",
-        "write_repos", "max_month_usd")
+        "write_repos", "max_month_usd", "check_wall_sec", "check_memory_mb")
+# al21 R9: a lane-run check's two caps, the most a job may ask: seconds of wall clock and MB of
+# resident memory a command; positive integers.
+CHECK_CAPS = ("check_wall_sec", "check_memory_mb")
 # al17 B3: max_month_usd, optional, never refuses: the month's pace and its 80% and 100% are said
 MONEY = ("max_fanout_usd", "max_day_usd", "console_limit_usd", "max_month_usd")
 # al17 B2: the two ceilings are soft: past one a job warns and runs, up to SOFT times it; past
@@ -193,7 +196,8 @@ def lane(roots):
     opened), a file that cannot be read, any line outside the subset, an `api` that is not a
     mapping, an unknown key under `api`, an `enabled` other than true, True, false or False, a
     ceiling or `console_limit_usd` that is not a number above 0, a `proxy` or `ca_file` that is
-    not a string, a `write_repos` that is not a list of absolute paths."""
+    not a string, a `write_repos` that is not a list of absolute paths, a `check_wall_sec` or
+    `check_memory_mb` that is not an integer above 0."""
     path = roots.config
     try:
         st = os.stat(path)
@@ -253,4 +257,10 @@ def lane(roots):
             raise ConfigFault(path, line("write_repos"),
                               "api.write_repos is a list of absolute paths")
         values["write_repos"] = tuple(v)
+    for key in CHECK_CAPS:
+        if key in api:
+            v = api[key]
+            if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
+                raise ConfigFault(path, line(key), "api.%s is an integer above 0" % key)
+            values[key] = v
     return Lane(**values)
