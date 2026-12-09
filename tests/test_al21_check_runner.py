@@ -763,6 +763,77 @@ class ProbeCheckTest(al2.ProbeCase):
         self.assertTrue(reads(probe.planted_argv()), "the lane's interpreter does not")
 
 
+# The planted process of "the namespace's end ends a process left behind" (review 1's B4), as
+# `[PY, "-c", PLANT_PARENT, PLANT_GRANDCHILD, <token>, <linger s>]`: the command starts the
+# grandchild in its own group (no `start_new_session`, so its one `setsid` succeeds), waits for its
+# `pid` file, prints `planted`, lingers, and exits; the grandchild writes `<pid> <sid>` by one
+# rename and sleeps. `PlantTest` runs the same strings on this Mac, so the Linux test cannot pass
+# on a plant that died at once.
+PLANT_GRANDCHILD = ("import os, sys, time\n"
+                    "os.setsid()\n"
+                    "open('pid.tmp', 'w').write('%d %d' % (os.getpid(), os.getsid(0)))\n"
+                    "os.rename('pid.tmp', 'pid')\n"
+                    "time.sleep(60)\n")
+PLANT_PARENT = ("import os, subprocess, sys, time\n"
+                "subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2]],\n"
+                "                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,\n"
+                "                 stderr=subprocess.DEVNULL)\n"
+                "end = time.monotonic() + 10\n"
+                "while not os.path.exists('pid') and time.monotonic() < end:\n"
+                "    time.sleep(0.05)\n"
+                "print('planted' if os.path.exists('pid') else 'not planted', flush=True)\n"
+                "time.sleep(float(sys.argv[3]))\n")
+
+
+def host_pids(token):
+    """{pid: command line} of the host's processes whose command line holds `token`, from
+    `/proc`; the test's own process is not one."""
+    out = {}
+    for name in os.listdir("/proc"):
+        if not name.isdigit() or int(name) == os.getpid():
+            continue
+        try:
+            with open("/proc/%s/cmdline" % name, "rb") as fh:
+                line = fh.read()
+        except OSError:
+            continue
+        if token.encode() in line:
+            out[int(name)] = line
+    return out
+
+
+def end_pid(pid):
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+class PlantTest(Case):
+    """B4's twin on this platform: the planted grandchild starts, leaves the group, writes its
+    pid and outlives its parent, with no sandbox, so the Linux assertion is never empty."""
+
+    def test_the_plant_starts_leaves_the_group_and_writes_its_pid(self):
+        token = "al21-plant-" + os.urandom(6).hex()
+        done = subprocess.run([PY, "-c", PLANT_PARENT, PLANT_GRANDCHILD, token, "0"],
+                              cwd=self.wt, stdin=subprocess.DEVNULL, capture_output=True,
+                              timeout=30)
+        self.assertEqual((done.returncode, done.stdout, done.stderr), (0, b"planted\n", b""))
+        with open(os.path.join(self.wt, "pid"), encoding="utf-8") as fh:
+            pid, sid = (int(w) for w in fh.read().split())
+        self.addCleanup(end_pid, pid)
+        self.assertEqual(pid, sid)
+        self.assertEqual(os.getpgid(pid), pid, "it leads its own group")
+        self.assertNotEqual(os.getsid(pid), os.getsid(0))
+        self.assertFalse(self.gone(pid, 0.5), "it outlives its parent")
+        line = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "command="], capture_output=True,
+                              timeout=10).stdout
+        self.assertIn(token.encode(), line, "the host sees the token in its command line")
+        self.assertNotIn(b"subprocess", line)
+        os.kill(pid, signal.SIGKILL)
+        self.assertTrue(self.gone(pid))
+
+
 def linux_reason():
     if BACKEND != "bwrap":
         return "the bubblewrap wall is not proved on %s (backend %r): the Linux half stays unrun" % (
@@ -793,22 +864,32 @@ class LinuxCheckTest(Case):
         self.assertEqual(rec[0]["tail"], "refused\n")
 
     def test_the_namespaces_end_ends_a_process_left_behind(self):
-        code = ("import os, subprocess, sys\n"
-                "p = subprocess.Popen([sys.executable, '-c', 'import os,time; os.setsid(); "
-                "open(\"pid\",\"w\").write(open(\"/proc/self/stat\").read().split()[0]); "
-                "time.sleep(60)'], start_new_session=True, stdout=subprocess.DEVNULL)\n"
-                "import time; time.sleep(1)\nprint('parent done')\n")
-        before = set(os.listdir("/proc"))
-        rec = self.check_run([[PY, "-c", code]])
-        self.assertEqual(rec[0]["exit"], 0, rec)
-        time.sleep(1)
-        left = [p for p in set(os.listdir("/proc")) - before if p.isdigit()]
-        for p in left:
-            try:
-                with open("/proc/%s/cmdline" % p, "rb") as fh:
-                    self.assertNotIn(b"time.sleep(60)", fh.read())
-            except OSError:
-                pass
+        # review 1's B4: the grandchild leaves the group with one `setsid`, writes its pid, and
+        # is seen on the host while the round runs; the test fails where it never planted
+        token = "al21-left-behind-" + os.urandom(6).hex()
+        seen = {}
+        pid_file = os.path.join(self.wt, "pid")
+
+        def watch():
+            end = time.monotonic() + 20
+            while not seen and time.monotonic() < end:
+                if os.path.exists(pid_file):
+                    seen.update(host_pids(token))
+                time.sleep(0.05)
+
+        watcher = threading.Thread(target=watch, daemon=True)
+        watcher.start()
+        rec = self.check_run([[PY, "-c", PLANT_PARENT, PLANT_GRANDCHILD, token, "2"]])
+        watcher.join()
+        self.assertEqual((rec[0]["exit"], rec[0]["tail"]), (0, "planted\n"), rec)
+        with open(pid_file, encoding="utf-8") as fh:
+            pid, sid = (int(w) for w in fh.read().split())
+        self.assertEqual(pid, sid, "the grandchild left the command's group and session")
+        self.assertTrue([p for p, line in seen.items() if b"subprocess" not in line],
+                        "the grandchild was seen on the host while the round ran: %r" % seen)
+        for p in seen:
+            self.assertTrue(self.gone(p), "pid %d outlived the namespace" % p)
+        self.assertEqual(host_pids(token), {})
 
     def test_the_nine_hold(self):
         roots = self.home.roots()
