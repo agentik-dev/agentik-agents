@@ -784,11 +784,13 @@ class LateStopTest(Checks):
 class StopWaitTest(Checks):
     """Ruling 10: `fanout stop` waits STOP_SEC and the lock's bound for a job that writes."""
 
-    def _plant(self, fid, writes):
+    def _plant(self, fid, writes, writing=False):
         folder = RUNS.folder(self.roots, fid)
         os.makedirs(folder)
-        RUN._write_json(os.path.join(folder, "start.json"),
-                        {"id": fid, "pid": 4242, "pid_started": "s", "session": "sess-1"})
+        start = {"id": fid, "pid": 4242, "pid_started": "s", "session": "sess-1"}
+        if writing is not None:     # review 2 note 4: the job's own record says it
+            start["writing"] = bool(writes or writing)
+        RUN._write_json(os.path.join(folder, "start.json"), start)
         if writes:
             run_dir = os.path.join(self.roots.state, "runs", fid + "-01")
             os.makedirs(run_dir)
@@ -837,6 +839,194 @@ class DryRunTest(Checks):
         self.assertEqual(F.check_on_file(self.roots), ["environ"])
         self.assertIsNotNone(job.check)
         self.assertIn("owed", M.say("check.owed"))
+
+
+# -- review 2 -------------------------------------------------------------------------------------
+
+def _rmtree(rel):
+    import shutil
+    return lambda t, n, k: shutil.rmtree(os.path.join(t, rel))
+
+
+class Base(Checks):
+    def base(self, files, links=()):
+        for rel, text in files.items():
+            al9b.put(os.path.join(self.repo, rel), text)
+        for rel, target in links:
+            os.symlink(target, os.path.join(self.repo, rel))
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "base")
+
+    def roots_left(self):
+        """Every commit with no parent the repo's refs reach: main's root alone (B2)."""
+        return self.git("rev-list", "--all", "--max-parents=0").split()
+
+
+class DeleteFolderTest(Base):
+    """Review 2 B1: a part of a changed path that is missing is a deletion, and passes."""
+
+    def case(self, check, rel, want):
+        self.base({"d/a.txt": "a\n", "d/b.txt": "b\n", "x/y/z.txt": "z\n", "keep.txt": "k\n"})
+        res = self.fan(self.cjob(check), writes=_rmtree(rel))
+        w = self.writes_of(res)[0]
+        self.assertEqual((w["commit"], w["refused"], w["paths"]), ("ok", [], want), w)
+        self.assertEqual(w["verify"]["proof"], "verified" if check else "unverified")
+
+    def test_a_deleted_folder_commits_with_a_check(self):
+        self.case({"commands": [["true"]]}, "d", ["d/a.txt", "d/b.txt"])
+
+    def test_a_deleted_folder_commits_with_none(self):
+        self.case(None, "d", ["d/a.txt", "d/b.txt"])
+
+    def test_a_deleted_nested_folder_commits_with_a_check(self):
+        self.case({"commands": [["true"]]}, "x", ["x/y/z.txt"])
+
+    def test_a_deleted_nested_folder_commits_with_none(self):
+        self.case(None, "x", ["x/y/z.txt"])
+
+    def test_a_check_that_deletes_a_tracked_folder_is_verified(self):
+        self.base({"d/a.txt": "a\n", "d/b.txt": "b\n"})
+        w, v, res = self.one({"commands": [sh("rm -rf d")]}, ok_txt)
+        self.assertEqual((w["commit"], v["proof"]), ("ok", "verified"), w)
+        self.assertEqual(w["paths"], ["d/a.txt", "d/b.txt", "ok.txt"])
+
+
+class BranchGoneTest(Base):
+    """Review 2 B2: the lane commits only onto the head it last saw; a branch gone or moved under
+    a helper fails it with `refused:git`, and the others go on."""
+
+    def two(self, check, act):
+        def writes(tree, n, k):
+            put(tree, "f%d.txt" % n)
+            if n == 1:
+                act(tree)
+        res = self.fan(self.cjob(check, shards=2), writes=writes)
+        ws = self.writes_of(res)
+        self.assertEqual((res.shards[0].state, ws[0]["commit"], ws[0]["verify"].get("why")),
+                         ("failed", "refused:git", "state:failed"), ws[0])
+        self.assertIn("gone or moved", ws[0]["error"])
+        self.assertEqual((res.shards[1].state, ws[1]["commit"]), ("ok", "ok"), ws[1])
+        if check:
+            self.assertEqual(ws[1]["verify"]["proof"], "verified")
+        self.assertEqual(res.rc, 1)
+        self.assertEqual(self.roots_left(), [self.git("rev-list", "--max-parents=0",
+                                                      "main").strip()])
+        self.assertIn("gone or moved", M.shard(res.shards[0], ws[0]))
+        return ws
+
+    def delete(self, tree):
+        self.git("update-ref", "-d", self.git("-C", tree, "symbolic-ref", "HEAD").strip())
+
+    def test_a_branch_deleted_under_a_helper_with_no_check(self):
+        ws = self.two(None, self.delete)
+        self.assertNotIn(ws[0]["branch"], self.branches())
+
+    def test_a_branch_deleted_under_a_helper_with_a_check(self):
+        ws = self.two({"commands": [["true"]]}, self.delete)
+        self.assertNotIn(ws[0]["branch"], self.branches())
+
+    def test_a_branch_moved_under_a_helper(self):
+        moved = {}
+
+        def move(tree):
+            ref = self.git("-C", tree, "symbolic-ref", "HEAD").strip()
+            sha = self.git("commit-tree", "main^{tree}", "-p", "main", "-m", "elsewhere").strip()
+            self.git("update-ref", ref, sha)
+            moved["sha"] = sha
+        ws = self.two(None, move)
+        self.assertEqual(self.git("rev-parse", ws[0]["branch"]).strip(), moved["sha"])
+
+    def test_a_branch_deleted_by_a_check_after_the_first_commit(self):
+        # the check deletes the branch and changes the tree: the re-run's commit finds it gone
+        w, v, res = self.one({"commands": [sh("git -C %s update-ref -d refs/heads/c1 && "
+                                              "echo y > g.txt" % self.repo)]}, ok_txt)
+        self.assertEqual((w["state"], w["commit"], v["why"]),
+                         ("failed", "refused:git", "state:failed"), w)
+        self.assertIn("gone or moved", w["error"])
+        self.assertEqual(res.rc, 1)
+        self.assertNotIn("c1", self.branches())
+        self.assertEqual(len(self.roots_left()), 1)
+
+
+class NoCheckScreenTest(Base):
+    """Review 2 note 1: a job with no check has the pin's screen, byte for byte; with a check the
+    strict read stays, and a repo whose `.claude` is a link cannot name one."""
+
+    def no_check(self, writes):
+        res = self.fan(self.cjob(None), writes=writes)
+        return self.writes_of(res)[0]
+
+    def test_a_tracked_claude_link_commits(self):
+        self.base({"shared/edit-gates": "nothing-here\n"}, links=((".claude", "shared"),))
+        self.assertEqual(self.no_check(ok_txt)["commit"], "ok")
+
+    def test_a_tracked_edit_gates_link_commits(self):
+        self.base({"shared/g": "nothing-here\n", ".claude/settings.json": "{}\n"},
+                  links=((".claude/edit-gates", "../shared/g"),))
+        self.assertEqual(self.no_check(ok_txt)["commit"], "ok")
+
+    def test_a_folder_replaced_by_a_file_is_refused_git(self):
+        self.base({"d/a.txt": "a\n"})
+
+        def writes(t, n, k):
+            _rmtree("d")(t, n, k)
+            put(t, "d", "now a file\n")
+        self.assertEqual(self.no_check(writes)["commit"], "refused:git")
+
+    def test_a_deleted_folder_commits(self):
+        self.base({"d/a.txt": "a\n"})
+        self.assertEqual(self.no_check(_rmtree("d"))["commit"], "ok")
+
+    def test_with_a_check_a_tracked_claude_link_is_refused_by_its_path(self):
+        self.base({"shared/edit-gates": "nothing-here\n"}, links=((".claude", "shared"),))
+        w, v, res = self.one({"commands": [["true"]]}, ok_txt)
+        self.assertEqual((w["commit"], w["refused"], v["why"]),
+                         ("refused:kind", [".claude"], "refused"), w)
+
+
+class ArgRoomTest(Checks):
+    """Review 2 note 2: the plan counts a command's room as the run does."""
+
+    def test_the_reviewers_size_is_refused_at_the_plan(self):
+        argv = ["/bin/echo"] + ["a" * 130500] * 8
+        job = self.cjob({"commands": [argv], "rounds": 3})
+        code, fields = code_of(F.plan, job, lane=self.lane(), roots=self.roots)
+        self.assertEqual(code, "check.command", fields)
+        code, _f = code_of(self.fan, job)
+        self.assertEqual((code, self.calls, self.branches()), ("check.command", [], ["main"]))
+
+
+class NoNumberTest(Checks):
+    """Review 2 note 3: a refusal with no command's number records no argv, and the line names
+    none."""
+
+    def test_a_folder_refusal_before_the_commands(self):
+        from apilane import check as CK
+
+        def wrap_run(real, ctx):
+            def run(*a, **k):
+                raise CK.CheckError("check.folder", path="/made/up", why="a folder refused")
+            return run
+        _with_check_run(self, wrap_run)
+        w, v, res = self.one({"commands": [["true"], ["true"]]}, ok_txt)
+        last = v["commands"][-1]
+        self.assertNotIn("argv", last)
+        self.assertEqual(M.proof_text(w),
+                         "edited, not verified (check-refused:check.folder) refused")
+
+
+class StopReadTest(Checks):
+    """Review 2 note 4: the stop's wait reads the job's own record, not a shard's run.json."""
+    _plant = StopWaitTest._plant
+    _stop = StopWaitTest._stop
+
+    def test_a_writing_job_with_no_run_json_yet_gets_the_longer_wait(self):
+        self._plant("w8", False, writing=True)
+        self.assertNotEqual(self._stop("w8")["kind"], "deaf")
+
+    def test_an_unreadable_record_gets_the_longer_wait(self):
+        self._plant("u8", False, writing=None)
+        self.assertNotEqual(self._stop("u8")["kind"], "deaf")
 
 
 if __name__ == "__main__":
