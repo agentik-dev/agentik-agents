@@ -87,6 +87,102 @@ Each shard runs Claude Code on the key alone, inside a kernel wall that hides th
 
 Two types write: `implement` on Opus and `mend` on Sonnet, for small fixes. They are off until the same file lists a repo under `api.write_repos`, and `api status` then names the probe's second pass, the writer's, as a step left. A job of them holds one or more shards, every one of a writing type, and names one `repo` and the local branch to start `from`; the brief in each shard's prompt sets how much it builds. The lane makes one new worktree a shard: `.claude/worktrees/<the job's id>` on a new branch of that name for one shard, and `<the job's id>-01`, `-02` and so on for several, each branch made at the base when the budget is reserved; each shard edits files in its own worktree with no shell, and the wall lets it write only there and in the lane's own folder for that run. At the end the lane, never the agent, commits what changed, under the repo's own git identity, and it never pushes or merges. It refuses a shard's whole commit over a nested `.git`, a file an edit gate names, anything that is not a regular file, or a file that holds a key. The run's line names the branch, its head and the changed paths that a check would run, such as a `Makefile`: read the branch before you run anything from it. `agentik agents fanout diff [ID]` lists each shard's state, commit, changed files and the files to read before a check, and prints the gate's command only for a shard that ended `ok`; the job exits 0 only where every shard ended `ok` and every commit is `ok`.
 
+### A writing job's check
+
+A writing job may name a check: commands the lane runs in each shard's worktree after the helper's turn, so that the record says what was proven. The job's `check` is an object:
+
+| key | what it holds |
+|---|---|
+| `commands` | required: a non-empty list of commands, each an argv (a non-empty list of strings), never a shell line |
+| `env` | variables set inside the sandbox, each name `[A-Za-z_][A-Za-z0-9_]*` to a string; none unless set |
+| `wall_sec` | each command's wall-clock cap in seconds, 1 to the user file's `api.check_wall_sec` (600 unless set); that value unless set |
+| `memory_mb` | the cap on each command's process tree, sampled once a second, 1 to the user file's `api.check_memory_mb` (4096 unless set); that value unless set |
+| `rounds` | the check runs a shard gets, 1 to 5; 3 unless set |
+| `jobs` | how many checks of the job run at once, across its shards, 1 to the job's own `jobs`; 1 unless set |
+
+A shard may hold its own `"check": {"commands": [...]}`, which replaces the job's list for that shard; the rest of the job's `check` still holds. A reading job that holds `check`, a key not named here and a value of another kind are each refused, `job.shape`, and a cap above the user file's is refused, `check.cap`.
+
+Where the helper's turn ended `ok`, the screen passed and the branch holds a change, the lane runs the commands in order and stops at the first that exits other than 0 or is cut. Each runs at `nice -n 10` in the sandbox: no network but its own loopback, the home hidden, standard input `/dev/null`, and an empty environment save `PATH` (the lane's absolute entries), `HOME`, `TMPDIR`, `XDG_CACHE_HOME`, `GOCACHE` and `PYTHONPYCACHEPREFIX` (each a folder of the run, kept across the shard's rounds), `LANG=C.UTF-8` and the job's `env`. It reads the job's `dirs` and the folder of the command, and writes only the worktree and that folder of the run. A bare command name is found on the lane's own `PATH`; an absolute one is run by its real path. The lane commits after each round; a round that changed nothing makes no commit.
+
+On a failure, where a round is left and a tenth of the type's floor is left in the shard's grant, the same helper gets a mend turn in the same worktree: its own prompt, then the round's number, the paths changed so far, the failing argv, its exit or its cut, and its last lines, fenced as a program's output and no instruction. The lane then screens, commits and runs the commands again. A shard gets `rounds` check runs and one re-run: where a passing check changed the tree, such as a formatter, the change is screened and committed and the commands run once more on the committed tree, so `verified` is said of the branch's head.
+
+The plan judges the check before anything is reserved: each command resolved (`check.command` on a miss), the caps, the job's bound (a helper's `rounds * (timeout_sec + commands * wall_sec)`, waits for `jobs` included; past 24 hours, `job.long.check`) and the probe's check pass. A check runs only where `agentik agents api probe` proved the sandbox, today bubblewrap on Linux; elsewhere the job is refused, `check.unproved`, with the failed checks named, and on macOS that is every job that names a check. `--dry-run` prints each shard's resolved commands, the caps, the rounds and the bound; it refuses `check.unproved` where the probe's recorded check pass failed, and says the pass is owed where there is none yet.
+
+Each writing shard's record, in `run.json`, `fanout.json` and `--json`, holds `verify`: `proof` (`verified` or `unverified`), `why` (absent when verified), `rounds` (the check runs made) and `commands` (the last round's records, each `argv`, `exit`, `seconds`, `cut`, `tail` and `log`). A record with no `verify` reads `unverified`, `no-check`. The values of `why`:
+
+- `no-check`: the shard named no check; `empty`: the branch holds no change; `refused`: the screen refused the helper's tree.
+- `state:<state>`: the turn ended other than `ok`, such as `state:timeout`; no check ran, and the tree is screened and committed as before.
+- `failed`, `cut:wall`, `cut:memory`: the one check of a job whose `rounds` is 1; `rounds`: the last of two or more rounds failed or was cut.
+- `budget`: too little of the grant was left for a mend turn; `no-progress`: a mend turn changed nothing; `unstable`: the re-run's check changed the tree again.
+- `check-wrote:<refusal>`: a check wrote a path the screen refuses; the last commit that passed the screen stands.
+- `check-refused:<code>`: the lane's runner refused a command, which is no failure of the command; no mend turn.
+- `git`: the commit was refused while git's lock was held, `commit` `refused:git`; `stopped`: `fanout stop` ended the shard; `bound`: the job passed its bound while it ran.
+
+A writing shard's line reads `verified, <n> commands, round <k>` or `edited, not verified (<why>)`, then, for a failure, the failing argv and `exit <code>`, `cut <cap>` or `refused`; a writing job with no check reads `edited, not verified (no-check)`. The job exits 0 only where every shard ended `ok`, every commit is `ok` and every shard that had a check is verified; a job with no check exits as before.
+
+A job for Go, which formats, builds and tests one package tree:
+
+```json
+{
+  "schema": "agentik.fanout.job/1",
+  "id": "tide-retry",
+  "budget_usd": 12,
+  "repo": "/home/dev/src/tide",
+  "from": "main",
+  "dirs": ["/home/dev/go/pkg/mod"],
+  "check": {
+    "commands": [
+      ["gofmt", "-w", "."],
+      ["go", "build", "./..."],
+      ["go", "test", "./internal/tide/..."]
+    ],
+    "env": {
+      "GOFLAGS": "-mod=mod -buildvcs=false",
+      "GOPROXY": "off",
+      "GOMODCACHE": "/home/dev/go/pkg/mod"
+    },
+    "wall_sec": 300,
+    "rounds": 3
+  },
+  "shards": [
+    {"label": "retry", "type": "implement", "prompt": "Add a bounded retry to the fetch in internal/tide/fetch.go, with a test."}
+  ]
+}
+```
+
+`GOPROXY` `off`: the sandbox has no network, so a module missing from the cache fails at once with the go command's own line. `-buildvcs=false`: a worktree's `.git` is a file that points at the repo's git folder, which the sandbox does not show, so the go command cannot stamp the build with its version control state. `-mod=mod` takes modules from the module cache, never a `vendor` folder, and lets the go command bring `go.mod` and `go.sum` in line from what the cache holds. `GOMODCACHE`: the cache under the home is hidden unless the job lists it in `dirs`, and `HOME` inside is a folder of the run, so the variable names the listed folder. `gofmt -w` rewrites, and the lane commits what it rewrote and runs the commands once more; `gofmt -l` exits 0 whatever it lists, so it proves nothing. A Go toolchain under the home is listed in `dirs` too.
+
+A job for Python, two writers, the second with its own shorter check:
+
+```json
+{
+  "schema": "agentik.fanout.job/1",
+  "id": "ledger-parse",
+  "budget_usd": 15,
+  "repo": "/home/dev/src/ledger",
+  "from": "main",
+  "jobs": 2,
+  "dirs": ["/home/dev/venvs/ledger", "/home/dev/.pyenv/versions/3.12.7"],
+  "check": {
+    "commands": [
+      ["/home/dev/venvs/ledger/bin/python3", "-m", "compileall", "-q", "src"],
+      ["/home/dev/venvs/ledger/bin/python3", "-m", "unittest", "discover", "-s", "tests"]
+    ],
+    "env": {"PYTHONPATH": "src:/home/dev/venvs/ledger/lib/python3.12/site-packages"},
+    "rounds": 2
+  },
+  "shards": [
+    {"label": "parse", "type": "implement", "prompt": "Parse the optional memo field in src/ledger/entry.py, with a test."},
+    {"label": "names", "type": "mend", "prompt": "Rename the helper _norm to normalize_amount in src/ledger/amount.py.",
+     "check": {"commands": [["/home/dev/venvs/ledger/bin/python3", "-m", "compileall", "-q", "src"]]}}
+  ]
+}
+```
+
+A virtual environment is listed in `dirs` and its interpreter named by its absolute path. The lane runs an absolute command by its real path, so the environment's `python3` link runs its base interpreter: list that interpreter's prefix in `dirs` where it is under the home, and set `PYTHONPATH` to the environment's `site-packages`, and to `src` for a `src` layout. Bytecode goes to `PYTHONPYCACHEPREFIX`, a folder of the run, never the worktree.
+
+`verified` says that the named commands exited 0 on the committed tree, in the sandbox; it says nothing about commands not named, the merge with other helpers' branches, the network, or a review. A helper that edits a test until it passes is verified, so read the branch's changed paths before you merge it. The lane runs no baseline: a command that fails on `from` fails for every helper, so name commands that pass there. The memory cap is sampled, a process may pass it for up to a second, and disk is not capped.
+
 ## Where the rest is
 
 - `design/05-local-lane-guide.md`: the router's changes, the rig, the knobs and the credentials.
