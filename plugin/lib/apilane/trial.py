@@ -464,5 +464,7 @@ def _checked(rec, tree, repo, home, key, ctx, commands, run_dir, halt):
         r.get("exit") == 0 and not r.get("cut") and not r.get("refused") for r in results)
     if passed:
         return _verify(None, 1, results)
+    if results and _v.no_start(results[-1]):    # al27 R4: its one run; no command started
+        return _verify("check-no-start:%s" % results[-1].get("exit"), 1, results)
     cut = (results[-1] if results else {}).get("cut")
     return _verify("cut:%s" % cut if cut in ("wall", "memory") else "failed", 1, results)
