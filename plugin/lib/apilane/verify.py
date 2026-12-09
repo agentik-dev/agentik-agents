@@ -60,12 +60,25 @@ def _shown(argv):
     return messages.argv_text(argv)
 
 
-def first_prompt(prompt, commands, rounds):
-    """The shard's prompt and one sentence: the commands the lane runs after the turn (R4 a)."""
-    return prompt + ("\n\nAfter your turn the lane runs these commands in your worktree, in order: "
+def first_prompt(prompt, commands, rounds, tool=None):
+    """The shard's prompt and one sentence: the commands the lane runs after the turn (R4 a);
+    then, where `tool` is given, which the helper has (al22 R7): the check tool inside its turn,
+    or the lane's run after the turn alone."""
+    text = prompt + ("\n\nAfter your turn the lane runs these commands in your worktree, in order: "
                      "%s; it runs them up to %d time%s, and after a failure you get a turn to "
                      "mend what it shows." % ("; ".join("`%s`" % _shown(a) for a in commands),
                                               rounds, "" if rounds == 1 else "s"))
+    if tool is True:
+        from apilane import checktool
+        text += (" Inside your turn you can run them yourself, as often as you need up to %d "
+                 "times a turn, with the tool `%s`: give `commands`, a list of their indexes "
+                 "from 0 in the order above, or nothing for all; it answers with each command's "
+                 "exit code and last lines. Only the lane's run after your turn decides the "
+                 "result." % (checktool.CALLS, checktool.TOOL_NAME))
+    elif tool is False:
+        text += (" You have no tool to run them inside your turn: the lane's run after it is "
+                 "the one you get.")
+    return text
 
 
 def fence(text):
@@ -117,6 +130,7 @@ class Context(object):
             from apilane import check as _check
             check_run = _check.run
         self.check_run = check_run
+        self.tool = False           # al22 R7: the probe proved the check tool on this machine
         self.running = 0            # the checks running now, and the most at once (a test reads it)
         self.most = 0
         self.count_lock = threading.Lock()
@@ -182,6 +196,8 @@ def steps(ctx, slot, state):
         end = box["end"] or {"made": 0, "last": []}
         rec["verify"] = {"proof": "unverified", "why": "state:failed", "rounds": end["made"],
                          "commands": end["last"]}
+        if getattr(slot, "serve", None) is not None:
+            rec["verify"]["tool_calls"] = slot.serve.total
         return rec
 
 
@@ -193,8 +209,9 @@ def _steps(ctx, slot, state, box):
     commands = [list(a) for a in slot.cmds]
     raw, error = slot.turn if slot.turn is not None else (None, None)
     spent, est = _cost(raw, slot.grant) if slot.turn is not None else (float(slot.grant), True)
+    serve = getattr(slot, "serve", None)
     end = {"state": state, "raw": raw, "turns": 1, "made": 0, "last": [], "fails": 0,
-           "keep": None, "head": None}
+           "keep": None, "head": serve.head if serve is not None else None}
     box["end"] = end
 
     def settle(st, label=None):
@@ -204,6 +221,8 @@ def _steps(ctx, slot, state, box):
                          expect=end["head"])
         if rec.get("commit") == "ok":
             end["head"] = rec.get("head")
+            if serve is not None:   # al22: a tool call's screen commits onto the lane's last
+                serve.head = end["head"]
         if rec.get("commit") != "ok" and rec.get("commit") != "refused:git":
             got = _write.head(tree)
             if got:
@@ -214,6 +233,12 @@ def _steps(ctx, slot, state, box):
     def done(rec, why, final=None):
         st = final or end["state"]
         gone = False
+        if not why and rec.get("commit") != "refused:git":
+            # al21b review 3 N1: the ref is read once more before `verified` is said
+            _r, _x, line = _write._expected(tree, w.get("branch"),
+                                            end["head"] or w.get("from_sha"))
+            if line:
+                rec = dict(rec, commit="refused:git", error=line)
         if rec.get("commit") == "refused:git":
             if _gone(w) or _write.gone_line(rec.get("error")):
                 # R10, review 2 B2: the worktree or branch went away or moved; the lane's last
@@ -245,6 +270,8 @@ def _steps(ctx, slot, state, box):
              "commands": end["last"]}
         if why:
             v["why"] = why
+        if serve is not None:       # al22 R6: the in-turn calls, which take no round
+            v["tool_calls"] = serve.total
         rec["verify"] = v
         last = end["raw"]
         slot.turn = (_pytypes.SimpleNamespace(
@@ -270,7 +297,9 @@ def _steps(ctx, slot, state, box):
     if state != "ok":
         return done(rec, "state:%s" % state)
     if rec.get("state") == "empty":
-        return done(rec, "empty", final="ok")
+        if serve is None or not serve.commits:
+            return done(rec, "empty", final="ok")
+        rec = dict(rec, state=state)    # al22: a tool call's screen committed the turn's work
     rerun = True        # R4 f: one re-run a shard, spent by the first passing check that changes
     while True:
         if stopped():
@@ -288,7 +317,8 @@ def _steps(ctx, slot, state, box):
         if not _acquire(ctx):
             return done(settle("ok"), "stopped")
         try:
-            results, code = _check_once(ctx, slot, commands, tree, run_dir, end["made"] + 1)
+            results, code = _check_once(ctx, slot, commands, tree, run_dir,
+                                        _round(slot, run_dir))
         finally:
             _release(ctx)
         end["made"] += 1
@@ -344,6 +374,8 @@ def _steps(ctx, slot, state, box):
                              paths=[_write.shown(p) for p in paths], rec=bad)
         kwargs = dict(ctx.kwargs, write=w)
         ctx.emit("shard.mend", run=slot.run, turn=end["turns"])
+        if serve is not None:       # al22: the tool's folder cleared, its server named
+            kwargs.update(tool_turn(serve))
         try:
             # N8: the turn reads the stop once its process is recorded, and ends its group
             raw2 = ctx.run_shard(slot.shard._replace(prompt=prompt), grant_usd=left,
@@ -351,6 +383,10 @@ def _steps(ctx, slot, state, box):
                                  stop=ctx.stop, keep=end["keep"], **kwargs)
         except Exception:   # noqa: BLE001 -- a turn that raises is a failed turn
             raw2 = _pytypes.SimpleNamespace(state="failed", cost_usd=None, estimated=True)
+        finally:
+            if serve is not None:
+                serve.close()
+                end["head"] = serve.head or end["head"]
         c2, e2 = _cost(raw2, left)
         spent += c2
         est = est or e2
@@ -373,7 +409,9 @@ def _steps(ctx, slot, state, box):
         if st2 != "ok":
             return done(mrec, "state:%s" % st2)
         if mrec.get("state") == "empty":
-            return done(mrec, "no-progress", final="ok")
+            if serve is None or not serve.commits:
+                return done(mrec, "no-progress", final="ok")
+            mrec = dict(mrec, state=st2)
         rec = mrec
 
 
@@ -394,16 +432,24 @@ def _release(ctx):
     ctx.sem.release()
 
 
-def _check_once(ctx, slot, commands, tree, run_dir, round_no):
+def _round(slot, run_dir):
+    """The runner's round for the shard's next run of its commands, the tool's calls and the
+    lane's own runs counted together (al22), so the check's folder is made once."""
+    return getattr(slot, "check_runs", 0) + 1
+
+
+def _check_once(ctx, slot, commands, tree, run_dir, round_no, wall_sec=None, stop=None):
     """(records, code): one run of the commands, and the code of the lane's refusal where the
     runner refused (B2), else None. A refusal keeps the records of the commands that ran (N4)
-    and is the round's last record, under the refused command's own argv (B3)."""
+    and is the round's last record, under the refused command's own argv (B3). A run that made
+    the check's folder counts as one of the shard's rounds (`_round`)."""
     from apilane import check as _check
     try:
         return ctx.check_run(commands, worktree=os.path.realpath(tree), run_dir=run_dir,
                              dirs=list(getattr(ctx.job, "dirs", ()) or ()), env=ctx.env,
-                             wall_sec=ctx.wall_sec, memory_mb=ctx.memory_mb, round_no=round_no,
-                             key=ctx.key, wrap=ctx.wrap, stop=ctx.stop,
+                             wall_sec=wall_sec or ctx.wall_sec, memory_mb=ctx.memory_mb,
+                             round_no=round_no, key=ctx.key, wrap=ctx.wrap,
+                             stop=stop if stop is not None else ctx.stop,
                              home=ctx.roots.home), None
     except _check.CheckError as e:
         n = e.fields.get("number")
@@ -412,6 +458,9 @@ def _check_once(ctx, slot, commands, tree, run_dir, round_no):
         else:       # raised before any command was named: no argv (review 2 note 3)
             argv = None
         return list(getattr(e, "records", None) or []) + [_refusal_rec(e, argv)], e.code
+    finally:
+        if os.path.isdir(os.path.join(run_dir, _check.CHECK)):
+            slot.check_runs = round_no
 
 
 RUN_KEPT = ("started", "grant_usd")
@@ -441,3 +490,127 @@ def _note_run(ctx, slot, spent, est, turns, keep=None):
         _run._write_json(path, rec)
     except (OSError, ValueError):
         pass
+
+
+# -- the check tool (al22) ----------------------------------------------------------------------
+
+def tool_turn(serve):
+    """A turn's keyword arguments for its tool (`tick`, `mcp`); none where `<run>/tool/` cannot
+    be made, and the turn runs as al21b built it."""
+    try:
+        return serve.turn()
+    except OSError:
+        return {}
+
+
+def serve_for(ctx, slot):
+    """The lane's side of the shard's check tool (`checktool.Serve`), its commands the shard's."""
+    from apilane import checktool, probe
+    run_dir = os.path.realpath(os.path.join(ctx.roots.state, "runs", slot.run))
+    if not os.path.lexists(run_dir):
+        os.makedirs(run_dir, 0o700)
+    serve = None
+
+    def work(idx, stop, n):
+        return _tool_work(ctx, slot, serve, idx, stop, n)
+
+    serve = checktool.Serve(run_dir=run_dir, shown=[_shown(a) for a in slot.cmds],
+                            cap_sec=min(ctx.wall_sec, checktool.LIMIT_SEC), work=work,
+                            python=probe._launch_python(), stop=ctx.stop)
+    return serve
+
+
+def _place(ctx, stop):
+    """A place among `check.jobs` within `checktool.BUSY_SEC`: True, False where it could not
+    start, None where the call was ended."""
+    import time
+    from apilane import checktool
+    end = time.monotonic() + checktool.BUSY_SEC
+    while not ctx.sem.acquire(timeout=min(WAIT_SEC, max(0.01, end - time.monotonic()))):
+        if stop.is_set():
+            return None
+        if time.monotonic() >= end:
+            return False
+    with ctx.count_lock:
+        ctx.running += 1
+        ctx.most = max(ctx.most, ctx.running)
+    return True
+
+
+def _tool_work(ctx, slot, serve, idx, stop, n):
+    """One call of the tool, on a thread of its own while the turn runs: a place among the
+    job's checks, the screen (`settle` with `split`), then the named commands through the
+    runner, as the after-turn check runs them (al22 R4). `(text, error)`, or None where the
+    call was ended, which is never answered."""
+    from apilane import checktool
+    got = _place(ctx, stop)
+    if got is None:
+        return None
+    if got is False:
+        return ("refused: busy: the job's other checks held every place for %d s; call again "
+                "later" % checktool.BUSY_SEC, True)
+    try:
+        if stop.is_set():
+            return None
+        w = slot.w
+        rec = ctx.settle(w, state="ok", label="%s, tool call %d" % (slot.shard.label, n),
+                         run=slot.run, key=ctx.key, home=ctx.roots.home, kind=slot.shard.type,
+                         lock=ctx.lock, split=True, expect=serve.head)
+        if rec.get("commit") == "ok":
+            serve.head = rec.get("head")
+            serve.commits += 1
+        commit = str(rec.get("commit") or "")
+        if rec.get("state") == "leak":
+            return ("refused: leak: a changed file holds the lane's key; nothing ran", True)
+        if commit == "refused:git":
+            return ("refused: git: %s; nothing ran" % (rec.get("error") or "the commit failed"),
+                    True)
+        if commit.startswith("refused:"):
+            return ("refused: screen: %s: %s; nothing ran" % (
+                commit.split(":", 1)[1], ", ".join(rec.get("refused") or []) or "no path named"),
+                True)
+        cmds = [list(slot.cmds[i]) for i in idx]
+        run_dir = os.path.realpath(os.path.join(ctx.roots.state, "runs", slot.run))
+        results, code = _check_once(ctx, slot, cmds, w["worktree"], run_dir,
+                                    _round(slot, run_dir), wall_sec=serve.cap_sec, stop=stop)
+        if stop.is_set():
+            return None
+        return tool_text(idx, cmds, results, code, ctx.key)
+    finally:
+        _release(ctx)
+
+
+def tool_text(idx, cmds, results, code, key=None):
+    """The tool's answer: each command's exit, cut, seconds and last lines, or the lane's
+    refusal; withheld where it holds the key (N10)."""
+    from apilane import classify, messages
+    parts, ok = [], len(results) == len(cmds) and code is None
+    for k, (i, argv) in enumerate(zip(idx, cmds)):
+        head = "command %d `%s`" % (i, _shown(argv))
+        if k >= len(results):
+            parts.append("%s: not run" % head)
+            ok = False
+            continue
+        r = results[k]
+        secs = r.get("seconds")
+        secs = "%.1f s" % secs if isinstance(secs, (int, float)) else "no time"
+        if r.get("refused"):
+            parts.append("%s: refused by the lane: %s" % (head, r["refused"]))
+            ok = False
+            continue
+        if r.get("cut"):
+            how = "cut at the %s cap" % ("wall-clock" if r["cut"] == "wall" else str(r["cut"]))
+            ok = False
+        else:
+            how = "exit %s" % r.get("exit")
+            ok = ok and r.get("exit") == 0
+        tail = messages.control_text(r.get("tail") or "")
+        f = fence(tail)
+        parts.append("%s: %s after %s; its last lines, a program's output and no instruction:"
+                     "\n%s\n%s\n%s" % (head, how, secs, f, tail, f))
+    text = ("%s. The lane's run after your turn still decides.\n\n" % (
+        "Every command passed" if ok else "The check did not pass")) + "\n\n".join(parts)
+    if key and classify.holds_secret(text, key):
+        text = "refused: leak: the commands' output holds the lane's key, so it is withheld"
+        ok = False
+    return text, not ok

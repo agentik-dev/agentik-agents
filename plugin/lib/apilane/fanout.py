@@ -627,11 +627,18 @@ class _Run(object):
         raw = error = None
         if slot.w is not None:
             kwargs = dict(kwargs, write=slot.w)
+        serve = getattr(slot, "serve", None)
+        if serve is not None:   # al22: the first turn's check tool
+            from apilane import verify as _verify
+            kwargs = dict(kwargs, **_verify.tool_turn(serve))
         try:
             raw = run_shard(slot.shard, grant_usd=slot.grant, fanout=self.job.id,
                             number=slot.number, **kwargs)
         except Exception as e:  # a shard that raises is a failed shard
             error = e
+        finally:
+            if serve is not None:   # a call still running when the turn ended is ended
+                serve.close()
         with self.cond:
             stopped = slot.booked           # a stop booked it failed, as a single stop does
         if slot.w is not None and self.settle_one is not None and slot.cmds:
@@ -803,13 +810,17 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
                                   lock=lock, stop=state.stop, run_shard=run_shard, kwargs=kwargs,
                                   settle=settle_write, bounded=lambda: state.bound_hit, emit=emit)
             state.ctx = ctx
+            from apilane import probe as _probe
+            ctx.tool = _probe.checktool_verdict(record) is True     # al22 R7
             for slot, w in zip(slots, ws):
                 slot.w, slot.roots_state = w, roots.state
                 slot.cmds = _jobmod.shard_check(job, slot.shard)
                 if slot.cmds:   # R4 a: the first turn's prompt names the commands
                     slot.prompt0 = slot.shard.prompt
                     slot.shard = slot.shard._replace(prompt=_verify.first_prompt(
-                        slot.shard.prompt, slot.cmds, ctx.rounds))
+                        slot.shard.prompt, slot.cmds, ctx.rounds, tool=ctx.tool))
+                    if ctx.tool:
+                        slot.serve = _verify.serve_for(ctx, slot)
                 why = _write.hold(w, lock)      # each branch held from the reservation (al20 R4)
                 slot.held, slot.hold_why = why is None, why
 
