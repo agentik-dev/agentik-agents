@@ -113,7 +113,7 @@ TEXTS = {
     # al21b R9: a job with a check is bounded by its helpers' turns, checks and waits
     "job.long.check": "%s: the job could run past 24 hours ({rounds} rounds of helpers, each up to "
                       "{helper} s: {turns} turns of {timeout} s and the check's commands of {wall} s "
-                      "each, waits included, is {bound} s). Nothing ran; lower check.rounds, "
+                      "each, waits included{trial_text}, is {bound} s). Nothing ran; lower check.rounds, "
                       "check.wall_sec or --timeout-sec, or raise -j." % DOOR,
     "ends.by.check": "fan-out {id}: ends by {at} at the latest ({rounds} rounds of helpers, each up "
                      "to {helper} s with its check)",
@@ -309,6 +309,8 @@ def _texts(fields):
             out[k + "_text"] = cents(fields[k])
     if "why" in fields:
         out["why_text"] = WALL_DIR.get(fields["why"], fields["why"])
+    out["trial_text"] = (", then the trial merge's check of %s s" % fields["trial"]
+                         if fields.get("trial") not in (None, "0") else "")
     out["form_text"] = "" if fields.get("writers") else (
         " is not a letter or digit then at most 63 letters, digits or dashes")
     out["exclude_text"] = {"added": ", added .claude/worktrees/ to .git/info/exclude", "failed":

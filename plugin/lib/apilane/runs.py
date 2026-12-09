@@ -116,7 +116,8 @@ def check_bound(job, lane=None):
             n, wall, _m, _j = check_caps(job, lane)
             raise RunError("job.long.check", id=job.id, rounds=rounds, turns=n,
                            timeout=secs(job.timeout_sec), wall=secs(wall),
-                           helper=secs(helper_sec(job, lane)), bound=secs(sec))
+                           helper=secs(helper_sec(job, lane)), bound=secs(sec),
+                           trial=secs(trial_sec(job, lane)))     # al23 review 1 note 3
         raise RunError("job.long", id=job.id, rounds=rounds, timeout=secs(job.timeout_sec),
                        bound=secs(sec))
     return rounds, sec
