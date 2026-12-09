@@ -54,6 +54,34 @@ def failing(v):
     return last if (last.get("cut") or last.get("exit") != 0) else None
 
 
+NO_START = (126, 127)       # al27: the exits of a command that could not start
+
+
+def no_start(rec):
+    """Whether one command's record is an exit of 126 or 127 with no `cut` and no `refused`:
+    the command could not start, or the shell it names could not run its tool (al27 R2)."""
+    return (isinstance(rec, dict) and rec.get("exit") in NO_START and not rec.get("cut")
+            and not rec.get("refused"))
+
+
+def _started(rec):
+    """Whether a record says its command started (al27 R1): an exit other than 126 and 127, or
+    a cut at the `wall` or `memory` cap."""
+    if not isinstance(rec, dict) or rec.get("refused"):
+        return False
+    if rec.get("cut"):
+        return rec["cut"] in ("wall", "memory")
+    return isinstance(rec.get("exit"), int) and rec["exit"] not in NO_START
+
+
+def note_started(slot, pairs):
+    """Add to `slot.check_started` the index (in the shard's commands) of each (index, record)
+    pair whose record says its command started; kept for the shard's life (al27 R1)."""
+    got = {i for i, r in pairs if _started(r)}
+    if got:
+        slot.check_started = set(getattr(slot, "check_started", ())) | got
+
+
 # -- the prompts --------------------------------------------------------------------------------
 
 def _shown(argv):
@@ -374,6 +402,14 @@ def _steps(ctx, slot, state, box):
             return done(crec, "stopped")
         if code is not None:    # B2: the lane refused the check; no turn can mend the lane
             return done(crec, "check-refused:%s" % code)
+        # al27 R1, R2: a command the lane has never seen start that exits 126 or 127 could not
+        # start in the sandbox; no turn of the helper can mend that
+        last_i = len(results) - 1
+        no_go = results and no_start(results[-1]) and \
+            last_i not in getattr(slot, "check_started", ())
+        note_started(slot, enumerate(results))
+        if no_go:
+            return done(crec, "check-no-start:%s" % results[-1].get("exit"))
         passed = len(results) == len(commands) and all(
             r.get("exit") == 0 and not r.get("cut") and not r.get("refused") for r in results)
         if passed:
@@ -709,6 +745,7 @@ def _tool_work(ctx, slot, serve, idx, stop, n, deadline=None):
             post = _made_listing(w["worktree"]) if pre is not None else None
             if post is not None:     # al22 review 2 B3: kept for the turn's after-turn step
                 slot.check_made = set(getattr(slot, "check_made", ())) | (post - pre)
+            note_started(slot, zip(idx, results))
         if got is None:
             return None
         code, short = got
