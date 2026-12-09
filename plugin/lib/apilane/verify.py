@@ -139,7 +139,7 @@ def _refusal_rec(e, argv):
 
 def steps(ctx, slot, state):
     """The shard's steps after its first turn (R4); its write record with `verify`."""
-    from apilane import job as _job, types as _types, write as _write
+    from apilane import types as _types, write as _write
     w = slot.w
     tree = w["worktree"]
     run_dir = os.path.realpath(os.path.join(ctx.roots.state, "runs", slot.run))

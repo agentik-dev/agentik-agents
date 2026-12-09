@@ -479,5 +479,29 @@ class GitTest(Checks):
         self.assertEqual(res.rc, 1)
 
 
+# -- 12: what does not move -----------------------------------------------------------------------
+
+class PinTest(al20.Writers):
+    def test_a_job_with_no_check_is_byte_equal_to_the_pins_but_for_ruling_8(self):
+        with open(PIN) as fh:
+            pin = json.load(fh)
+        now = al20.one_shard_record(self)
+        self.assertEqual(now["write"]["verify"]["why"], "no-check")
+        self.assertTrue(now["lines"][0].startswith("edited, not verified (no-check) "))
+        self.assertNotIn("check", now["plan"])
+        self.assertEqual(json.dumps(al20.but_al21b(now), sort_keys=True, indent=1),
+                         json.dumps(pin, sort_keys=True, indent=1))
+
+
+@unittest.skipUnless(sys.platform == "darwin", "the check pass fails on macOS alone (M3)")
+class MacTest(Checks):
+    def test_a_job_that_names_a_check_is_refused_unproved_with_nothing_injected(self):
+        code, fields = code_of(self.fan, self.cjob({"commands": [["true"]]}),
+                               check_probe=None, wrap=None)
+        self.assertEqual(code, "check.unproved", fields)
+        self.assertIn("environ", fields["failed"])
+        self.assertEqual(self.branches(), ["main"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
