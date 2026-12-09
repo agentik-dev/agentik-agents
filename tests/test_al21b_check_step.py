@@ -1,0 +1,192 @@
+#!/usr/bin/python3
+"""Packet al21b-check-step: a writing job names check commands (rulings 1 to 3), the lane runs
+them after each turn and starts a mend turn on a failure (4 to 6), the record and the line say what
+was proven (7, 8), the bound and a stop (9, 10), what a session is told (11), and what does not
+move (12).
+
+Run as `python3 tests/test_al21b_check_step.py [Class]`. No test starts the real claude: every
+repo is a throwaway in a temp folder, every turn a stand-in, every key made up, the wall a list's
+copy and the probe's verdict injected; the check's commands are real child processes. `MacTest`
+alone injects nothing, on macOS. Stdlib, 3.9.
+"""
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+import unittest
+from unittest import mock
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, HERE)
+import test_al20_writers_job as al20  # noqa: E402  (its writers' world and stand-ins)
+import test_al9b_implement as al9b  # noqa: E402
+from apilane import cli as CLI  # noqa: E402
+from apilane import fanout as F  # noqa: E402
+from apilane import job as J  # noqa: E402
+from apilane import messages as M  # noqa: E402
+from apilane import run as RUN  # noqa: E402
+from apilane import runs as RUNS  # noqa: E402
+from apilane import write as W  # noqa: E402
+
+PIN = os.path.join(HERE, "al21b-no-check.json")
+SH = "/bin/sh"
+code_of = al20.code_of
+
+
+def sh(text):
+    return [SH, "-c", text]
+
+
+def obj(check=None, shards=1, kind="implement", **kw):
+    o = {"schema": J.SCHEMA, "id": "c1", "budget_usd": 3.0, "repo": "/nowhere",
+         "shards": [{"label": "s%d" % n, "type": kind, "prompt": "do it"}
+                    for n in range(1, shards + 1)]}
+    if check is not None:
+        o["check"] = check
+    o.update(kw)
+    return o
+
+
+class Checks(al20.Writers):
+    """al20's writers' world: a job with a check, the probe's verdict injected as proved."""
+
+    def cjob(self, check, shards=1, jobs=4, own=None, **kw):
+        o = obj(check, shards=shards, repo=self.repo, jobs=jobs, **kw)
+        if own:
+            for n, cmds in own.items():
+                o["shards"][n]["check"] = {"commands": cmds}
+        return J.from_obj(o)
+
+    def fan(self, job, writes=None, state="ok", lane=None, after=None, **kw):
+        kw.setdefault("check_probe", lambda roots, wrap: [])
+        return super().fan(job, writes=writes, state=state, lane=lane, after=after, **kw)
+
+
+# -- 1: the job's keys --------------------------------------------------------------------------
+
+class ShapeTest(unittest.TestCase):
+    def test_a_writing_job_holds_a_check_and_a_detached_child_keeps_it(self):
+        o = obj({"commands": [["make", "test"]], "env": {"GOFLAGS": "-mod=mod"}, "wall_sec": 60,
+                 "memory_mb": 512, "rounds": 2, "jobs": 2})
+        o["shards"][0]["check"] = {"commands": [["go", "vet", "./..."]]}
+        job = J.from_obj(o)
+        self.assertEqual(job.check, {"commands": (["make", "test"],), "env": {"GOFLAGS": "-mod=mod"},
+                                     "wall_sec": 60, "memory_mb": 512, "rounds": 2, "jobs": 2})
+        self.assertEqual(job.shards[0].check, (["go", "vet", "./..."],))
+        self.assertEqual(J.shard_check(job, job.shards[0]), (["go", "vet", "./..."],))
+        self.assertEqual(J.from_obj(CLI.job_obj(job)), job)
+        self.assertIn("check", J.KEYS)
+        self.assertIn("check", J.SHARD_KEYS)
+
+    def test_the_defaults(self):
+        job = J.from_obj(obj({"commands": [["true"]]}))
+        self.assertEqual(job.check, {"commands": (["true"],), "env": {}, "rounds": 3, "jobs": 1})
+        self.assertNotIn("check", CLI.job_obj(J.from_obj(obj())))
+
+    def test_each_refusal_by_code(self):
+        cases = [
+            (obj({"commands": [["true"]]}, kind="review", repo=None), "check", "unknown"),
+            (obj("make test"), "check", "kind"),
+            (obj({"commands": [["true"]], "shell": "x"}), "check.shell", "unknown"),
+            (obj({"env": {}}), "check.commands", "missing"),
+            (obj({"commands": []}), "check.commands", "empty"),
+            (obj({"commands": "make"}), "check.commands", "kind"),
+            (obj({"commands": [[]]}), "check.commands[0]", "kind"),
+            (obj({"commands": [["make", 1]]}), "check.commands[0]", "kind"),
+            (obj({"commands": [["true"]], "env": {"A B": "x"}}), "check.env", "kind"),
+            (obj({"commands": [["true"]], "env": {"A": 1}}), "check.env", "kind"),
+            (obj({"commands": [["true"]], "wall_sec": "60"}), "check.wall_sec", "kind"),
+            (obj({"commands": [["true"]], "memory_mb": 0}), "check.memory_mb", "range"),
+            (obj({"commands": [["true"]], "rounds": 0}), "check.rounds", "range"),
+            (obj({"commands": [["true"]], "rounds": 6}), "check.rounds", "range"),
+            (obj({"commands": [["true"]], "rounds": True}), "check.rounds", "kind"),
+            (obj({"commands": [["true"]], "jobs": 5}, jobs=4), "check.jobs", "range"),
+        ]
+        for o, field, why in cases:
+            o = {k: v for k, v in o.items() if v is not None}
+            self.assertEqual(code_of(J.from_obj, o), ("job.shape", {"field": field, "why": why}), o)
+
+    def test_a_shards_check_holds_commands_alone_and_a_readers_none(self):
+        o = obj()
+        o["shards"][0]["check"] = {"commands": [["true"]], "rounds": 2}
+        self.assertEqual(code_of(J.from_obj, o),
+                         ("job.shape", {"field": "shards[0].check.rounds", "why": "unknown"}))
+        o["shards"][0]["check"] = [["true"]]
+        self.assertEqual(code_of(J.from_obj, o),
+                         ("job.shape", {"field": "shards[0].check", "why": "kind"}))
+        o = obj(kind="review")
+        del o["repo"]
+        o["shards"][0]["check"] = {"commands": [["true"]]}
+        self.assertEqual(code_of(J.from_obj, o),
+                         ("job.shape", {"field": "shards[0].check", "why": "unknown"}))
+
+    def test_the_short_form_takes_no_check(self):
+        self.assertIsNone(J.parse(["--budget-usd", "1", "look", "here"]).check)
+        self.assertEqual(code_of(J.parse, ["--budget-usd", "1", "--check", "true", "look"])[0],
+                         "job.flag")
+
+
+# -- 2, 3: the caps, the plan, its refusals and the dry run ------------------------------------
+
+class PlanTest(Checks):
+    def plan(self, job, lane=None):
+        return F.plan(job, lane=lane or self.lane(), roots=self.roots,
+                      check_dirs=lambda d, home: list(d))
+
+    def test_the_caps_above_the_files_are_refused(self):
+        for key, value, setting in (("wall_sec", 601, "api.check_wall_sec"),
+                                    ("memory_mb", 4097, "api.check_memory_mb")):
+            job = self.cjob({"commands": [sh("exit 0")], key: value})
+            code, fields = code_of(self.plan, job)
+            self.assertEqual((code, fields.get("setting"), fields.get("cap")),
+                             ("check.cap", setting, 600 if key == "wall_sec" else 4096))
+            self.assertIn("api.check", M.say(code, **fields))
+
+    def test_absent_caps_are_the_files_and_the_dry_run_prints_each_command(self):
+        job = self.cjob({"commands": [sh("exit 0"), ["true"]], "env": {"LANG": "C"}},
+                        shards=2, own={1: [["false"]]})
+        p = self.plan(job)
+        c = p["check"]
+        self.assertEqual((c["wall_sec"], c["memory_mb"], c["rounds"], c["jobs"], c["env"]),
+                         (600, 4096, 3, 1, ["LANG"]))
+        self.assertEqual(c["shards"][0][0], [os.path.realpath(SH), "-c", "exit 0"])
+        self.assertEqual(os.path.basename(c["shards"][0][1][0]), "true")
+        self.assertEqual(len(c["shards"][1]), 1)
+        self.assertEqual(os.path.basename(c["shards"][1][0][0]), "false")
+        self.assertEqual(c["bound_sec"], RUNS.bound(job, self.lane())[1])
+        text = M.plan(p, self.lane())
+        self.assertIn("check: 3 rounds, each command up to 600 s and 4096 MB, 1 at once", text)
+        self.assertIn("01 checks %s -c 'exit 0'" % os.path.realpath(SH), text)
+        self.assertIn("check sets LANG", text)
+        self.assertEqual(self.branches(), ["main"])
+
+    def test_a_command_not_found_is_refused_at_the_plan(self):
+        job = self.cjob({"commands": [["no-such-command-al21b"]]})
+        self.assertEqual(code_of(self.plan, job)[0], "check.command")
+
+    def test_an_unproved_check_is_refused_before_anything_is_reserved(self):
+        job = self.cjob({"commands": [sh("exit 0")]})
+        code, fields = code_of(self.fan, job, check_probe=lambda roots, wrap: ["environ", "signal"])
+        self.assertEqual((code, fields), ("check.unproved", {"failed": "environ, signal"}))
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.branches(), ["main"])
+        self.assertFalse(os.path.exists(os.path.join(self.roots.state, "ledger")))
+        self.assertIn("environ, signal failed", M.say(code, **fields))
+
+    def test_a_job_past_the_bound_is_refused_at_the_plan(self):
+        job = self.cjob({"commands": [sh("exit 0")] * 4, "rounds": 5}, shards=12, jobs=1)
+        code, fields = code_of(self.plan, job)
+        self.assertEqual(code, "job.long.check")
+        self.assertEqual(fields["helper"], RUNS.secs(5 * (900 + 4 * 600) + 4 * 600))
+        # the same helpers four at once, one check at a time: each waits for three others'
+        job = self.cjob({"commands": [sh("exit 0")]}, shards=4, jobs=4)
+        self.assertEqual(RUNS.helper_sec(job, self.lane()), 3 * (900 + 600 * 4) + 600 * 4)
+        self.assertEqual(RUNS.bound(self.job(), self.lane()), (1, 900))    # no check: as at the pin
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)

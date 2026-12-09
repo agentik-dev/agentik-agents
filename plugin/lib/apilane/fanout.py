@@ -132,6 +132,7 @@ def plan(job, *, lane, roots, models=None, check_dirs=None, now=None):
         from apilane import wall
         check_dirs = wall.check_dirs
     dirs = list(check_dirs(list(job.dirs), home=roots.home))
+    ck = check_plan(job, lane, roots)       # al21b R2, R3, R9: before the money checks
     from apilane.config import SOFT
     asked = asked_usd(job, raised)
     warn = []       # al17 B2: past a ceiling warns, past SOFT times it refuses
@@ -173,6 +174,8 @@ def plan(job, *, lane, roots, models=None, check_dirs=None, now=None):
            "worst_usd": round(worst.settled, 6), "dirs": dirs, "shards": shards}
     if w is not None:
         out["write"] = w
+    if ck is not None:
+        out["check"] = ck
     if raised:
         out["raised"] = raised
     if warn:
@@ -182,6 +185,53 @@ def plan(job, *, lane, roots, models=None, check_dirs=None, now=None):
     if said:
         out["month"] = [dict(f, code=c) for c, f in said]
     return out
+
+
+def check_plan(job, lane, roots):
+    """A job's check as the plan holds it, or None where no shard has one (al21b R2, R3, R9):
+    the caps judged against the user file's (`check.cap`), each shard's commands resolved as the
+    runner resolves them (`check.command`), and the job's bound (`job.long.check`)."""
+    from apilane import check as _check, job as _job
+    if not _job.has_check(job):
+        return None
+    c = getattr(job, "check", None) or {}
+    for key, setting, default in (("wall_sec", "check_wall_sec", 600),
+                                  ("memory_mb", "check_memory_mb", 4096)):
+        cap = getattr(lane, setting, None) or default
+        if c.get(key) is not None and c[key] > cap:
+            raise FanoutError("check.cap", key=key, value=c[key], cap=cap,
+                              setting="api." + setting)
+    rounds, wall, memory, cjobs = _runs.check_caps(job, lane)
+    entries = _check.lane_path()
+    shards = []
+    for s in job.shards:
+        cmds = _job.shard_check(job, s)
+        shards.append([_check.resolve(list(a), entries, roots.home)[0] for a in cmds]
+                      if cmds else None)
+    n, sec = _runs.check_bound(job, lane)
+    return {"wall_sec": wall, "memory_mb": memory, "rounds": rounds, "jobs": cjobs,
+            "env": sorted((c.get("env") or {}).keys()), "bound_sec": sec, "shards": shards}
+
+
+def check_probe(roots, wrap):
+    """The names of the probe's check pass that failed, empty where it is proved (al21b R3). The
+    pass is run where the record holds none of this platform, backend and plugin version, and
+    kept in the record where there is one."""
+    import sys
+    from apilane import probe, wall
+    rec = probe.read(roots) or {}
+    c = rec.get("check")
+    if not (isinstance(c, dict) and c.get("platform") == sys.platform
+            and c.get("backend") == wall.backend() and c.get("version") == probe.plugin_version()):
+        rec = dict(rec, check=probe.check_pass(roots, wrap=wrap))
+        if rec.get("schema") == probe.SCHEMA:
+            try:
+                probe._write_private(os.path.join(roots.state, "probe.json"), rec)
+            except OSError:
+                pass
+    if probe.check_verdict(rec):
+        return []
+    return list(probe.check_failed(rec) or []) or ["the pass"]
 
 
 def writes_of(p):
@@ -603,7 +653,7 @@ def _write_end(slot, settle_one):
 
 def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=None,
         ensure_probe=None, started=None, emit=None, now=None, check_dirs=None,
-        models=None, settle_write=None, mark=True):
+        models=None, settle_write=None, mark=True, check_probe=None, bound_sec=None):
     """Plan, probe, key, reserve, then the shards; settle at the end. `mark` False leaves the
     month's notices unmarked, for a caller that marks them once it has shown them (review 1 F4)."""
     emit = emit or _quiet
@@ -614,6 +664,12 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
     if wrap is None:
         from apilane import wall
         wrap = wall.wrap
+    if p.get("check") is not None:
+        # al21b R3: a check runs only where the probe proved the sandbox, judged before any key,
+        # reservation or turn
+        failed = (check_probe or globals()["check_probe"])(roots, wrap)
+        if failed:
+            raise FanoutError("check.unproved", failed=", ".join(failed))
     ws = writes_of(p)
     if ensure_probe is None:
         from apilane import probe

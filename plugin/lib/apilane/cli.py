@@ -273,9 +273,14 @@ def fanout(rest, roots, lane, parts, stdin, stdout, err, child=None, t=None):
     # judges the hard bounds on what it asked (al17 B1, review 1 F1)
     ends = None
     if detach:
-        rounds, sec = runs.check_bound(job)
-        ends = messages.say("ends.by", id=job.id, rounds=rounds, timeout=runs.secs(job.timeout_sec),
-                            at=time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(time.time() + sec)))
+        rounds, sec = runs.check_bound(job, lane)
+        at = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(time.time() + sec))
+        if plan.get("check") is not None:    # al21b R9: the bound counts the checks
+            ends = messages.say("ends.by.check", id=job.id, rounds=rounds, at=at,
+                                helper=runs.secs(runs.helper_sec(job, lane)))
+        else:
+            ends = messages.say("ends.by", id=job.id, rounds=rounds,
+                                timeout=runs.secs(job.timeout_sec), at=at)
     if as_json:
         if dry or not yes:
             stdout.write(json.dumps({"schema": "agentik.fanout/1", "plan": plan}) + "\n")
@@ -428,14 +433,19 @@ def default_child(env=None):
 
 
 def job_obj(job):
-    """The parsed job as its JSON form, its id and tag fixed: the child's stdin."""
+    """The parsed job as its JSON form, its id and tag fixed: the child's stdin. A job's and a
+    shard's `check` ride with it (al21b R1)."""
+    from apilane import job as _jobs
     return {"schema": "agentik.fanout.job/1", "id": job.id, "tag": getattr(job, "tag", None),
             "budget_usd": job.budget_usd, "dirs": list(job.dirs),
             "shards": [dict({"label": s.label, "type": s.type, "prompt": s.prompt},
-                            **({"fable": True} if getattr(s, "fable", False) is True else {}))
+                            **({"fable": True} if getattr(s, "fable", False) is True else {}),
+                            **({"check": {"commands": [list(a) for a in s.check]}}
+                               if getattr(s, "check", None) else {}))
                        for s in job.shards],
             "max_shard_usd": job.max_shard_usd, "jobs": job.jobs, "timeout_sec": job.timeout_sec,
-            **({"repo": job.repo, "from": job.from_branch} if getattr(job, "repo", None) else {})}
+            **({"repo": job.repo, "from": job.from_branch} if getattr(job, "repo", None) else {}),
+            **({"check": _jobs.check_obj(job.check)} if getattr(job, "check", None) else {})}
 
 
 def _text(path):

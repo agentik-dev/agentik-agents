@@ -110,6 +110,13 @@ TEXTS = {
                 "and --detach takes a job that ends within 24 hours. Nothing ran; raise -j or "
                 "lower --timeout-sec." % DOOR,
     "ends.by": "fan-out {id}: ends by {at} at the latest ({rounds} rounds of {timeout} s)",
+    # al21b R9: a job with a check is bounded by its helpers' turns, checks and waits
+    "job.long.check": "%s: the job could run past 24 hours ({rounds} rounds of helpers, each up to "
+                      "{helper} s: {turns} turns of {timeout} s and the check's commands of {wall} s "
+                      "each, waits included, is {bound} s). Nothing ran; lower check.rounds, "
+                      "check.wall_sec or --timeout-sec, or raise -j." % DOOR,
+    "ends.by.check": "fan-out {id}: ends by {at} at the latest ({rounds} rounds of helpers, each up "
+                     "to {helper} s with its check)",
     "detach.starting": "fan-out {id}: starting",
     "detach.done": "fan-out {id}: detached, pid {pid}, {budget_usd_text} reserved; wait: "
                    "agentik agents fanout wait {id}",
@@ -248,6 +255,12 @@ TEXTS = {
     "status.check_owed": "check:     not proved here; owed: agentik agents api probe, while "
                          "api.write_repos lists a repo",
     "check.command": "%s: the check command {command} is refused: {why}. Nothing ran." % DOOR,
+    # al21b: a job's check judged at its plan, before anything is reserved
+    "check.cap": "%s: the job's check.{key} is {value}, above the user file's {setting} of {cap}. "
+                 "Nothing ran; lower it, or raise {setting}." % DOOR,
+    "check.unproved": "%s: the job names a check, and the check step is not proved here ({failed} "
+                      "failed); a check runs only where the probe proved the sandbox. Nothing ran; "
+                      '"agentik agents api probe" says why.' % DOOR,
     "check.env": "%s: the check's variable {name} is refused: {why}. Nothing ran." % DOOR,
     "check.folder": "%s: the check's folder {path} is refused: {why}. Nothing ran." % DOOR,
     # the first run, and api status
@@ -328,9 +341,32 @@ def plan(p, lane):
     for w in (w if isinstance(w, list) else [w] if w else []):     # al20 R4: one a shard
         out.append("  writes %s, branch %s from %s at %s" % (w["worktree"], w["branch"], w["from"],
                                                               w["from_sha"]))
+    c = p.get("check")
+    if c:       # al21b R3: each shard's resolved commands, the caps, the rounds and the bound
+        out.append("  check: %d round%s, each command up to %s s and %s MB, %d at once, no "
+                   "network; the job ends within %s s" % (
+                       c["rounds"], "" if c["rounds"] == 1 else "s", c["wall_sec"], c["memory_mb"],
+                       c["jobs"], c["bound_sec"]))
+        if c.get("env"):
+            out.append("  check sets " + ", ".join(c["env"]))
+        for i, cmds in enumerate(c.get("shards") or [], 1):
+            for argv in cmds or []:
+                out.append("  %02d checks %s" % (i, argv_text(argv)))
     if lane.console_limit_usd is None:
         out.append(say("limit.none"))
     return "\n".join(out)
+
+
+def argv_text(argv):
+    """An argv as one line a shell would read back, each control character as `\\xNN`."""
+    import shlex
+    return " ".join(shlex.quote(control_text(a)) for a in argv)
+
+
+def control_text(text):
+    """Each control character, but a newline and a tab, as `\\xNN` (al21b R6)."""
+    return "".join(c if (c in "\n\t" or (ord(c) >= 32 and ord(c) != 127)) else "\\x%02x" % ord(c)
+                   for c in text)
 
 
 def shard(r, write=None):

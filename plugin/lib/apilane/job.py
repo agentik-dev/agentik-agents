@@ -20,23 +20,29 @@ DEFAULT_PROFILE = "review"
 LABEL_MAX = 80
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,63}\Z")
 KEYS = ("schema", "id", "budget_usd", "dirs", "shards", "max_shard_usd", "jobs",
-        "timeout_sec", "tag", "repo", "from")
+        "timeout_sec", "tag", "repo", "from", "check")
 # The keys only a writing job holds (design/32 A4); `from` is `from_branch` on the Job.
 WRITE_KEYS = ("repo", "from")
 WRITERS_ID_MAX = 55     # al20 R3: a job of several writers names `<id>-NN` branches
 WRITERS_ID_WHY = (" is too long for a job of several writers, which names its branches <id>-NN: "
                   "its id is at most %d characters in all" % WRITERS_ID_MAX)
 DEFAULT_FROM = "main"
-SHARD_KEYS = ("label", "type", "prompt", "fable")
+SHARD_KEYS = ("label", "type", "prompt", "fable", "check")
+# al21b R1: a writing job's `check`; a shard's `check` holds `commands` alone
+CHECK_KEYS = ("commands", "env", "wall_sec", "memory_mb", "rounds", "jobs")
+CHECK_ROUNDS = (1, 5)
+DEFAULT_ROUNDS = 3
+DEFAULT_CHECK_JOBS = 1
+ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 # The old fan-out's flags that the lane does not take, each refused by name.
 REFUSED = ("--model", "--out", "--claude-arg", "--phase", "--stagger-sec")
 VALUED = ("--budget-usd", "--profile", "--tasks", "--add-dir", "-j", "--jobs",
           "--max-shard-usd", "--timeout-sec", "--id", "--tag")
 
-Shard = collections.namedtuple("Shard", "label type prompt fable", defaults=(False,))
+Shard = collections.namedtuple("Shard", "label type prompt fable check", defaults=(False, None))
 Job = collections.namedtuple(
-    "Job", "id budget_usd dirs shards max_shard_usd jobs timeout_sec tag repo from_branch",
-    defaults=(None, None, None))
+    "Job", "id budget_usd dirs shards max_shard_usd jobs timeout_sec tag repo from_branch check",
+    defaults=(None, None, None, None))
 
 
 class JobError(Exception):
@@ -90,6 +96,80 @@ def writes(kind):
     """True when the type of this name is a writing type (design/32 A4)."""
     from apilane import types as _t
     return bool(getattr(_t.TYPES.get(kind), "writes", False))
+
+
+def _commands(value, where):
+    """A non-empty list of commands, each a non-empty list of strings (al21b R1): a tuple of lists."""
+    if not isinstance(value, list):
+        raise _shape(where, "kind")
+    if not value:
+        raise _shape(where, "empty")
+    for n, argv in enumerate(value):
+        if (not isinstance(argv, list) or not argv
+                or not all(isinstance(a, str) and a for a in argv[:1])
+                or not all(isinstance(a, str) for a in argv)):
+            raise _shape("%s[%d]" % (where, n), "kind")
+    return tuple(list(a) for a in value)
+
+
+def _check(value, jobs):
+    """The job's `check` object as a dict: `commands`, `env`, the caps where given, `rounds` and
+    `jobs` with their defaults (al21b R1, R2). The caps are judged against the user file at the
+    plan."""
+    if not isinstance(value, dict):
+        raise _shape("check", "kind")
+    for key in value:
+        if key not in CHECK_KEYS:
+            raise _shape("check.%s" % key, "unknown")
+    if "commands" not in value:
+        raise _shape("check.commands", "missing")
+    out = {"commands": _commands(value["commands"], "check.commands")}
+    env = value.get("env", {})
+    if not isinstance(env, dict) or not all(
+            isinstance(k, str) and ENV_NAME.match(k) and isinstance(v, str) and "\0" not in v
+            for k, v in env.items()):
+        raise _shape("check.env", "kind")
+    out["env"] = dict(env)
+    for key in ("wall_sec", "memory_mb"):
+        if value.get(key) is not None:
+            v = value[key]
+            if not isinstance(v, int) or isinstance(v, bool):
+                raise _shape("check." + key, "kind")
+            if v < 1:
+                raise _shape("check." + key, "range")
+            out[key] = v
+    for key, default, top in (("rounds", DEFAULT_ROUNDS, CHECK_ROUNDS[1]),
+                              ("jobs", DEFAULT_CHECK_JOBS, jobs)):
+        v = value.get(key, default)
+        if not isinstance(v, int) or isinstance(v, bool):
+            raise _shape("check." + key, "kind")
+        if not 1 <= v <= top:
+            raise _shape("check." + key, "range")
+        out[key] = v
+    return out
+
+
+def shard_check(job, shard):
+    """The commands a writing shard's check runs, or None (al21b R1): the shard's own list
+    replaces the job's."""
+    own = getattr(shard, "check", None)
+    if own:
+        return own
+    c = getattr(job, "check", None)
+    return c["commands"] if c else None
+
+
+def has_check(job):
+    """True where any shard of the job runs a check."""
+    return any(shard_check(job, s) for s in job.shards)
+
+
+def check_obj(c):
+    """A job's check as its JSON form, as `from_obj` reads it back (a detached child's)."""
+    if not c:
+        return None
+    return {k: ([list(a) for a in v] if k == "commands" else (dict(v) if k == "env" else v))
+            for k, v in c.items()}
 
 
 def new_id(now=None):
@@ -155,7 +235,18 @@ def from_obj(obj, *, types=None):
             raise _shape(where + ".fable", "kind")
         if fable and kind in _no_fable():
             raise JobError("job.fable", type=kind)
-        shards.append(Shard(label, kind, prompt, fable))
+        own = None
+        if "check" in item:
+            c = item["check"]
+            if not isinstance(c, dict):
+                raise _shape(where + ".check", "kind")
+            for key in c:
+                if key != "commands":
+                    raise _shape("%s.check.%s" % (where, key), "unknown")
+            if "commands" not in c:
+                raise _shape(where + ".check.commands", "missing")
+            own = _commands(c["commands"], where + ".check.commands")
+        shards.append(Shard(label, kind, prompt, fable, own))
     repo = from_branch = None
     if any(writes(s.type) for s in shards):
         # al20 R2, R3: one or more shards, every one of a writing type; several writers name
@@ -175,6 +266,12 @@ def from_obj(obj, *, types=None):
         for key in WRITE_KEYS:
             if key in obj:
                 raise _shape(key, "unknown")
+        # al21b R1: a reading job holds no check, at the job or at a shard
+        if "check" in obj:
+            raise _shape("check", "unknown")
+        for n, s in enumerate(shards):
+            if s.check is not None:
+                raise _shape("shards[%d].check" % n, "unknown")
     max_shard = _positive(obj, "max_shard_usd", None)
     jobs = obj.get("jobs", DEFAULT_JOBS)
     if not isinstance(jobs, int) or isinstance(jobs, bool):
@@ -184,9 +281,10 @@ def from_obj(obj, *, types=None):
     timeout = _positive(obj, "timeout_sec", DEFAULT_TIMEOUT_SEC)
     if isinstance(timeout, float) and timeout.is_integer():
         timeout = int(timeout)
+    check = _check(obj["check"], jobs) if "check" in obj else None
     return Job(jid, budget, tuple(dirs), tuple(shards),
                None if max_shard is None else float(max_shard), jobs, timeout, tag, repo,
-               from_branch)
+               from_branch, check)
 
 
 def _decode(text):
