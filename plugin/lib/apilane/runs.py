@@ -21,6 +21,7 @@ import os
 import shlex
 import shutil
 import signal
+import stat
 import time
 
 from apilane import job as _job
@@ -878,6 +879,44 @@ def watch(roots, word, *, session, since=0, alive=None, clock=time.monotonic, sl
 
 
 RESULT_MAX = 16 * 1024
+OWN_MAX = 64 * 1024 * 1024     # the most of a run folder's JSON file the reader takes
+
+
+def _read_own(path, limit=OWN_MAX):
+    """A JSON object in a run folder the helper writes (review 2 notes 2, 3): opened with no
+    link followed and no wait on a FIFO, read only where `fstat` says a regular file of at most
+    `limit` bytes; else, or on any fault, None."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except (OSError, TypeError, ValueError):
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
+            return None
+        chunks, left = [], limit + 1
+        while left > 0:
+            chunk = os.read(fd, min(left, 1 << 20))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            left -= len(chunk)
+        raw = b"".join(chunks)
+        if len(raw) > limit:
+            return None
+        obj = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    finally:
+        os.close(fd)
+    return obj if isinstance(obj, dict) else None
+
+
+def _regular(path):
+    try:
+        return stat.S_ISREG(os.lstat(path).st_mode)
+    except OSError:
+        return False
 
 
 def _cut(text, limit=RESULT_MAX):
@@ -887,7 +926,7 @@ def _cut(text, limit=RESULT_MAX):
 
 def _result_text(path):
     """The helper's last message: the result object's `result`, or None."""
-    obj = _read(path) if isinstance(path, str) else None
+    obj = _read_own(path) if isinstance(path, str) else None
     text = (obj or {}).get("result")
     return text if isinstance(text, str) else None
 
@@ -915,13 +954,14 @@ def helper(roots, shard, repo=None):
     run_dir = None
     for d in ([os.path.join(roots.state, "runs", run_id)] if isinstance(run_id, str)
               and "/" not in run_id else []):
-        run_dir, rec = d, _read(os.path.join(d, "run.json")) or {}
+        run_dir, rec = d, _read_own(os.path.join(d, "run.json")) or {}
     out = dict(w)
     out.update({k: v for k, v in s.items() if k != "write"})
     v = w.get("verify") if isinstance(w.get("verify"), dict) else None
     text = _result_text(s.get("result_path"))
     events = sorted(n for n in (os.listdir(run_dir) if run_dir and os.path.isdir(run_dir)
-                                else []) if n.startswith("events-") and n.endswith(".jsonl"))
+                                else []) if n.startswith("events-") and n.endswith(".jsonl")
+                    and _regular(os.path.join(run_dir, n)))
     out.update({
         "state": s.get("state", w.get("state")), "verify": v, "commit": w.get("commit"),
         "branch": w.get("branch"), "head": w.get("head"), "from_sha": w.get("from_sha"),

@@ -449,6 +449,31 @@ class StderrTest(Lane):
         self.assertFalse(same, "the stderr descriptor is still open")
 
 
+class ReaderTest(Lane):
+    """Review 2 notes 2 and 3: ruling 8's reader follows no link the helper left in its folder."""
+
+    def test_links_at_result_and_run_json_give_no_key_of_the_outside_file(self):
+        outside = os.path.join(self.root, "outside")
+        os.makedirs(outside)
+        victim = os.path.join(outside, "victim.json")
+        with open(victim, "w") as fh:
+            json.dump({"result": "OUTSIDE-TEXT", "turns": 99, "cost_usd": 77.0,
+                       "started": "2026-01-01T00:00:00Z", "ended": "2026-01-02T00:00:00Z"}, fh)
+        r = self.go("fast")
+        self.assertEqual(r.state, "ok")
+        for name in (os.path.basename(r.result_path), "run.json", "events-1.jsonl"):
+            p = os.path.join(self.run_dir, name)
+            os.unlink(p)
+            os.symlink(victim, p)
+        h = RUNS.helper(self.roots, {"run": "f1-01", "state": "ok",
+                                     "result_path": r.result_path})
+        self.assertIsNone(h["result"])
+        self.assertNotIn("OUTSIDE-TEXT", json.dumps(h))
+        self.assertIsNone(h["turns"])
+        self.assertIsNone(h["seconds"])
+        self.assertIsNone(h["events_path"])
+
+
 class ReadLoopTest(Lane):
     """B3: after stdout's end the loop wakes until the process exits; B2: `tick` is on time."""
 
