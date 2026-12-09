@@ -161,6 +161,14 @@ def used(roots, fid, *, alive=None, now=None):
     return None
 
 
+def logged(roots, fid):
+    """al26 review 1 B1: the `id.used` refusal `ledger.reserve` would raise where the day's log
+    holds this id's reservation, read leniently with no lock and no write (`fanout plan`)."""
+    from apilane import ledger
+    days = [l.get("day") for l in usage(roots, fid) if l.get("kind") == "reserve"]
+    return ledger.LedgerError("id.used", id=fid, day=days[0]) if days else None
+
+
 def make(roots, fid, *, alive=None, now=None):
     """The run's folder, made by an exclusive mkdir under the lock; returns (path, inode). A folder
     already there is a used id, but for one that never started (R1-F4), which is removed first."""

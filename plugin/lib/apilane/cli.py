@@ -439,8 +439,7 @@ def plan_json(job, roots, lane, parts, stdout, err, detach, resumed=None):
     meets them, each al24's error object (a missing key is `key.none`, and the plan's `key`; a
     used id is `id.taken` or `id.used`, review 1 B1). Nothing is reserved, run or written. Exit 0
     with no refusal, else the first's (2)."""
-    from apilane import fanout as _fanout, job as _jobs, key as _key, ledger as _ledger
-    from apilane import messages, runs
+    from apilane import fanout as _fanout, job as _jobs, key as _key, messages, runs
     refs = []
     try:
         plan = (parts.plan(job, lane=lane, roots=roots, refusals=refs)
@@ -478,7 +477,7 @@ def plan_json(job, roots, lane, parts, stdout, err, detach, resumed=None):
     missing = _key.missing(roots)
     if missing:
         refs.append(_key.KeyStoreError("key.none", store=roots.store))
-    logged = None if taken is not None else _ledger.used(roots, job.id)
+    logged = None if taken is not None else runs.logged(roots, job.id)
     if logged is not None:
         refs.append(logged)
     if plan is not None:
