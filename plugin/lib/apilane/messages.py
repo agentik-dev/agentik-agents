@@ -51,8 +51,9 @@ TEXTS = {
     # al3
     "job.shape": "%s: the job's {field} is wrong: {why}. Nothing ran; %s gives the job form."
                  % (DOOR, '"agentik agents fanout --help"'),
-    "job.id": "%s: the job's id {id} is not a letter or digit then at most 63 letters, digits or "
-              "dashes{writers}. Nothing ran." % DOOR,
+    # al20 review 2 N2: a refusal of a writing job's names (`writers`) states its own cause, so
+    # the clause about the id's form is said only where the form is what is wrong
+    "job.id": "%s: the job's id {id}{form_text}{writers}. Nothing ran." % DOOR,
     "job.flag": "%s: {flag} is not a flag of the fan-out. Nothing ran; %s gives the job form."
                 % (DOOR, '"agentik agents fanout --help"'),
     "job.type": "%s: {type} is not a shard type; the types are review, explore, analyze, design, "
@@ -267,6 +268,8 @@ def _texts(fields):
             out[k + "_text"] = cents(fields[k])
     if "why" in fields:
         out["why_text"] = WALL_DIR.get(fields["why"], fields["why"])
+    out["form_text"] = "" if fields.get("writers") else (
+        " is not a letter or digit then at most 63 letters, digits or dashes")
     out["exclude_text"] = {"added": ", added .claude/worktrees/ to .git/info/exclude", "failed":
                            ", .claude/worktrees/ not added to .git/info/exclude"}.get(fields.get("exclude"), "")
     return out

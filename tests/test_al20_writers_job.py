@@ -186,7 +186,10 @@ class ShapeTest(unittest.TestCase):
         self.assertIsNone(code_of(J.from_obj, obj_of(("implement", "mend"), id="a" * 55))[0])
         self.assertIsNone(code_of(J.from_obj, obj_of(("implement",), id="a" * 56))[0])
         code, fields = code_of(J.from_obj, obj_of(("implement", "mend"), id="a" * 56))
-        self.assertIn("at most 55 characters in all", M.say(code, **fields))
+        # review 2 N2: the sentence is true for the bound; the id's form is not what is wrong
+        self.assertEqual(M.say(code, **fields), "agentik agents: the job's id %s is too long for "
+                         "a job of several writers, which names its branches <id>-NN: its id is "
+                         "at most 55 characters in all. Nothing ran." % ("a" * 56))
         self.assertEqual(M.say("job.id", id="x"), "agentik agents: the job's id x is not a letter "
                          "or digit then at most 63 letters, digits or dashes. Nothing ran.")
 
@@ -815,6 +818,10 @@ class SuffixTest(Writers):
         code, fields = self.plan_code(self.job(id="w1-01"))
         self.assertEqual((code, fields.get("id")), ("job.id", "w1-01"))
         self.assertIn("job w1", fields.get("writers", ""))
+        # review 2 N2: a sentence true for this case, with no clause about the id's form
+        self.assertEqual(M.say(code, **fields), "agentik agents: the job's id w1-01 would name "
+                         "the helper w1-01 of job w1, so an id may not end in -NN where another "
+                         "job's id is the rest. Nothing ran.")
         self.assertEqual(code_of(self.fan, self.job(id="w1-01"))[0], "job.id")
         self.assertFalse(os.path.lexists(os.path.join(self.repo, ".claude", "worktrees", "w1-01")))
         trees = [f["worktree"] for f in RUNS.left(self.roots, home=self.home,
@@ -835,8 +842,93 @@ class SuffixTest(Writers):
         code, fields = self.plan_code(self.job(kinds=("implement", "implement")))
         self.assertEqual((code, fields.get("id")), ("job.id", "w1"))
         self.assertIn("job w1-01", fields.get("writers", ""))
+        self.assertEqual(M.say(code, **fields), "agentik agents: the job's id w1 would name its "
+                         "helper w1-01 as the worktree and branch of job w1-01, so a job of "
+                         "several writers may not be named so. Nothing ran.")
         # one writer names its worktree `w1`, which is no other job's: it plans
         self.assertEqual(self.plan_code(self.job())[0], None)
+
+    # review 2 N4: exactly the names a plan gives its shards, `-01` to `-99`, then `-100` on
+    def test_the_rule_matches_exactly_the_names_a_plan_gives(self):
+        self.fan(self.job(), writes=lambda t, n: al9b.put(os.path.join(t, "a"), "x\n"))
+        for sfx in ("01", "09", "10", "99", "100", "120"):
+            self.assertEqual(self.plan_code(self.job(id="w1-" + sfx))[0], "job.id", sfx)
+        for sfx in ("00", "001", "1", "0100"):
+            self.assertEqual(self.plan_code(self.job(id="w1-" + sfx))[0], None, sfx)
+        many = self.job(id="m", kinds=("implement",) * 101)
+        self.assertEqual(W.names(many)[-2:], ["m-100", "m-101"])
+        self.assertTrue(all(W.HELPER_RE.match(n) for n in W.names(many)))
+
+
+# -- review 2 B3: ids that differ only by case name one folder on a volume that folds case --------
+
+class CaseFoldTest(Writers):
+    def plan_code(self, job):
+        return code_of(W.plan, job, self.lane(), self.roots)
+
+    def test_w1_01_after_a_job_W1_of_two_writers_is_refused(self):
+        res = self.fan(self.job(id="W1", kinds=("implement", "implement")),
+                       writes=lambda t, n: al9b.put(os.path.join(
+                           t, "CLAUDE.md" if n == 1 else "ok.txt"), "x\n"))
+        self.assertEqual([(w["branch"], w["commit"]) for w in res.write],
+                         [("W1-01", "refused:gated"), ("W1-02", "ok")])
+        self.git("worktree", "remove", "--force", res.write[0]["worktree"])
+        self.git("branch", "-D", "W1-01")
+        code, fields = self.plan_code(self.job(id="w1-01"))
+        self.assertEqual((code, fields.get("id")), ("job.id", "w1-01"))
+        self.assertIn("helper w1-01 of job W1", M.say(code, **fields))
+        self.assertEqual(code_of(self.fan, self.job(id="w1-01"))[0], "job.id")
+        trees = [f["worktree"] for f in RUNS.left(self.roots, home=self.home,
+                                                  alive=lambda *a: False)]
+        self.assertEqual(len({t.lower() for t in trees}), len(trees), trees)
+
+    def test_a_job_w1_of_several_after_W1_01_is_refused(self):
+        self.fan(self.job(id="W1-01"), writes=lambda t, n: al9b.put(os.path.join(t, "a"), "x\n"))
+        self.git("worktree", "remove", "--force",
+                 os.path.join(self.repo, ".claude", "worktrees", "W1-01"))
+        self.git("branch", "-D", "W1-01")
+        code, fields = self.plan_code(self.job(kinds=("implement", "implement")))
+        self.assertEqual(code, "job.id")
+        self.assertIn("job W1-01", M.say(code, **fields))
+
+    def test_an_id_that_differs_only_by_case_from_a_held_one_is_refused(self):
+        self.fan(self.job(id="W1"), writes=lambda t, n: al9b.put(os.path.join(t, "a"), "x\n"))
+        self.git("worktree", "remove", "--force", os.path.join(self.repo, ".claude", "worktrees",
+                                                               "W1"))
+        self.git("branch", "-D", "W1")
+        code, fields = self.plan_code(self.job(id="w1"))
+        self.assertEqual(M.say(code, **fields), "agentik agents: the job's id w1 differs from "
+                         "job W1's only by case, and a volume that folds case names one folder "
+                         "and one branch for both. Nothing ran.")
+
+    def test_a_branch_that_differs_only_by_case_is_taken(self):
+        self.git("branch", "W1", "main")
+        self.git("pack-refs", "--all")      # a packed ref is matched by its exact case only
+        code, fields = self.plan_code(self.job(id="w1"))
+        self.assertEqual((code, fields.get("path")), ("write.taken", "branch W1"))
+        code, fields = self.plan_code(self.job(id="x", kinds=("implement", "implement")))
+        self.assertIsNone(code)
+        self.git("branch", "X-02", "main")
+        self.git("pack-refs", "--all")
+        code, fields = self.plan_code(self.job(id="x", kinds=("implement", "implement")))
+        self.assertEqual((code, fields.get("path")), ("write.taken", "branch X-02"))
+
+    def test_a_worktree_folder_that_differs_only_by_case_is_taken(self):
+        os.makedirs(os.path.join(self.repo, ".claude", "worktrees", "W1"))
+        code, fields = self.plan_code(self.job(id="w1"))
+        self.assertEqual(code, "write.taken")
+        self.assertEqual(os.path.basename(fields.get("path")), "W1")
+
+    def test_a_run_named_in_another_case_is_read_under_its_own_id(self):
+        self.fan(self.job(id="w1"), writes=lambda t, n: al9b.put(os.path.join(t, "a"), "x\n"))
+        d = os.path.join(self.roots.state, "fanouts", "w1")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "start.json"), "w") as fh:
+            json.dump({"schema": RUNS.START_SCHEMA, "id": "w1", "pid": 999999, "session": SESSION,
+                       "pid_started": "t", "budget_usd": 3.0}, fh)
+        self.assertEqual(RUNS.read(self.roots, "W1")["id"], "w1")
+        self.assertEqual(RUNS.resolve(self.roots, "W1", SESSION, lambda *a: False,
+                                      "status")["id"], "w1")
 
 
 # -- review 2 B1: a raise after the reservation while a shard still runs ------------------------

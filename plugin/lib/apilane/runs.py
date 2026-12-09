@@ -205,9 +205,24 @@ def _mtime(path):
         return None
 
 
+def _own_name(roots, fid):
+    """The run folder's own name for `fid`: on a volume that folds case `W1` opens the folder
+    `w1`, whose records are keyed by `w1` (al20 review 2 B3). An exact name wins; else the one
+    entry that differs only by case; else `fid` as it is."""
+    try:
+        here = os.listdir(os.path.join(roots.state, FOLDER))
+    except OSError:
+        return fid
+    if fid in here:
+        return fid
+    same = [n for n in here if n.lower() == fid.lower()]
+    return same[0] if len(same) == 1 else fid
+
+
 def read(roots, fid):
     """{id, folder, start, end, child, log} of a run, or None where it has no folder. An end older
     than the start is an earlier run's and no end of this one (R1-F3)."""
+    fid = _own_name(roots, check(fid))
     path = folder(roots, fid)
     if not os.path.isdir(path):
         return None

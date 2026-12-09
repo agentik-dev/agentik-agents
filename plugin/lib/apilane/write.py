@@ -153,23 +153,58 @@ def _held_ids(roots):
     return held
 
 
+# The suffix `names` gives a shard of several, `-01` to `-99`, then `-100` on (al20 review 2 N4)
+HELPER_RE = re.compile(r"^(.+)-(0[1-9]|[1-9][0-9]+)\Z")
+
+
+def _fold(name):
+    """A name as a volume that folds case (APFS's default) and git's loose refs on it see it: ids
+    that differ only by case name one folder and one branch (al20 review 2 B3)."""
+    return name.lower()
+
+
 def helper_clash(job, roots):
     """N12 (al20 review 1 B4): a writing job's names may not be another job's helper's. An id
     `<p>-NN` where the lane holds a job `<p>` would name that job's run `<p>-NN` and, for several
     writers, its worktree and branch; a job of several writers whose `<id>-NN` the lane holds as a
-    job's id would name that job's worktree and branch. Returns the refusal's sentence, or None."""
-    held = _held_ids(roots) - {job.id}
-    m = re.match(r"^(.+)-([0-9]{2})$", job.id)
-    if m and m.group(1) in held:
-        return ("; it would name the helper %s of job %s, so an id may not end in -NN where "
-                "another job's id is the rest" % (job.id, m.group(1)))
+    job's id would name that job's worktree and branch. Every comparison folds case, and an id
+    that differs from a held one only by case is refused too (review 2 B3). Returns the
+    refusal's sentence, or None."""
+    held = {}
+    for h in sorted(_held_ids(roots) - {job.id}):
+        held.setdefault(_fold(h), h)
+    if _fold(job.id) in held:
+        return (" differs from job %s's only by case, and a volume that folds case names one "
+                "folder and one branch for both" % held[_fold(job.id)])
+    m = HELPER_RE.match(job.id)
+    if m and _fold(m.group(1)) in held:
+        return (" would name the helper %s of job %s, so an id may not end in -NN where "
+                "another job's id is the rest" % (job.id, held[_fold(m.group(1))]))
     if len(job.shards) > 1:
-        for n in range(1, len(job.shards) + 1):
-            name = "%s-%02d" % (job.id, n)
-            if name in held:
-                return ("; its helper %s would name the worktree and branch of job %s, so a job "
-                        "of several writers may not be named so" % (name, name))
+        for name in names(job):
+            if _fold(name) in held:
+                return (" would name its helper %s as the worktree and branch of job %s, so a "
+                        "job of several writers may not be named so" % (name, held[_fold(name)]))
     return None
+
+
+def _folded_branches(repo):
+    """{folded name: name} of every local branch, loose or packed (review 2 B3)."""
+    rc, out, _err = git(repo, "for-each-ref", "--format=%(refname)", "refs/heads/")
+    got = {}
+    if rc == 0:
+        for ref in out.decode("utf-8", "replace").splitlines():
+            if ref.startswith("refs/heads/"):
+                got.setdefault(_fold(ref[len("refs/heads/"):]), ref[len("refs/heads/"):])
+    return got
+
+
+def _folded_entries(path):
+    """{folded name: name} of a folder's entries; none where it cannot be listed."""
+    try:
+        return {_fold(n): n for n in sorted(os.listdir(path))}
+    except OSError:
+        return {}
 
 
 def plan(job, lane, roots):
@@ -183,9 +218,7 @@ def plan(job, lane, roots):
     if readers:
         raise WriteError("write.shape", shards=len(job.shards), type=readers[0])
     if len(job.shards) > 1 and len(job.id) > _job.WRITERS_ID_MAX:
-        raise WriteError("job.id", id=job.id, writers="; a job of several writers names its "
-                         "branches <id>-NN, so its id is at most %d characters in all"
-                         % _job.WRITERS_ID_MAX)
+        raise WriteError("job.id", id=job.id, writers=_job.WRITERS_ID_WHY)
     clash = helper_clash(job, roots)
     if clash:
         raise WriteError("job.id", id=job.id, writers=clash)
@@ -199,15 +232,20 @@ def plan(job, lane, roots):
     if from_sha is None:
         raise WriteError("write.from", repo=real, **{"from": job.from_branch})
     out = []
+    # review 2 B3: a worktree folder or a branch that differs from a name only by case is taken
+    trees = os.path.join(real, ".claude", "worktrees")
+    entries, branches = _folded_entries(trees), _folded_branches(real)
     for name in names(job):
         rc, got, _err = git(real, "check-ref-format", "--branch", name)
         if rc != 0 or got.decode("utf-8", "replace").strip() != name:
             raise WriteError("write.branch", branch=name, id=job.id)
-        tree = os.path.join(real, ".claude", "worktrees", name)
-        if os.path.lexists(tree):
-            raise WriteError("write.taken", path=tree, id=job.id)
-        if _branch_sha(real, name) is not None:
-            raise WriteError("write.taken", path="branch " + name, id=job.id)
+        tree = os.path.join(trees, name)
+        if os.path.lexists(tree) or _fold(name) in entries:
+            raise WriteError("write.taken", path=os.path.join(
+                trees, entries.get(_fold(name), name)), id=job.id)
+        if _branch_sha(real, name) is not None or _fold(name) in branches:
+            raise WriteError("write.taken", path="branch " + branches.get(_fold(name), name),
+                             id=job.id)
         out.append({"repo": real, "worktree": tree, "branch": name, "from": job.from_branch,
                     "from_sha": from_sha})
     return out
