@@ -10,6 +10,7 @@ the wall a list's copy. Stdlib, 3.9.
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -387,6 +388,55 @@ class LaneTest(Tool):
                                r"ran out after|not run: the call's time ran out)")
         self.assertIn("command 2 `true`: not run: the call's time ran out", text)
         self.assertNotIn("wall-clock", text)
+
+    def timed(self, cmds):
+        """(seconds from the request to the answer, the answer's text, the server's own wait in
+        s), under LIMIT_SEC 6, the runner's grace 1 s and no margin, so the own wait is 6 s."""
+        from apilane import run as R
+        got = {}
+
+        def script(h, n, turn):
+            if turn > 1:
+                return
+            put(h.tree, "ok.txt")
+            t0 = time.monotonic()
+            a = h.ask(wait=40)
+            got["sec"], got["text"] = time.monotonic() - t0, (a or {}).get("text", "no answer")
+        with mock.patch.object(CT, "LIMIT_SEC", 6), mock.patch.object(CT, "MARGIN_SEC", 0), \
+                mock.patch.object(R, "GRACE_SEC", 1):
+            own = CT.config(python="p", tool_dir="d", shown=["a"], cap_sec=1)[
+                "mcpServers"]["lane"]["args"][4]
+            self.tool({"commands": cmds, "rounds": 1, "wall_sec": 8}, script)
+        return got["sec"], got["text"], int(own) / 1000.0
+
+    def test_a_command_that_ignores_term_is_answered_inside_the_servers_wait(self):
+        # review 2 B2: the call's deadline keeps back the runner's two graces and the write
+        tag = "al22b2t%d" % os.getpid()
+        sec, text, own = self.timed([sh("trap '' TERM; exec /bin/sh -c \"trap '' TERM; "
+                                        "sleep 30 # %s\"" % tag)])
+        self.assertLess(sec, own, text)
+        self.assertIn("the call's time ran out", text)
+
+    def test_a_grandchild_holding_stdout_is_answered_inside_the_servers_wait(self):
+        tag = "al22b2g%d" % os.getpid()
+        pidf = os.path.join(self.root, "gc-pid-%d" % os.getpid())
+        prog = ("import os,time; os.setsid(); open(%r,'a').write('%%d ' %% os.getpid()); "
+                "time.sleep(25) # %s" % (pidf, tag))
+        try:
+            sec, text, own = self.timed([sh("trap '' TERM; /usr/bin/python3 -c \"%s\" & "
+                                            "sleep 30" % prog)])
+        finally:
+            try:
+                with open(pidf) as fh:      # the call's grandchild and the after-turn run's
+                    pids = [int(p) for p in fh.read().split()]
+            except (OSError, ValueError):
+                pids = []
+            for p in pids:
+                try:
+                    os.kill(p, signal.SIGKILL)
+                except OSError:
+                    pass
+        self.assertLess(sec, own, text)
 
     def test_a_tool_that_cannot_be_set_up_gives_the_prompt_with_no_tool(self):
         from apilane import verify as V

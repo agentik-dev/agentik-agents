@@ -533,6 +533,14 @@ def _place(ctx, stop, deadline=None):
 
 
 SCREEN_ONLY = "al22: a tool call screens and commits nothing"
+ANSWER_SEC = 1      # review 2 B2: the answer's write, kept back from the call's time
+
+
+def _kept_sec():
+    """What a call's deadline keeps back before a command's wall is sized: the runner's TERM
+    grace and its reader's join (`check.run`), then the answer's write (review 2 B2)."""
+    from apilane import run as _run
+    return 2 * _run.GRACE_SEC + ANSWER_SEC
 
 
 def _screen_only(tree, paths, message):
@@ -576,7 +584,7 @@ def _tool_work(ctx, slot, serve, idx, stop, n, deadline=None):
         run_dir = os.path.realpath(os.path.join(ctx.roots.state, "runs", slot.run))
         results, code, short = [], None, False
         for argv in cmds:
-            left = deadline - time.monotonic()
+            left = deadline - _kept_sec() - time.monotonic()
             if left < 1:
                 short = True
                 break
