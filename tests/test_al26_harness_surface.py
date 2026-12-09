@@ -188,5 +188,60 @@ class PlanTest(World):
             os.chdir(cwd)
 
 
+# -- ruling 2: fanout example [TYPE] -------------------------------------------------------------
+
+class ExampleTest(unittest.TestCase):
+    def main(self, *argv, roots=None):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(CLI, "agents_cli", None):
+            rc = CLI.main(["fanout", "example"] + list(argv), roots=roots, stdout=out,
+                          stderr=err)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_each_type_parses_as_a_job_with_a_note_a_key(self):
+        from apilane import types as T
+        for kind in sorted(T.ROLES):
+            rc, out, err = self.main(kind)
+            self.assertEqual(rc, 0, err)
+            obj = json.loads(out)
+            self.assertEqual(sorted(obj), ["job", "notes"])
+            job, notes = obj["job"], obj["notes"]
+            got = J.from_obj(job)
+            self.assertEqual(sorted(notes), sorted(job), kind)
+            for s in job["shards"]:
+                self.assertEqual(sorted(notes["shards"]), sorted(s) if "check" in s else
+                                 sorted(notes["shards"]), kind)
+                self.assertTrue(set(s) <= set(notes["shards"]), kind)
+            if J.writes(kind):
+                self.assertEqual((len(got.shards), sorted(notes["check"])),
+                                 (2, sorted(J.CHECK_KEYS)), kind)
+                self.assertEqual(sorted(job["check"]), sorted(J.CHECK_KEYS))
+                self.assertIn("replace", notes["repo"])
+            else:
+                self.assertIn("replace", notes["dirs"])
+            self.assertEqual(set(job), set(J.KEYS) - {"resume"} - (
+                set() if J.writes(kind) else {"repo", "from", "check"}), kind)
+
+    def test_review_by_default_and_the_lane_off_answers(self):
+        roots = al1.pytypes.SimpleNamespace(home="/nonexistent", config="/nonexistent/c.yaml",
+                                            state="/nonexistent/s", store="/nonexistent/k")
+        rc, out, _err = self.main(roots=roots)
+        self.assertEqual((rc, json.loads(out)["job"]["shards"][0]["type"]), (0, "review"))
+
+    def test_an_unknown_type_is_refused_with_the_types_named(self):
+        rc, out, err = self.main("nope", "--json")
+        obj = json.loads(out)
+        self.assertEqual((rc, len(out.splitlines()), obj["code"]), (2, 1, "example.type"))
+        self.assertIn("implement", obj["text"])
+        self.assertEqual(err, obj["text"] + "\n")
+        rc, out, err = self.main("nope")
+        self.assertEqual((rc, out), (2, ""))
+
+    def test_the_help_names_both_verbs(self):
+        text = messages.say("fanout.help")
+        self.assertIn("agentik agents fanout plan JOB [--json]", text)
+        self.assertIn("agentik agents fanout example [TYPE]", text)
+
+
 if __name__ == "__main__":
     unittest.main()

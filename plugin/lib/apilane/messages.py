@@ -181,6 +181,8 @@ TEXTS = {
                 % DOOR,
     "yes.need": "%s fanout: not at a terminal, so the plan above was not run and nothing was "
                 "spent; add --yes to run it." % DOOR,
+    # al26 R2: `fanout example` of a type the table does not hold
+    "example.type": "%s fanout example: {type} is not a shard type; the types are {types}." % DOOR,
     # al26 R7: under --json the verb never asks, and the refusal is the one object it prints
     "yes.need.json": "%s fanout: under --json the verb never asks, so nothing ran and nothing was "
                      "spent; add --yes to run it, or read its plan first: {plan}." % DOOR,
@@ -234,6 +236,8 @@ TEXTS = {
         "       agentik agents fanout diff [ID] [--json]\n"
         "       agentik agents fanout resume ID [--budget-usd N] [--only LABEL --prompt-file FILE] [--yes] [--json]\n"
         "                                    [--detach] [--dry-run]\n"
+        "       agentik agents fanout plan JOB [--json]     what the job would run and every refusal, spending nothing\n"
+        "       agentik agents fanout example [TYPE]        a whole job of the type (review by default), with a note a key\n"
         "JOB is a JSON file, or - for stdin: {{\"schema\": \"agentik.fanout.job/1\", \"id\", \"tag\", \"budget_usd\", \"dirs\": [],\n"
         "\"shards\": [{{\"label\", \"type\", \"prompt\", \"fable\"}}], \"max_shard_usd\", \"jobs\", \"timeout_sec\"}}.\n"
         "The types are review, analyze and design on Opus and explore on Sonnet, which only read, and implement on Opus\n"

@@ -198,6 +198,8 @@ def main(argv, *, roots=None, parts=None, stdin=None, stdout=None, stderr=None, 
         else:
             stdout.write(api_help + "\n")
         return 0
+    if argv[:2] == ["fanout", "example"]:    # al26 R2: text, read with the lane off
+        return example(argv[2:], stdout, err)
     if roots is None:
         try:
             roots = paths.account()
@@ -271,6 +273,87 @@ def main(argv, *, roots=None, parts=None, stdin=None, stdout=None, stderr=None, 
             fanout_error(stdout, code, getattr(e, "fields", None) or {})
         err(messages.say(code, **(getattr(e, "fields", None) or {})))
         return 1 if code == "probe.fail" and argv[:2] == ["api", "probe"] else 2
+
+
+EXAMPLE_PATH = "/path/to/your/repo"
+
+
+def example_obj(kind):
+    """al26 R2: `{"job": ..., "notes": ...}`, a whole job of the type with every key it takes (a
+    writing type's with `check` and two shards) and a note a key, keyed like the job. The job
+    passes `job.from_obj` as it is; `dirs` and `repo` name a path the caller replaces."""
+    from apilane import job as _job, types as _types
+    writes = _job.writes(kind)
+    n = 2 if writes else 1
+    floor = max(_types.floor(kind), 1.0)     # a table with its floors at 0 (a test's) still parses
+    shard = {"label": "part-1", "type": kind, "prompt": "What this helper is to do, in full.",
+             "fable": False}
+    job = {"schema": _job.SCHEMA, "id": "example-" + kind, "tag": "example",
+           "budget_usd": round(floor * n, 2), "max_shard_usd": floor, "jobs": n,
+           "timeout_sec": _job.DEFAULT_TIMEOUT_SEC, "dirs": [] if writes else [EXAMPLE_PATH]}
+    notes = {
+        "schema": "the job's schema, as it is",
+        "id": "the job's id: letters, digits and dashes, at most 64; omitted, one is made",
+        "tag": "an optional word that groups jobs in fanout status",
+        "budget_usd": "the most the whole job spends; under the types' floors it is raised to them",
+        "max_shard_usd": "the most one helper spends; optional",
+        "jobs": "how many helpers run at once",
+        "timeout_sec": "the most one turn of a helper runs, in seconds",
+        "dirs": ("the folders a reading helper reads: replace the path" if not writes else
+                 "more folders the helpers may read; none here"),
+        "shards": {"label": "the helper's name in every record and line",
+                   "type": "one of the types: %s" % ", ".join(sorted(_types.ROLES)),
+                   "prompt": "the helper's whole task; it sees nothing else",
+                   "fable": "true runs the helper on Fable, for work that is really complex "
+                            "(never on explore or mend)"}}
+    if writes:
+        shards = [dict(shard, label="part-%d" % k, **{"from": _job.DEFAULT_FROM})
+                  for k in range(1, n + 1)]
+        shards[0]["check"] = {"commands": [["make", "lint"]]}
+        job.update({"repo": EXAMPLE_PATH, "from": _job.DEFAULT_FROM, "shards": shards,
+                    "check": {"commands": [["make", "test"]], "env": {"CI": "1"},
+                              "wall_sec": 600, "memory_mb": 4096,
+                              "rounds": _job.DEFAULT_ROUNDS, "jobs": 1}})
+        notes["shards"].update({
+            "from": "the branch or commit this helper starts at; the job's from by default",
+            "check": "this helper's own check commands, in place of the job's"})
+        notes.update({
+            "repo": "the repository the helpers edit, one listed in api.write_repos: replace "
+                    "the path",
+            "from": "the branch or commit the helpers start at",
+            "check": {"commands": "each command's argv, run in the worktree after each turn, "
+                                  "no network",
+                      "env": "variables the commands get",
+                      "wall_sec": "the most one command runs, in seconds",
+                      "memory_mb": "the most memory one command takes",
+                      "rounds": "turns a helper gets to make the check pass, 1 to 5",
+                      "jobs": "how many checks run at once, at most the job's jobs"}})
+    else:
+        job["shards"] = [shard]
+    return {"job": job, "notes": notes}
+
+
+def example(args, stdout, err):
+    """`fanout example [TYPE] [--json]`: one JSON object, read with no config and no key."""
+    from apilane import messages, types as _types
+    as_json = "--json" in args
+    rest = [a for a in args if a != "--json"]
+    if len(rest) > 1 or any(a.startswith("-") for a in rest):
+        if as_json:
+            fanout_error(stdout, "lane.usage")
+        err(messages.say("lane.usage"))
+        return 2
+    kind = rest[0] if rest else "review"
+    if kind not in _types.ROLES:
+        fields = {"type": kind, "types": ", ".join(sorted(_types.ROLES))}
+        if as_json:
+            fanout_error(stdout, "example.type", fields,
+                         fix="agentik agents fanout example " + sorted(_types.ROLES)[0])
+        err(messages.say("example.type", **fields))
+        return 2
+    stdout.write(json.dumps(example_obj(kind), indent=2) + "\n")
+    stdout.flush()
+    return 0
 
 
 def help_lines():
