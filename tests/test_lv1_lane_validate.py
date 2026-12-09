@@ -545,7 +545,7 @@ class ResumeTest(Spawn):
         p = self.spawn("--budget-usd", "50", "--only", "a1", "--only", "a2")
         self.await_hang()
         os.kill(p.pid, signal.SIGKILL)          # no handler runs: the record holds a2 pending
-        p.wait(30)
+        p.communicate(timeout=30)           # reads and closes both pipes
         with open(os.path.join(self.state, "hang.pid")) as fh:
             os.kill(int(fh.read()), signal.SIGTERM)
         self.assertIn("-a2", self.phase("a2")["pending"]["a2"]["id"])
@@ -622,7 +622,23 @@ class SignalTest(Spawn):
 class RunTest(Bench):
     """Rulings 5 to 7, 9 and 10: the fixture, both phases' job shapes, the figures and the record."""
 
+    def force_run_id(self, run_id):
+        """A preflight under the out folder whose run id is `run_id`, with nothing of it run yet."""
+        self.assertEqual(self.run_lv("--budget-usd", "50", "--repeat", "1", "--only", "a1")[0], 0)
+        path = os.path.join(self.out, "preflight.json")
+        with open(path) as fh:
+            pre = json.load(fh)
+        pre["run"]["id"] = run_id
+        with open(path, "w") as fh:
+            json.dump(pre, fh)
+        os.remove(os.path.join(self.out, "phase-a1.json"))
+        shutil.rmtree(os.path.join(self.out, "raw"))
+        shutil.rmtree(os.path.join(self.fixture, "runs"))
+
     def test_whole_run(self):
+        # a run id whose random part starts with b (1 run in 16): every file name then holds "-b",
+        # so jobs are told by the end of the name, never by a substring (the red check of 0043d12)
+        self.force_run_id("lv-20261208t000000-b0c1")
         rc, out, err = self.run_lv("--budget-usd", "50", "--repeat", "1")
         self.assertEqual(rc, 0, err)
         raw = os.path.join(self.out, "raw")
@@ -635,7 +651,7 @@ class RunTest(Bench):
         self.assertEqual([s["type"] for s in a1["shards"]], ["explore"] * 4)
         self.assertEqual(a1["budget_usd"], 5.0)
         self.assertEqual(len([j for f, j in jobs.items() if f.endswith("-a4.job.json")][0]["shards"]), 6)
-        b = [j for f, j in jobs.items() if "-b" in f]
+        b = [j for f, j in jobs.items() if re.search(r"-b\d-r\d+(-t\d+)?\.job\.json\Z", f)]
         self.assertEqual(len(b), 8)
         for j in b:
             self.assertEqual((len(j["shards"]), j["shards"][0]["type"], j["from"]), (1, "mend", "main"))
@@ -1007,7 +1023,7 @@ class RefusedRunTest(Bench):
         self.assertTrue(self.phase("a2")["whole"] and self.phase("b")["whole"])
         self.assertIn("| explore | a2 | 6 | 6/6 |", out)
         self.assertEqual(len([i for i in self.phase("b")["items"] if i["label"] == "b3-r1"]), 1)
-        self.assertEqual(len([j for j in self.starts() if "-b3-r1" in j]), 1)
+        self.assertEqual(len([j for j in self.starts() if re.search(r"-b3-r1(-t\d+)?\Z", j)]), 1)
 
 
 class LockTest(Spawn):
