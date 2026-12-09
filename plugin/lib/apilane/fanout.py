@@ -132,6 +132,7 @@ def plan(job, *, lane, roots, models=None, check_dirs=None, now=None):
         from apilane import wall
         check_dirs = wall.check_dirs
     dirs = list(check_dirs(list(job.dirs), home=roots.home))
+    ck = check_plan(job, lane, roots)       # al21b R2, R3, R9: before the money checks
     from apilane.config import SOFT
     asked = asked_usd(job, raised)
     warn = []       # al17 B2: past a ceiling warns, past SOFT times it refuses
@@ -173,6 +174,8 @@ def plan(job, *, lane, roots, models=None, check_dirs=None, now=None):
            "worst_usd": round(worst.settled, 6), "dirs": dirs, "shards": shards}
     if w is not None:
         out["write"] = w
+    if ck is not None:
+        out["check"] = ck
     if raised:
         out["raised"] = raised
     if warn:
@@ -182,6 +185,90 @@ def plan(job, *, lane, roots, models=None, check_dirs=None, now=None):
     if said:
         out["month"] = [dict(f, code=c) for c, f in said]
     return out
+
+
+def check_plan(job, lane, roots):
+    """A job's check as the plan holds it, or None where no shard has one (al21b R2, R3, R9):
+    the caps judged against the user file's (`check.cap`), each shard's commands resolved as the
+    runner resolves them (`check.command`), and the job's bound (`job.long.check`)."""
+    from apilane import check as _check, job as _job
+    if not _job.has_check(job):
+        return None
+    c = getattr(job, "check", None) or {}
+    for key, setting, default in (("wall_sec", "check_wall_sec", 600),
+                                  ("memory_mb", "check_memory_mb", 4096)):
+        cap = getattr(lane, setting, None) or default
+        if c.get(key) is not None and c[key] > cap:
+            raise FanoutError("check.cap", key=key, value=c[key], cap=cap,
+                              setting="api." + setting)
+    rounds, wall, memory, cjobs = _runs.check_caps(job, lane)
+    entries = _check.lane_path()
+    # al21b review 1 B2: what `check.run` would refuse from the job's own words is refused here,
+    # before anything is reserved: each variable (`check.env`), each command (`check.command`),
+    # and a command whose argv and variables alone pass the system's limit
+    extra = _check.pairs(c.get("env") or {})
+    from apilane import probe as _probe
+    py = _probe._launch_python()
+    shards = []
+    for n, s in enumerate(job.shards, 1):
+        cmds = _job.shard_check(job, s)
+        got = []
+        # review 2 note 2: counted as the run counts it, by the one function, with the shard's
+        # own check folder and the wall's words held back
+        check_dir = os.path.join(os.path.realpath(os.path.join(
+            roots.state, "runs", "%s-%02d" % (job.id, n))), _check.CHECK)
+        words = [x for pair in _check.variables(check_dir, entries, extra) for x in pair]
+        for a in cmds or ():
+            argv, folder = _check.resolve(list(a), entries, roots.home)
+            size = _check.exec_bytes(argv, words=words, python=py, entries=entries,
+                                     reads=list(getattr(job, "dirs", ()) or ()) + [folder])
+            if size > _check.ARG_ROOM:
+                raise _check.CheckError(
+                    "check.command", command=_check._shown(list(a))[:200],
+                    why="%d bytes of argv and variables, past the system's limit of %d"
+                    % (size, _check.ARG_ROOM))
+            got.append(argv)
+        shards.append(got if cmds else None)
+    n, sec = _runs.check_bound(job, lane)
+    return {"wall_sec": wall, "memory_mb": memory, "rounds": rounds, "jobs": cjobs,
+            "env": sorted((c.get("env") or {}).keys()), "bound_sec": sec, "shards": shards}
+
+
+def check_on_file(roots):
+    """What the probe record says of the check pass, running nothing (al21b review 1 N4, N5):
+    None where it holds no pass of this platform, backend and plugin version (the run makes it
+    first), else the names that failed, empty where it is proved."""
+    import sys
+    from apilane import probe, wall
+    rec = probe.read(roots) or {}
+    c = rec.get("check")
+    if not (isinstance(c, dict) and c.get("platform") == sys.platform
+            and c.get("backend") == wall.backend() and c.get("version") == probe.plugin_version()):
+        return None
+    if probe.check_verdict(rec):
+        return []
+    return list(probe.check_failed(rec) or []) or ["the pass"]
+
+
+def check_probe(roots, wrap):
+    """The names of the probe's check pass that failed, empty where it is proved (al21b R3). The
+    pass is run where the record holds none of this platform, backend and plugin version, and
+    kept in the record where there is one."""
+    import sys
+    from apilane import probe, wall
+    rec = probe.read(roots) or {}
+    c = rec.get("check")
+    if not (isinstance(c, dict) and c.get("platform") == sys.platform
+            and c.get("backend") == wall.backend() and c.get("version") == probe.plugin_version()):
+        rec = dict(rec, check=probe.check_pass(roots, wrap=wrap))
+        if rec.get("schema") == probe.SCHEMA:
+            try:
+                probe._write_private(os.path.join(roots.state, "probe.json"), rec)
+            except OSError:
+                pass
+    if probe.check_verdict(rec):
+        return []
+    return list(probe.check_failed(rec) or []) or ["the pass"]
 
 
 def writes_of(p):
@@ -229,6 +316,8 @@ class _Slot(object):
         self.hold_why = None
         self.made = False       # the lane's `worktree add` made its worktree
         self.roots_state = None
+        self.cmds = None        # its check's commands (al21b)
+        self.turn = None        # (raw, error) of its turns so far
 
 
 class _Run(object):
@@ -250,6 +339,9 @@ class _Run(object):
         self.signame = None
         self.closed = False
         self.last_write = 0.0
+        self.bound_hit = False  # the run passed its bound (al21b R9)
+        self.bound_sec = None   # a job with a check: its run ends past this, as a stop ends it
+        self.t0 = time.monotonic()
         self.prepare = None     # a writing job's worktree step: None when made, else a reason
         self.settle_one = None  # a writing shard's screen and commit, on its own thread (al20 R5)
         folder = os.path.join(roots.state, "live", session)
@@ -456,6 +548,10 @@ class _Run(object):
     def wait(self, ready):
         """Wait until ready() or a stop; beat at least every BEAT_SEC."""
         while True:
+            if (self.bound_sec is not None and not self.stop.is_set()
+                    and time.monotonic() - self.t0 > self.bound_sec):
+                self.bound_hit, self.signame = True, "bound"     # al21b R9, the refuter's B3
+                self.stop.set()
             with self.cond:
                 if self.stop.is_set() or ready():
                     return
@@ -538,6 +634,14 @@ class _Run(object):
             error = e
         with self.cond:
             stopped = slot.booked           # a stop booked it failed, as a single stop does
+        if slot.w is not None and self.settle_one is not None and slot.cmds:
+            # al21b R4: the check's steps, mend turns included, before the shard is booked, so
+            # every turn's cost is its own
+            slot.turn = (raw, error)
+            self.settle_one(slot, "failed" if stopped else _state(raw, error))
+            raw, error = slot.turn
+            self.finish(slot, raw, error)
+            return
         self.finish(slot, raw, error)
         if slot.w is not None and self.settle_one is not None:
             # al20 R5: the screen and the commit on this shard's own thread, once its process
@@ -577,6 +681,9 @@ def _write_end(slot, settle_one):
     if slot.result is None or slot.result.state == "skipped":
         rec = dict(w, head=w["from_sha"], paths=[], ignored=[], commit="none", refused=[],
                    state="skipped", error=slot.why)
+        from apilane import verify as _verify       # al21b R7: what was proven, here nothing
+        rec["verify"] = _verify.no_check() if not slot.cmds else {
+            "proof": "unverified", "why": "state:skipped", "rounds": 0, "commands": []}
         if slot.made:
             # The worktree step refused after `worktree add` made it (the wall's check, or a
             # `.git` that is no regular file): the record names the worktree and the branch
@@ -603,7 +710,7 @@ def _write_end(slot, settle_one):
 
 def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=None,
         ensure_probe=None, started=None, emit=None, now=None, check_dirs=None,
-        models=None, settle_write=None, mark=True):
+        models=None, settle_write=None, mark=True, check_probe=None, bound_sec=None):
     """Plan, probe, key, reserve, then the shards; settle at the end. `mark` False leaves the
     month's notices unmarked, for a caller that marks them once it has shown them (review 1 F4)."""
     emit = emit or _quiet
@@ -614,6 +721,12 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
     if wrap is None:
         from apilane import wall
         wrap = wall.wrap
+    if p.get("check") is not None:
+        # al21b R3: a check runs only where the probe proved the sandbox, judged before any key,
+        # reservation or turn
+        failed = (check_probe or globals()["check_probe"])(roots, wrap)
+        if failed:
+            raise FanoutError("check.unproved", failed=", ".join(failed))
     ws = writes_of(p)
     if ensure_probe is None:
         from apilane import probe
@@ -669,6 +782,8 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
         cwd = _runs.cwd_for((ws or [{}])[0].get("repo") or getattr(job, "repo", None),
                             p.get("dirs") or getattr(job, "dirs", None))
         state = _Run(job, lane, roots, session, emit, now, started, pid_started, cwd=cwd)
+        if p.get("check") is not None:
+            state.bound_sec = _runs.BOUND_SEC if bound_sec is None else bound_sec
         booked[0], halt[0] = state.floor, state.halt
         slots =[_Slot(n, s, "%s-%02d" % (job.id, n), p["shards"][n - 1]["model"])
                  for n, s in enumerate(job.shards, start=1)]
@@ -683,8 +798,18 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
                 check_dirs = wall.check_dirs
             settle_write = settle_write or _write.settle
             lock = threading.Lock()     # every git call that writes in the repo (al20 R5)
+            from apilane import job as _jobmod, verify as _verify
+            ctx = _verify.Context(job=job, lane=lane, roots=roots, key=value, wrap=wrap,
+                                  lock=lock, stop=state.stop, run_shard=run_shard, kwargs=kwargs,
+                                  settle=settle_write, bounded=lambda: state.bound_hit, emit=emit)
+            state.ctx = ctx
             for slot, w in zip(slots, ws):
                 slot.w, slot.roots_state = w, roots.state
+                slot.cmds = _jobmod.shard_check(job, slot.shard)
+                if slot.cmds:   # R4 a: the first turn's prompt names the commands
+                    slot.prompt0 = slot.shard.prompt
+                    slot.shard = slot.shard._replace(prompt=_verify.first_prompt(
+                        slot.shard.prompt, slot.cmds, ctx.rounds))
                 why = _write.hold(w, lock)      # each branch held from the reservation (al20 R4)
                 slot.held, slot.hold_why = why is None, why
 
@@ -712,13 +837,26 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
                                 commit="refused:git", refused=[], state=shard_state, error=why)
                 try:
                     try:
-                        rec = settle_write(slot.w, state=shard_state, label=slot.shard.label,
-                                           run=slot.run, key=value, home=roots.home,
-                                           kind=slot.shard.type, lock=lock)
+                        if slot.cmds:
+                            rec = _verify.steps(ctx, slot, shard_state)
+                        else:
+                            rec = settle_write(slot.w, state=shard_state, label=slot.shard.label,
+                                               run=slot.run, key=value, home=roots.home,
+                                               kind=slot.shard.type, lock=lock)
                     except Exception as e:   # noqa: BLE001 -- the record says it; the others go on
                         rec = failed("error:%s" % type(e).__name__)
                     if not isinstance(rec, dict) or not rec.get("commit"):
                         rec = failed("error:record")
+                    if not slot.cmds and rec.get("commit") == "refused:git" and (
+                            _write.gone_line(rec.get("error")) or _verify._gone(slot.w)):
+                        # R10, review 2 B2: a worktree or branch gone or moved under the helper
+                        rec.update(state="failed", verify={
+                            "proof": "unverified", "why": "state:failed", "rounds": 0,
+                            "commands": []})
+                    # al21b R7: every writing shard's record says what was proven
+                    rec.setdefault("verify", _verify.no_check() if not slot.cmds else {
+                        "proof": "unverified", "why": "state:failed", "rounds": 0,
+                        "commands": []})
                     slot.wrec = rec
                     path = os.path.join(roots.state, "runs", slot.run, "run.json")
                     try:
@@ -777,6 +915,9 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
     ok = sum(1 for r in shards if r.state == "ok")
     emit("done", fanout=job.id, ok=ok, failed=len(shards) - ok, spent_usd=spent,
          budget_usd=job.budget_usd, **({"exclude": excl} if excl else {}))
-    # al20 R6: 0 only where every shard ended ok and every commit is ok
-    rc = 0 if ok == len(shards) and all(r["commit"] == "ok" for r in wrecs or []) else 1
+    # al20 R6: 0 only where every shard ended ok and every commit is ok; al21b R8: and every
+    # shard that had a check is verified
+    from apilane import verify as _verify
+    rc = 0 if ok == len(shards) and all(r["commit"] == "ok" for r in wrecs or []) and all(
+        _verify.verified(r) for r, s in zip(wrecs or [], slots) if s.cmds) else 1
     return FanoutResult(job.id, rc, spent, job.budget_usd, shards, wrecs)

@@ -110,6 +110,13 @@ TEXTS = {
                 "and --detach takes a job that ends within 24 hours. Nothing ran; raise -j or "
                 "lower --timeout-sec." % DOOR,
     "ends.by": "fan-out {id}: ends by {at} at the latest ({rounds} rounds of {timeout} s)",
+    # al21b R9: a job with a check is bounded by its helpers' turns, checks and waits
+    "job.long.check": "%s: the job could run past 24 hours ({rounds} rounds of helpers, each up to "
+                      "{helper} s: {turns} turns of {timeout} s and the check's commands of {wall} s "
+                      "each, waits included, is {bound} s). Nothing ran; lower check.rounds, "
+                      "check.wall_sec or --timeout-sec, or raise -j." % DOOR,
+    "ends.by.check": "fan-out {id}: ends by {at} at the latest ({rounds} rounds of helpers, each up "
+                     "to {helper} s with its check)",
     "detach.starting": "fan-out {id}: starting",
     "detach.done": "fan-out {id}: detached, pid {pid}, {budget_usd_text} reserved; wait: "
                    "agentik agents fanout wait {id}",
@@ -192,7 +199,9 @@ TEXTS = {
                "really complex work.",
     "hook.write": "A writing type, implement on Opus or mend on Sonnet, edits a listed repo, one new "
                   "worktree a shard, and the lane commits each on its own branch; it has no shell "
-                  "and never pushes.",
+                  "and never pushes. A writing job may name a check, commands the lane runs in "
+                  "the worktree after each turn, with a mend turn on a failure; it runs only where "
+                  "the probe proved the sandbox.",
     "hook.platform": "api lane: it cannot turn on here, on {platform}, which has no proved wall; "
                      "while the switch is off, \"agentik agents fanout\" still hands the call to "
                      "the old tool on PATH.",
@@ -215,6 +224,11 @@ TEXTS = {
         "and mend on Sonnet, which edit a repo api.write_repos lists, one new worktree a shard, each committed on its own\n"
         "branch (the job names \"repo\" and \"from\"; its shards are all of a writing type). A shard of any type but explore\n"
         "and mend may carry \"fable\": true, for work that is really complex: it then runs on Fable.\n"
+        # al21b R11: a writing job's check
+        "A writing job may name a check: \"check\": {{\"commands\": [[argv], ...], \"env\", \"wall_sec\", \"memory_mb\",\n"
+        "\"rounds\" (1 to 5, 3), \"jobs\" (1)}}; a shard's own \"check\": {{\"commands\"}} replaces the list. After each turn\n"
+        "the lane runs the commands in the worktree, no network, capped, and on a failure gives the helper a mend turn;\n"
+        "the shard reads verified or edited, not verified (why). It runs only where the probe proved the sandbox.\n"
         # al17 B5: the floors, the soft ceilings and the month, with their figures
         "A job under its floors is raised to them before it runs, with a line saying so: a raise warns and is never refused,\n"
         "past any bound. The floors: mend $3; explore $5; review, analyze, design and implement $10;\n"
@@ -248,6 +262,21 @@ TEXTS = {
     "status.check_owed": "check:     not proved here; owed: agentik agents api probe, while "
                          "api.write_repos lists a repo",
     "check.command": "%s: the check command {command} is refused: {why}. Nothing ran." % DOOR,
+    # al21b: a job's check judged at its plan, before anything is reserved
+    "check.cap": "%s: the job's check.{key} is {value}, above the user file's {setting} of {cap}. "
+                 "Nothing ran; lower it, or raise {setting}." % DOOR,
+    # al21b N1: a refusal of command {number} of a round, after {ran} ran
+    "check.command.ran": "%s: the check's command {number}, {command}, was refused: {why}. "
+                         "{ran} command(s) before it ran." % DOOR,
+    "check.folder.ran": "%s: the check's folder {path} was refused before command {number}, "
+                        "{command}: {why}. {ran} command(s) before it ran." % DOOR,
+    "check.env.ran": "%s: the check's variable {name} was refused before command {number}: {why}."
+                     % DOOR,
+    "check.unproved": "%s: the job names a check, and the check step is not proved here ({failed} "
+                      "failed); a check runs only where the probe proved the sandbox. Nothing ran; "
+                      '"agentik agents api probe" says why.' % DOOR,
+    "check.owed": "check: the probe's check pass is owed here; the run makes it first and refuses "
+                  "the job where it fails.",
     "check.env": "%s: the check's variable {name} is refused: {why}. Nothing ran." % DOOR,
     "check.folder": "%s: the check's folder {path} is refused: {why}. Nothing ran." % DOOR,
     # the first run, and api status
@@ -328,9 +357,32 @@ def plan(p, lane):
     for w in (w if isinstance(w, list) else [w] if w else []):     # al20 R4: one a shard
         out.append("  writes %s, branch %s from %s at %s" % (w["worktree"], w["branch"], w["from"],
                                                               w["from_sha"]))
+    c = p.get("check")
+    if c:       # al21b R3: each shard's resolved commands, the caps, the rounds and the bound
+        out.append("  check: %d round%s, each command up to %s s and %s MB, %d at once, no "
+                   "network; the job ends within %s s" % (
+                       c["rounds"], "" if c["rounds"] == 1 else "s", c["wall_sec"], c["memory_mb"],
+                       c["jobs"], c["bound_sec"]))
+        if c.get("env"):
+            out.append("  check sets " + ", ".join(c["env"]))
+        for i, cmds in enumerate(c.get("shards") or [], 1):
+            for argv in cmds or []:
+                out.append("  %02d checks %s" % (i, argv_text(argv)))
     if lane.console_limit_usd is None:
         out.append(say("limit.none"))
     return "\n".join(out)
+
+
+def argv_text(argv):
+    """An argv as one line a shell would read back, each control character as `\\xNN`."""
+    import shlex
+    return " ".join(shlex.quote(control_text(a)) for a in argv)
+
+
+def control_text(text):
+    """Each control character, but a newline and a tab, as `\\xNN` (al21b R6)."""
+    return "".join(c if (c in "\n\t" or (ord(c) >= 32 and ord(c) != 127)) else "\\x%02x" % ord(c)
+                   for c in text)
 
 
 def shard(r, write=None):
@@ -341,8 +393,29 @@ def shard(r, write=None):
     reason = getattr(r, "reason", None)
     if state == "failed" and isinstance(reason, str) and reason:
         state = "failed (%s)" % reason
+    elif state == "ok" and write:
+        state = proof_text(write)       # al21b R8: what was proven, where `ok` said nothing
     line = "%-11s %-8s %s  %s" % (state, cost, r.result_path or "-", r.label)
     return line + "  " + write_text(write) if write else line
+
+
+def proof_text(w):
+    """`verified, <n> commands, round <k>` or `edited, not verified (<why>)`, then for a
+    failure the failing argv and its exit, its cut or its refusal (al21b R8)."""
+    from apilane import verify
+    v = verify.of(w)
+    cmds = v.get("commands") or []
+    if v.get("proof") == "verified":
+        return "verified, %d command%s, round %d" % (len(cmds), "" if len(cmds) == 1 else "s",
+                                                     v.get("rounds") or 0)
+    out = "edited, not verified (%s)" % control_text(str(v.get("why")))
+    bad = verify.failing(v) if v.get("why") != "empty" else None   # B6: nothing to name
+    if bad:
+        how = ("refused" if bad.get("refused") else "cut %s" % bad["cut"] if bad.get("cut")
+               else "exit %s" % bad.get("exit"))
+        # review 2 note 3: a refusal with no command's number names no argv
+        out += " %s %s" % (argv_text(bad["argv"]), how) if bad.get("argv") else " " + how
+    return out
 
 
 def write_text(w):

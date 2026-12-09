@@ -69,15 +69,45 @@ def folder(roots, fid):
     return os.path.join(roots.state, FOLDER, check(fid))
 
 
-def bound(job):
-    """(rounds, seconds): the most a job can run, ceil(shards / jobs) x timeout_sec."""
+def bound(job, lane=None):
+    """(rounds, seconds): the most a job can run, ceil(shards / jobs) x a helper's most. A helper
+    of a job with no check is `timeout_sec`; with one (al21b R9, the refuter's B3) it is
+    `rounds * (timeout_sec + commands * wall_sec * (1 + waits))` and one more check run, the
+    run on a tree a passing check changed, where `waits` is the checks of the helpers running
+    beside it that `check.jobs` makes it wait for."""
     rounds = int(math.ceil(len(job.shards) / float(job.jobs)))
-    return rounds, rounds * job.timeout_sec
+    return rounds, rounds * helper_sec(job, lane)
 
 
-def check_bound(job):
-    rounds, sec = bound(job)
+def check_caps(job, lane=None):
+    """(rounds, wall_sec, memory_mb, jobs) of a job's check: the job's, else the user file's."""
+    c = getattr(job, "check", None) or {}
+    wall = c.get("wall_sec") or getattr(lane, "check_wall_sec", None) or 600
+    memory = c.get("memory_mb") or getattr(lane, "check_memory_mb", None) or 4096
+    return (c.get("rounds", _job.DEFAULT_ROUNDS), wall, memory,
+            c.get("jobs", _job.DEFAULT_CHECK_JOBS))
+
+
+def helper_sec(job, lane=None):
+    """The most one helper of the job can run, its checks and their waits included."""
+    if not _job.has_check(job):
+        return job.timeout_sec
+    rounds, wall, _m, cjobs = check_caps(job, lane)
+    commands = max(len(_job.shard_check(job, s) or ()) for s in job.shards)
+    beside = min(job.jobs, len(job.shards))
+    waits = int(math.ceil(max(0, beside - cjobs) / float(cjobs)))
+    run = commands * wall * (1 + waits)
+    return rounds * (job.timeout_sec + run) + run
+
+
+def check_bound(job, lane=None):
+    rounds, sec = bound(job, lane)
     if sec > BOUND_SEC:
+        if _job.has_check(job):
+            n, wall, _m, _j = check_caps(job, lane)
+            raise RunError("job.long.check", id=job.id, rounds=rounds, turns=n,
+                           timeout=secs(job.timeout_sec), wall=secs(wall),
+                           helper=secs(helper_sec(job, lane)), bound=secs(sec))
         raise RunError("job.long", id=job.id, rounds=rounds, timeout=secs(job.timeout_sec),
                        bound=secs(sec))
     return rounds, sec
@@ -692,11 +722,12 @@ def end_groups(roots, fid, alive, *, killpg=os.killpg, sleep=time.sleep, clock=t
     return len(found)
 
 
-def stop(roots, word, *, session, alive=None, kill=os.kill, killpg=os.killpg, wait_sec=STOP_SEC,
+def stop(roots, word, *, session, alive=None, kill=os.kill, killpg=os.killpg, wait_sec=None,
          clock=time.monotonic, sleep=time.sleep):
-    """{kind, run, ...}: SIGTERM then SIGCONT to a live run, then as `wait` for 10 s; `deaf` when
-    it still runs then, its shards' groups ended; `orphans` when its process was gone. It
-    appends nothing to the day's log."""
+    """{kind, run, ...}: SIGTERM then SIGCONT to a live run, then as `wait` for `STOP_SEC`, and
+    for a run with a writing shard as long again as the lane's commit waits on git's held lock
+    (al21b R10); `deaf` when it still runs then, its shards' groups ended, `waited` the seconds
+    it waited; `orphans` when its process was gone. It appends nothing to the day's log."""
     alive = _alive(alive)
     run = resolve(roots, word, session, alive, "stop")
     fid = run["id"]
@@ -714,9 +745,16 @@ def stop(roots, word, *, session, alive=None, kill=os.kill, killpg=os.killpg, wa
                 kill(pid, sig)
             except OSError:
                 pass
+        if wait_sec is None:
+            from apilane import write as _write
+            # review 2 note 4: judged by the job's own record, `start.json`, which a stop always
+            # reads; one that does not say `writing` false gets the longer wait
+            wait_sec = STOP_SEC + (0 if start.get("writing") is False else _write.LOCK_RETRY_SEC)
+        t0 = clock()
         out = wait(roots, fid, session=session, timeout=wait_sec, alive=alive, clock=clock,
                    sleep=sleep)
         out["sent"] = pid
+        out["waited"] = max(0.0, clock() - t0)
         if out["kind"] == "running":
             out["kind"] = "deaf"
             out["groups"] = end_groups(roots, fid, alive, killpg=killpg, sleep=sleep, clock=clock)

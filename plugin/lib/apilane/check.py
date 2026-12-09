@@ -111,6 +111,28 @@ def _arg_max():
 
 
 ARG_ROOM = _arg_max() - 4096
+# The wall's words, which only the run can build (they name the worktree it has not made yet): the
+# plan holds back this much and four times each read folder's bytes (review 2 note 2).
+WALL_ROOM = 8192
+
+
+def exec_bytes(argv, *, words, python, entries, wall=None, reads=()):
+    """The bytes `exec` gets for one command, counted one way at the plan and at the run (al21b
+    review 2 note 2): the lane's own variable (`PATH`), `nice` and its words, the wall's words,
+    the interpreter, `BODY`, the variables' `words` and the argv, a pointer and a NUL a word.
+    `wall` is the wrapped list the run builds; at the plan, with none, `WALL_ROOM` and each of
+    `reads` four times stand for the wall's words."""
+    env = {"PATH": ":".join(entries) or "/usr/bin:/bin"}
+    size = sum(len(os.fsencode(k)) + len(os.fsencode(v)) + 2 + 8 for k, v in env.items())
+    if wall is None:
+        wall = inner_argv(argv, words, python)
+        size += WALL_ROOM + sum(4 * (len(os.fsencode(d)) + 16) for d in reads)
+    return size + sum(len(os.fsencode(w)) + 1 + 8 for w in [NICE, "-n", NICENESS] + list(wall))
+
+
+def inner_argv(argv, words, python):
+    """What the wall runs: the interpreter, `BODY`, the variables' count and words, the argv."""
+    return [python, "-I", "-S", "-B", "-c", BODY, str(len(words) // 2)] + list(words) + list(argv)
 
 
 def _encoded(word):
@@ -135,6 +157,17 @@ class CheckError(Exception):
 
 
 # -- the plan, before anything runs ------------------------------------------------------------
+
+def refusal_text(e):
+    """A refusal as a person reads it: one raised after a command ran (N1) says which, by number
+    and argv, and what ran before it."""
+    from apilane import messages
+    code = getattr(e, "code", "check.command")
+    fields = dict(getattr(e, "fields", None) or {})
+    if "number" in fields:
+        return messages.say(code + ".ran", **fields)
+    return messages.say(code, **fields)
+
 
 def lane_path(path=None):
     """The lane's own `PATH`, its absolute entries alone, each once, in order."""
@@ -635,7 +668,15 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
                          why="commands that are no list of commands")
     if not commands:
         raise CheckError("check.command", command="[]", why="no command")
-    plan = [resolve(argv, entries, home) for argv in commands]
+    plan = []
+    for n, argv in enumerate(commands, 1):
+        try:
+            plan.append(resolve(argv, entries, home))
+        except CheckError as e:
+            # al21b review 1 B3: a resolver's refusal names its command by number, before any ran
+            e.fields.update(number=n, ran=0)
+            e.records = []
+            raise
     extra = pairs(env)
     given = worktree
     # each folder is read by `lstat` as given before its real path is taken (review 1's B1)
@@ -668,11 +709,10 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
     for name, value in variables(check_dir, entries, extra):
         words += [name, value]
     py = python or probe._launch_python()
-    popen_env = {"PATH": ":".join(entries) or "/usr/bin:/bin"}
-    env_bytes = sum(len(os.fsencode(k)) + len(os.fsencode(v)) + 2 + 8 for k, v in popen_env.items())
+    popen_env = {"PATH": ":".join(entries) or "/usr/bin:/bin"}     # as `exec_bytes` counts it
 
     def build(argv, folder, n):
-        inner = [py, "-I", "-S", "-B", "-c", BODY, str(len(words) // 2)] + words + argv
+        inner = inner_argv(argv, words, py)
         rd = list(reads) + ([folder] if folder not in reads else [])
         try:
             cmd = [NICE, "-n", NICENESS] + list(wrap(inner, read=rd, write=[worktree, check_dir],
@@ -682,14 +722,21 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
             raise CheckError("check.folder", path=worktree, command=n,
                              why="the wall cannot be built: %s" % e)
         # the argv `exec` gets, held under the kernel's bound before anything runs (B3)
-        size = env_bytes + sum(len(os.fsencode(w)) + 1 + 8 for w in cmd)
+        size = exec_bytes(argv, words=words, python=py, entries=entries, wall=cmd[3:])
         if size > ARG_ROOM:
             raise CheckError("check.command", command=_shown(argv)[:200],
                              why="%d bytes of argv and variables, past the system's limit of %d"
                              % (size, ARG_ROOM))
         return cmd
 
-    cmds = [build(argv, folder, n) for n, (argv, folder) in enumerate(plan, 1)]
+    cmds = []
+    for n, (argv, folder) in enumerate(plan, 1):
+        try:
+            cmds.append(build(argv, folder, n))
+        except CheckError as e:
+            e.fields.update(number=n, command=_shown(argv)[:200], ran=0)
+            e.records = []
+            raise
     # every refusal is above, but a swapped folder's; the lane makes folders only from here
     if int(round_no) == 1:
         _make_folders(check_dir)
@@ -700,16 +747,19 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
     _real_folder(log_dir, "the log folder")
     out = []
     for n, (argv, folder) in enumerate(plan, 1):
-        _folders_hold(given, worktree, check_dir, log_dir, n)
-        # a later command's wall is built again, from the folders as the earlier left them
-        cmd = cmds[n - 1] if n == 1 else build(argv, folder, n)
         try:
+            _folders_hold(given, worktree, check_dir, log_dir, n)
+            # a later command's wall is built again, from the folders as the earlier left them
+            cmd = cmds[n - 1] if n == 1 else build(argv, folder, n)
             rec = _one(argv, cmd=cmd, worktree=worktree,
                        log_path=os.path.join(log_dir, "round-%d-%d.log" % (int(round_no), n)),
                        wall_sec=wall_sec, memory_mb=memory_mb, key=key, stop=stop, grace=grace,
                        sample_sec=sample_sec, popen_env=popen_env)
         except CheckError as e:
-            e.fields["command"] = n
+            # al21b N1, N4: the refusal names the command by number and by its argv, says how
+            # many ran, and carries the records of those that did
+            e.fields.update(number=n, command=_shown(argv)[:200], ran=n - 1)
+            e.records = list(out)
             raise
         out.append(rec)
         if rec["cut"] or rec["exit"] != 0:

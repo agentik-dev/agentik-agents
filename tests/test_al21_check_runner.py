@@ -466,7 +466,7 @@ class SwapTest(Case):
                 f = self.folder_refused([["/bin/sh", "-c", script, "x", self.wt, c, self.outside],
                                          ["/bin/sh", "-c", 'echo pwned > pwned.txt; '
                                           'echo pwned > "$HOME/../pwned.txt"']])
-                self.assertEqual(f.get("command"), 2)
+                self.assertEqual(f.get("number"), 2)     # al21b N1: `command` is its argv
                 self.assertEqual(os.listdir(self.outside), [])
                 self.assertEqual(os.listdir(os.path.join(self.run_dir, "log")), ["round-1-1.log"])
 
@@ -565,7 +565,7 @@ class StartTest(Case):
         self.restore(self.wt)
         with self.assertRaises(check.CheckError) as cm:
             self.check_run([["/bin/sh", "-c", 'chmod 000 "$PWD"; echo did'], ["/bin/echo", "two"]])
-        self.assertEqual((cm.exception.code, cm.exception.fields.get("command")),
+        self.assertEqual((cm.exception.code, cm.exception.fields.get("number")),
                          ("check.folder", 2), cm.exception.fields)
         self.assertIn("entered", cm.exception.fields["why"])
         self.assertEqual(os.listdir(os.path.join(self.run_dir, "log")), ["round-1-1.log"])
@@ -590,7 +590,7 @@ class StartTest(Case):
         with self.assertRaises(check.CheckError) as cm:
             self.check_run([["/bin/sh", "-c", 'ln -s "a\\"b" .git'], ["/bin/echo", "two"]],
                            round_no=3)
-        self.assertEqual((cm.exception.code, cm.exception.fields.get("command")),
+        self.assertEqual((cm.exception.code, cm.exception.fields.get("number")),
                          ("check.folder", 2))
 
     def test_an_oserror_from_popen_carries_the_command(self):
@@ -606,7 +606,7 @@ class StartTest(Case):
         with mock.patch.object(check.subprocess, "Popen", popen):
             with self.assertRaises(check.CheckError) as cm:
                 self.check_run([["/bin/echo", "one"], ["/bin/echo", "two"]])
-        self.assertEqual((cm.exception.code, cm.exception.fields.get("command")),
+        self.assertEqual((cm.exception.code, cm.exception.fields.get("number")),
                          ("check.command", 2), cm.exception.fields)
 
 
