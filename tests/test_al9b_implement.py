@@ -440,7 +440,10 @@ class HookTest(World):
         self.assertEqual(self.line("api:\n  enabled: true\n  write_repos: [%s]\n" % self.repo),
                          on + " A writing type, implement on Opus or mend on Sonnet, "   # al19 M2
                          "edits a listed repo, one new worktree a shard, and the lane commits each on its own branch; "
-                         "it has no shell and never pushes.")   # al20 R8
+                         "it has no shell and never pushes."   # al20 R8
+                         " A writing job may name a check, commands the lane runs in the worktree "
+                         "after each turn, with a mend turn on a failure; it runs only where the "
+                         "probe proved the sandbox.")   # al21b R11
 
 
 # -- 12, 14, 16, 17, 25, 26, 27, 30: the fan-out's steps and the commit ----------------------------

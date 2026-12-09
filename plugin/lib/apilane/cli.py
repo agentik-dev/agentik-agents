@@ -269,13 +269,27 @@ def fanout(rest, roots, lane, parts, stdin, stdout, err, child=None, t=None):
     job = parts.parse(args, stdin=stdin)
     plan = parts.plan(job, lane=lane, roots=roots)
     from apilane import fanout as _fanout
+    # al21b review 1 N4, N5: the probe record's verdict on the check pass, read and never run, is
+    # judged here, so the dry run and a detached job's parent refuse as the run would; where the
+    # record holds no pass, the run makes it first
+    owed = False
+    if plan.get("check") is not None:
+        failed = _fanout.check_on_file(roots)
+        if failed:
+            raise _fanout.FanoutError("check.unproved", failed=", ".join(failed))
+        owed = failed is None
     # the job as asked runs and is handed to a detached child: its plan raises it to its floors and
     # judges the hard bounds on what it asked (al17 B1, review 1 F1)
     ends = None
     if detach:
-        rounds, sec = runs.check_bound(job)
-        ends = messages.say("ends.by", id=job.id, rounds=rounds, timeout=runs.secs(job.timeout_sec),
-                            at=time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(time.time() + sec)))
+        rounds, sec = runs.check_bound(job, lane)
+        at = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(time.time() + sec))
+        if plan.get("check") is not None:    # al21b R9: the bound counts the checks
+            ends = messages.say("ends.by.check", id=job.id, rounds=rounds, at=at,
+                                helper=runs.secs(runs.helper_sec(job, lane)))
+        else:
+            ends = messages.say("ends.by", id=job.id, rounds=rounds,
+                                timeout=runs.secs(job.timeout_sec), at=at)
     if as_json:
         if dry or not yes:
             stdout.write(json.dumps({"schema": "agentik.fanout/1", "plan": plan}) + "\n")
@@ -289,6 +303,8 @@ def fanout(rest, roots, lane, parts, stdin, stdout, err, child=None, t=None):
         else:
             stdout.write(ends + "\n")
     stdout.flush()
+    if dry and owed:
+        err(messages.say("check.owed"))
     if dry:
         from apilane import key as _key
         if _key.missing(roots):
@@ -327,7 +343,7 @@ def _raised_usd(job):
 
 def _foreground(job, roots, lane, parts, stdout, err, as_json):
     # bound here, before any closure reads them: `ensure_probe` asks `_fanout` (al20 review 1 B1)
-    from apilane import fanout as _fanout, messages, report, runs
+    from apilane import fanout as _fanout, messages, report, runs, write as _write
     session = session_id()
     held = {}
     claude = parts.find_claude()
@@ -347,7 +363,7 @@ def _foreground(job, roots, lane, parts, stdout, err, as_json):
                 "schema": runs.START_SCHEMA, "id": job.id, "pid": pid,
                 "pid_started": parts.started(pid), "session": session if session else "none",
                 "tag": getattr(job, "tag", None), "budget_usd": _raised_usd(job), "at": _stamp(),
-                "cwd": runs.cwd_for(repo, dirs),
+                "cwd": runs.cwd_for(repo, dirs), "writing": _write.writing(job),
                 **({"warn": fields["warn"]} if fields.get("warn") else {})})
             for w in fields.get("late") or []:     # review 1 F3: the day's warning at the reserve
                 err(messages.say(w["code"], **{k: v for k, v in w.items() if k != "code"}))
@@ -428,14 +444,19 @@ def default_child(env=None):
 
 
 def job_obj(job):
-    """The parsed job as its JSON form, its id and tag fixed: the child's stdin."""
+    """The parsed job as its JSON form, its id and tag fixed: the child's stdin. A job's and a
+    shard's `check` ride with it (al21b R1)."""
+    from apilane import job as _jobs
     return {"schema": "agentik.fanout.job/1", "id": job.id, "tag": getattr(job, "tag", None),
             "budget_usd": job.budget_usd, "dirs": list(job.dirs),
             "shards": [dict({"label": s.label, "type": s.type, "prompt": s.prompt},
-                            **({"fable": True} if getattr(s, "fable", False) is True else {}))
+                            **({"fable": True} if getattr(s, "fable", False) is True else {}),
+                            **({"check": {"commands": [list(a) for a in s.check]}}
+                               if getattr(s, "check", None) else {}))
                        for s in job.shards],
             "max_shard_usd": job.max_shard_usd, "jobs": job.jobs, "timeout_sec": job.timeout_sec,
-            **({"repo": job.repo, "from": job.from_branch} if getattr(job, "repo", None) else {})}
+            **({"repo": job.repo, "from": job.from_branch} if getattr(job, "repo", None) else {}),
+            **({"check": _jobs.check_obj(job.check)} if getattr(job, "check", None) else {})}
 
 
 def _text(path):
@@ -775,7 +796,8 @@ def show(verb, res, as_json, timeout, stdout, err):
                              log_text="; its log: %s" % run["log"] if run["log"] else ""))
             rc = 1
         elif kind == "deaf":
-            err(messages.say("run.deaf", id=fid, after=runs.secs(runs.STOP_SEC), groups=groups,
+            err(messages.say("run.deaf", id=fid, after=runs.secs(round(res.get("waited", runs.STOP_SEC))),
+                             groups=groups,
                              s="" if groups == 1 else "s"))
             rc = 124
         else:

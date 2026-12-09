@@ -122,8 +122,13 @@ def _seconds(n):
 
 
 def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude, dirs,
-              timeout_sec, restricted=True, wrap=None, key=None, write=None):
-    """Run one shard to its end and return its ShardResult (seams §4)."""
+              timeout_sec, restricted=True, wrap=None, key=None, write=None, turn=None,
+              stop=None, keep=None):
+    """Run one shard to its end and return its ShardResult (seams §4). `turn`, 2 on, is a mend
+    turn of a writing shard (al21b R6): its result and stderr files take the turn's number;
+    `keep`, the record's keys of round 1 it keeps (`started`, `grant_usd`, review 1 N6); and
+    `stop`, the run's stop, read once the turn's process is recorded (N8)."""
+    suffix = "-%d" % turn if isinstance(turn, int) and turn > 1 else ""
     if wrap is None:
         from apilane import wall
         wrap = wall.wrap
@@ -155,6 +160,7 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
               "type": t.name, "model": model, "label": shard.label, "session": session,
               "fanout": fanout, "cwd": cwd, "grant_usd": grant_usd, "started": _now(),
               "state": "running"}
+    record.update({k: v for k, v in (keep or {}).items() if k in ("started", "grant_usd")})
     if tree:
         record.update({k: write.get(k) for k in ("repo", "worktree", "branch", "from", "from_sha")})
     run_json = os.path.join(run_dir, "run.json")
@@ -202,6 +208,9 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
     except OSError as e:   # a soft fault (O3): the shard runs as before, said in stderr.txt
         watch, note = None, "apilane: no watcher on the shard's group: %s\n" % e
     _write_json(run_json, record)
+    if stop is not None and stop.is_set():
+        # al21b N8: a stop that came before this process was recorded ends its group now
+        _end_group(child)
 
     timed_out = False
     try:
@@ -238,8 +247,8 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
 
     result_path = None
     if state != "leak":
-        _write(os.path.join(run_dir, "stderr.txt"), errtext.encode())
+        _write(os.path.join(run_dir, "stderr%s.txt" % suffix), errtext.encode())
         if state != "ceiling" and text:
-            result_path = os.path.join(run_dir, "result.json")
+            result_path = os.path.join(run_dir, "result%s.json" % suffix)
             _write(result_path, text.encode())
     return finish(state, reason, rc, cost_usd, estimated, result_path)

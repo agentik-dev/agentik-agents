@@ -113,19 +113,37 @@ unlink-retired:
 	done
 
 .PHONY: test
-test: ## Run every test suite (stub-driven, they spend nothing), then the 3.9 floor's reruns
+# The first pass on $(PY) and the 3.9 floor's run side by side (al21b build 3). The floor's pass
+# starts once the first has run test-status.py, whose snapshot of plugin/lib/ another
+# interpreter's bytecode would change; its output goes to a temp file, printed whole after the
+# first pass's. The floor's test-status.py and test-rig.sh run after both passes have ended. A
+# signal ends the floor's pass too; the temp file goes on every exit.
+test: ## Run every test suite (stub-driven, they spend nothing), the 3.9 floor's reruns beside them
 	@printf '%s\n' 'python3: $(PY) $(PYV) $(PYNOTE)'
-	@fail=0; floor=; trap '[ -z "$$floor" ] || rm -rf -- "$${floor:?}"' EXIT; \
+	@fail=0; floor=; out=; bpid=; fl=; trap '[ -z "$$floor" ] || rm -rf -- "$${floor:?}"; [ -z "$$out" ] || rm -f -- "$$out"' EXIT; \
+	stopb() { [ -z "$$bpid" ] || { pkill -TERM -P "$$bpid"; kill -TERM "$$bpid"; } 2>/dev/null; }; \
+	trap 'stopb; exit 130' INT; trap 'stopb; exit 143' TERM; trap 'stopb; exit 129' HUP; \
 	for t in tests/test-dispatch.sh tests/test-rig.sh tests/test-readme.sh; do \
 	  printf '=== %s ===\n' "$$t"; bash "$$t" || fail=1; \
 	done; \
-	for t in tests/test-route.py tests/test-status.py tests/test-plug.py tests/test-hygiene.py tests/test-bare-machine.py tests/test-descriptions.py \
-	  tests/test_al1_run.py tests/test_al2_wall.py tests/test_al2b_argv.py tests/test_al2b_linux.py tests/test_al9a_wall.py tests/test_al9a_linux.py tests/test_al9b_implement.py tests/test_al3_fanout.py tests/test_al4_report.py tests/test_al4_off_golden.py tests/test_al6_join.py tests/test_al7_detach.py tests/test_al13_measure.py tests/test_al15_lane_sight.py tests/test_al16_design_type.py tests/test_al17_lane_budgets.py tests/test_al18_sight.py tests/test_ag1_old_names.py tests/test_ux12_verbs.py tests/test_ab1_brokenpipe.py tests/test_al19_mend_and_wall.py tests/test_al21_check_runner.py tests/test_al20_writers_job.py tests/test_lv1_lane_validate.py; do \
+	for t in tests/test-route.py tests/test-status.py; do \
 	  printf '=== %s ===\n' "$$t"; $(PY) "$$t" || fail=1; \
 	done; \
-	if $(FLOOR) -c '' 2>/dev/null; then \
-	  for t in tests/test-route.py tests/test-status.py tests/test-plug.py \
-	    tests/test_al1_run.py tests/test_al2_wall.py tests/test_al2b_argv.py tests/test_al2b_linux.py tests/test_al9a_wall.py tests/test_al9a_linux.py tests/test_al9b_implement.py tests/test_al3_fanout.py tests/test_al4_report.py tests/test_al4_off_golden.py tests/test_al6_join.py tests/test_al7_detach.py tests/test_al13_measure.py tests/test_al15_lane_sight.py tests/test_al16_design_type.py tests/test_al17_lane_budgets.py tests/test_al18_sight.py tests/test_ab1_brokenpipe.py tests/test_al19_mend_and_wall.py tests/test_al21_check_runner.py tests/test_al20_writers_job.py tests/test_lv1_lane_validate.py; do \
+	if $(FLOOR) -c '' 2>/dev/null; then fl=1; \
+	  if out=$$(mktemp); then \
+	    ( bf=0; for t in tests/test-route.py tests/test-plug.py \
+	        tests/test_al1_run.py tests/test_al2_wall.py tests/test_al2b_argv.py tests/test_al2b_linux.py tests/test_al9a_wall.py tests/test_al9a_linux.py tests/test_al9b_implement.py tests/test_al3_fanout.py tests/test_al4_report.py tests/test_al4_off_golden.py tests/test_al6_join.py tests/test_al7_detach.py tests/test_al13_measure.py tests/test_al15_lane_sight.py tests/test_al16_design_type.py tests/test_al17_lane_budgets.py tests/test_al18_sight.py tests/test_ab1_brokenpipe.py tests/test_al19_mend_and_wall.py tests/test_al21_check_runner.py tests/test_al20_writers_job.py tests/test_lv1_lane_validate.py tests/test_al21b_check_step.py tests/test_al21b_readme.py; do \
+	        printf '=== %s (the 3.9 floor) ===\n' "$$t"; $(FLOOR) "$$t" || bf=1; \
+	      done; exit $$bf ) > "$$out" 2>&1 & bpid=$$!; \
+	  else echo "the 3.9 floor: no temp file"; fail=1; fi; \
+	fi; \
+	for t in tests/test-plug.py tests/test-hygiene.py tests/test-bare-machine.py tests/test-descriptions.py \
+	  tests/test_al1_run.py tests/test_al2_wall.py tests/test_al2b_argv.py tests/test_al2b_linux.py tests/test_al9a_wall.py tests/test_al9a_linux.py tests/test_al9b_implement.py tests/test_al3_fanout.py tests/test_al4_report.py tests/test_al4_off_golden.py tests/test_al6_join.py tests/test_al7_detach.py tests/test_al13_measure.py tests/test_al15_lane_sight.py tests/test_al16_design_type.py tests/test_al17_lane_budgets.py tests/test_al18_sight.py tests/test_ag1_old_names.py tests/test_ux12_verbs.py tests/test_ab1_brokenpipe.py tests/test_al19_mend_and_wall.py tests/test_al21_check_runner.py tests/test_al20_writers_job.py tests/test_lv1_lane_validate.py tests/test_al21b_check_step.py tests/test_al21b_readme.py; do \
+	  printf '=== %s ===\n' "$$t"; $(PY) "$$t" || fail=1; \
+	done; \
+	if [ -n "$$bpid" ]; then wait "$$bpid" || fail=1; bpid=; cat -- "$$out"; fi; \
+	if [ -n "$$fl" ]; then \
+	  for t in tests/test-status.py; do \
 	    printf '=== %s (the 3.9 floor) ===\n' "$$t"; $(FLOOR) "$$t" || fail=1; \
 	  done; \
 	  printf '=== %s (the 3.9 floor) ===\n' tests/test-rig.sh; \
