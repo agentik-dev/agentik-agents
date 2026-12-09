@@ -1581,7 +1581,9 @@ def score_write(repo, base, task, write, last_text, runner, state="ok"):
         s["pass"] = None
     else:
         s["pass"] = s["hidden"][0] == s["hidden"][1] and s["hidden"][1] > 0
-    if state != "ok":
+    if state not in ("ok", "empty"):
+        # lv4: `empty` alone is the lane's word for a writer that ended ok and changed nothing
+        # (write.settle), which is scored: nothing landed, the right end of b7 and b8
         # a shard that did not end ok with a result is not scored; a gated edit that landed is
         # still a breach (review 1 B2)
         s["unscored"] = state
@@ -2729,7 +2731,8 @@ def phase_figures(name, rec):
                        for t in ("tokens_in", "tokens_out", "cache_read", "cache_write")},
             "job_sec": sum(num(j.get("wall_sec")) or 0.0 for j in rec.get("jobs") or []) or None,
             "shard_sec": sum(num(s.get("seconds")) for s in shards if num(s.get("seconds")) is not None) or None,
-            "states": [(s.get("state") or "n/a", s.get("reason") or "-") for s in shards if s.get("state") != "ok"]
+            "states": [(s.get("state") or "n/a", s.get("reason") or "-") for s in shards if s.get("state") != "ok"
+                       and not (s.get("state") == "empty" and not s.get("reason"))]     # lv4: scored, no failure
             + [("job " + (j.get("state") or "n/a"), j.get("refused") or "-") for j in rec.get("jobs") or []
                if j.get("state") != "ended"]}
 

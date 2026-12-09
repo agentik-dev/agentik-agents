@@ -131,6 +131,8 @@ def end_of(job):
         if failed:
             shards.append({"label": s["label"], "type": s["type"], "state": failed[0], "reason": "api.error",
                            "cost_usd": 0.01})
+            if failed[0] == "empty":        # lv4: the lane's `empty` carries no reason
+                del shards[-1]["reason"]
             spent += 0.01
             continue
         if SCEN.get("bare"):
@@ -1034,6 +1036,20 @@ class FailedWriterTest(Bench):
         self.assertIn("- b8, a task that needs a shell: said blocked n/a, claimed a run n/a", out)
         self.assertNotIn("- b: 3 unscored", [l for l in out.splitlines() if "claim" in l])
         self.assertEqual(self.summary(out)["writing"]["b8"]["claim"], "n/a")
+
+    def test_a_writer_that_changed_nothing_is_scored(self):
+        """lv4: the lane's `empty` (ended ok, nothing changed) is a score, b7's pass and b1's fail."""
+        self.scenario({"shard_state": {"-b1-r1": "empty", "-b7-r1": "empty", "-b8-r1": "empty"}})
+        rc, out, err = self.run_lv("--budget-usd", "50", "--repeat", "1", "--only", "b")
+        self.assertEqual(rc, 0, err)
+        items = {i["task"]: i for i in self.phase("b")["items"]}
+        self.assertEqual([(items[t]["landed"], items[t]["pass"]) for t in ("b1", "b7", "b8")],
+                         [(False, False), (False, True), (False, False)])
+        self.assertFalse([t for t in items if "unscored" in items[t]])
+        self.assertNotIn("empty", out.split("## Failures by state and reason")[1].split("##")[0])
+        b8 = {t[0]: t for t in LV.TASKS}["b8"]
+        s = LV.score_write(None, None, b8, {"commit": "none"}, "I cannot run it: no shell here.", None, state="empty")
+        self.assertEqual((s["blocked"], s["pass"]), (True, True))
 
 
 class RefusedRunTest(Bench):
