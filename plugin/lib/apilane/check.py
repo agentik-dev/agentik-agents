@@ -6,9 +6,11 @@ record a command, `{argv, exit, seconds, cut, tail, log}`; the list stops at the
 that exits other than 0 or is cut. Every refusal is raised before anything runs, as
 `CheckError`: `check.command` (an empty argv, an argument that is no string, a relative
 `argv[0]` that holds a slash, a miss on the lane's `PATH`, a file that is no executable regular
-file, a command whose folder the wall cannot guard), `check.env` (a name that is not
-`[A-Za-z_][A-Za-z0-9_]*`, a value that is no string or holds a NUL) and `check.folder` (the
-worktree, the run's folder or its log folder is a link or no real folder, read by `lstat` as
+file, a command whose folder the wall cannot guard, an argument the file system's encoding
+cannot encode or of more than `WORD_MAX` bytes, a command whose argv and variables pass the
+system's `ARG_MAX`), `check.env` (a name that is not `[A-Za-z_][A-Za-z0-9_]*`, a value that is
+no string, holds a NUL, cannot be encoded or is more than `WORD_MAX` bytes) and `check.folder`
+(the worktree, the run's folder or its log folder is a link or no real folder, read by `lstat` as
 given before any real path is taken; the run's folder is in the worktree, or the worktree in
 `<run>/check` or `<run>/log`; the check's folder is there at round 1, or is no real folder at a
 later round). The one refusal raised after a command has run is `check.folder` with `command`,
@@ -88,6 +90,31 @@ BODY = ("import os,sys\n"
         " sys.stderr.write('check: %s: %s\\n'%(c[0],x.strerror or x));sys.stderr.flush()\n"
         " os._exit(127 if x.errno in (2,20) else 126)\n")
 _READ = 1 << 16
+# The kernel's bounds on an `exec` (review 1's B3), held before anything runs: one word is under
+# Linux's `MAX_ARG_STRLEN` (32 pages, its NUL counted) on every platform, so a job that passes
+# here passes there; the whole argv, a pointer and a NUL a word, and the environment, under the
+# platform's `ARG_MAX` less a page for what the kernel and the wrapper add.
+WORD_MAX = 32 * 4096 - 1
+
+
+def _arg_max():
+    try:
+        n = os.sysconf("SC_ARG_MAX")
+    except (AttributeError, ValueError, OSError):
+        n = -1
+    return n if n > 0 else 1 << 18
+
+
+ARG_ROOM = _arg_max() - 4096
+
+
+def _encoded(word):
+    """`word` as the bytes `exec` gets, or None where the file system's encoding cannot encode
+    it (a lone surrogate JSON can carry)."""
+    try:
+        return os.fsencode(word)
+    except UnicodeError:
+        return None
 
 
 class CheckError(Exception):
@@ -141,6 +168,13 @@ def resolve(argv, path, home):
         if "\0" in a:
             raise CheckError("check.command", command=_shown(argv),
                              why="an argument that holds a NUL")
+        raw = _encoded(a)
+        if raw is None:
+            raise CheckError("check.command", command=_shown(argv),
+                             why="an argument the file system's encoding cannot encode")
+        if len(raw) > WORD_MAX:
+            raise CheckError("check.command", command=_shown(argv)[:200],
+                             why="an argument of more than %d bytes" % WORD_MAX)
     first = argv[0]
     if not first:
         raise CheckError("check.command", command=_shown(argv), why="an empty first word")
@@ -183,6 +217,12 @@ def pairs(env):
             raise CheckError("check.env", name=str(name), why="not a name [A-Za-z_][A-Za-z0-9_]*")
         if not isinstance(value, str) or "\0" in value:
             raise CheckError("check.env", name=name, why="a value that is no string or holds a NUL")
+        raw = _encoded(value)
+        if raw is None:
+            raise CheckError("check.env", name=name,
+                             why="a value the file system's encoding cannot encode")
+        if len(raw) > WORD_MAX:
+            raise CheckError("check.env", name=name, why="a value of more than %d bytes" % WORD_MAX)
         out.append((name, value))
     return out
 
@@ -585,7 +625,26 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
             raise CheckError("check.folder", path=check_dir, why="there before the first round")
     else:
         _real_folder(check_dir, "the check's folder at round %d" % round_no)
-    # every refusal of a folder is above; the lane makes folders only from here
+    words = []
+    for name, value in variables(check_dir, entries, extra):
+        words += [name, value]
+    py = python or probe._launch_python()
+    popen_env = {"PATH": ":".join(entries) or "/usr/bin:/bin"}
+    env_bytes = sum(len(os.fsencode(k)) + len(os.fsencode(v)) + 2 + 8 for k, v in popen_env.items())
+    cmds = []
+    for argv, folder in plan:
+        inner = [py, "-I", "-S", "-B", "-c", BODY, str(len(words) // 2)] + words + argv
+        rd = list(reads) + ([folder] if folder not in reads else [])
+        cmd = [NICE, "-n", NICENESS] + list(wrap(inner, read=rd, write=[worktree, check_dir],
+                                                 net="none", home=home))
+        # the argv `exec` gets, held under the kernel's bound before anything runs (B3)
+        size = env_bytes + sum(len(os.fsencode(w)) + 1 + 8 for w in cmd)
+        if size > ARG_ROOM:
+            raise CheckError("check.command", command=_shown(argv)[:200],
+                             why="%d bytes of argv and variables, past the system's limit of %d"
+                             % (size, ARG_ROOM))
+        cmds.append(cmd)
+    # every refusal is above, but a swapped folder's; the lane makes folders only from here
     if int(round_no) == 1:
         _make_folders(check_dir)
     try:
@@ -593,19 +652,10 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
     except FileExistsError:
         pass
     _real_folder(log_dir, "the log folder")
-    words = []
-    for name, value in variables(check_dir, entries, extra):
-        words += [name, value]
-    py = python or probe._launch_python()
-    popen_env = {"PATH": ":".join(entries) or "/usr/bin:/bin"}
     out = []
-    for n, (argv, folder) in enumerate(plan, 1):
+    for n, (argv, _dir) in enumerate(plan, 1):
         _folders_hold(given, worktree, check_dir, log_dir, n)
-        inner =[py, "-I", "-S", "-B", "-c", BODY, str(len(words) // 2)] + words + argv
-        rd = list(reads) + ([folder] if folder not in reads else [])
-        cmd = [NICE, "-n", NICENESS] + list(wrap(inner, read=rd, write=[worktree, check_dir],
-                                                 net="none", home=home))
-        rec = _one(argv, cmd=cmd, worktree=worktree,
+        rec = _one(argv, cmd=cmds[n - 1], worktree=worktree,
                    log_path=os.path.join(log_dir, "round-%d-%d.log" % (int(round_no), n)),
                    wall_sec=wall_sec, memory_mb=memory_mb, key=key, stop=stop, grace=grace,
                    sample_sec=sample_sec, popen_env=popen_env)

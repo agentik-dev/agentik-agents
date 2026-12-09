@@ -176,6 +176,40 @@ class ResolveTest(Case):
         for bad in ({"1A": "x"}, {"A-B": "x"}, {"": "x"}, {"A": 3}, {"A": "x\0y"}):
             self.refused("check.env", [["/bin/echo"]], env=bad)
 
+    def refused_whole(self, code, commands, **kw):
+        """Refused with nothing run: no check folder, no log folder, no log."""
+        f = self.refused(code, commands, **kw)
+        self.assertFalse(os.path.lexists(os.path.join(self.run_dir, "log")), "no log")
+        return f
+
+    def test_a_word_the_file_system_cannot_encode(self):
+        # review 1's B3: JSON can carry a lone surrogate; `Popen` cannot encode it
+        for lone in ("\ud800", "a\udfffb"):
+            with self.subTest(lone=lone):
+                f = self.refused_whole("check.command", [["/bin/echo", "ok"], ["/bin/echo", lone]])
+                self.assertIn("encode", f["why"])
+                self.refused_whole("check.command", [["/bin/" + lone]])
+                f = self.refused_whole("check.env", [["/bin/echo", "ok"]], env={"X": lone})
+                self.assertIn("encode", f["why"])
+                self.refused_whole("check.env", [["/bin/echo", "ok"]], env=[(lone, "x")])
+        # a surrogate the file system's encoding carries (an undecodable byte) runs
+        rec = self.check_run([["/bin/echo", "\udcff"]], env={"X": "\udcfe"})
+        self.assertEqual(rec[0]["exit"], 0, rec)
+
+    def test_a_command_past_the_kernels_argument_limit(self):
+        # refused before anything runs, never an OSError out of `Popen` after command 1
+        word = "w" * (check.WORD_MAX + 1)
+        f = self.refused_whole("check.command", [["/bin/echo", "ok"], ["/bin/echo", word]])
+        self.assertIn("bytes", f["why"])
+        self.refused_whole("check.env", [["/bin/echo", "ok"]], env={"X": word})
+        many = ["v" * 100000] * (check.ARG_ROOM // 100000 + 2)
+        f = self.refused_whole("check.command", [["/bin/echo", "ok"], ["/bin/echo"] + many])
+        self.assertIn("limit", f["why"])
+        self.assertGreater(len(f["command"]), 0)
+        # a long word under the bound runs
+        rec = self.check_run([["/bin/sh", "-c", 'echo ${#1}', "x", "u" * 100000]])
+        self.assertEqual((rec[0]["exit"], rec[0]["tail"]), (0, "100000\n"))
+
     def test_bare_name_on_absolute_entries_only(self):
         tools = self.home.mkdir("rel-tools")
         with open(os.path.join(tools, "al21tool"), "w") as fh:
