@@ -10,8 +10,10 @@ list's copy and the probe's verdict injected. Stdlib, 3.9.
 import io
 import json
 import os
+import shutil
 import stat
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -19,7 +21,11 @@ sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 import test_al21b_check_step as al21b  # noqa: E402  (its checks' world and stand-ins)
+from apilane import argv as A  # noqa: E402
 from apilane import cli as CLI  # noqa: E402
+from apilane import env as ENV  # noqa: E402
+from apilane import probe as P  # noqa: E402
+from apilane import types as T  # noqa: E402
 from apilane import fanout as F  # noqa: E402
 from apilane import job as J  # noqa: E402
 from apilane import runs as RUNS  # noqa: E402
@@ -614,6 +620,172 @@ class IdTest(Resume):
             W.plan(J.from_obj(obj(None, repo=self.repo, id="c0-r2", resume=res)), self.lane(),
                    self.roots)
         self.assertEqual(e.exception.code, "write.from")
+
+
+# -- ruling 8: a mend turn continues the helper's session, where the probe proved it -------------
+
+# A stand-in CLI that keeps a session as probe 5 measured the real one: its messages in
+# `<CLAUDE_CONFIG_DIR>/projects/<cwd, each / as ->/<id>.jsonl` unless `--no-session-persistence`,
+# read again by `--resume <id>`, an unknown id exit 1 with the measured `result` line; an empty
+# `system` message second in each request. It speaks to the stub at ANTHROPIC_BASE_URL, else at
+# the URL in the file `url` beside it, logs each argv to `argv.jsonl` there, and with a file
+# `writes` there writes `a.txt` on a first turn and `fixed.txt` on a mend turn.
+RESUMER = r'''#!/usr/bin/python3
+import json, os, sys, urllib.request, uuid
+here = os.path.dirname(os.path.abspath(__file__))
+argv = sys.argv[1:]
+def val(flag):
+    return argv[argv.index(flag) + 1] if flag in argv[:-1] else None
+def out(o):
+    sys.stdout.write(json.dumps(o) + "\n")
+    sys.stdout.flush()
+prompt = sys.stdin.read()
+with open(os.path.join(here, "argv.jsonl"), "a") as f:
+    f.write(json.dumps(argv) + "\n")
+base = os.environ.get("ANTHROPIC_BASE_URL")
+if not base:
+    with open(os.path.join(here, "url")) as f:
+        base = f.read().strip()
+folder = os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "projects", os.getcwd().replace("/", "-"))
+sid = val("--resume")
+if sid is not None:
+    path = os.path.join(folder, sid + ".jsonl")
+    if os.path.exists(os.path.join(here, "gone")) or not os.path.isfile(path):
+        sys.stderr.write("No conversation found with session ID: %s\\n" % sid)
+        out({"type": "result", "subtype": "error_during_execution", "is_error": True,
+             "num_turns": 0, "session_id": sid, "total_cost_usd": 0,
+             "startup_failure_reason": "resume_target_not_found"})
+        sys.exit(1)
+    with open(path) as f:
+        messages = [json.loads(x) for x in f if x.strip()]
+else:
+    sid, messages = str(uuid.uuid4()), []
+out({"type": "system", "subtype": "init", "session_id": sid})
+messages.append({"role": "user", "content": [{"type": "text", "text": prompt}]})
+if len(messages) == 1:
+    messages.append({"role": "system", "content": []})
+tools = [t for t in (val("--tools") or "").split(",") if t]
+text = ""
+for _ in range(10):
+    body = {"model": val("--model") or "m", "max_tokens": 64, "messages": messages,
+            "tools": [{"name": t, "input_schema": {"type": "object"}} for t in tools]}
+    req = urllib.request.Request(base.rstrip("/") + "/v1/messages",
+                                 data=json.dumps(body).encode(), method="POST",
+                                 headers={"content-type": "application/json",
+                                          "x-api-key": "made-up"})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        reply = json.loads(resp.read().decode())
+    messages.append({"role": "assistant", "content": reply["content"]})
+    out({"type": "assistant", "message": {"id": reply.get("id"), "content": reply["content"]}})
+    results = []
+    for b in reply["content"]:
+        if b.get("type") == "text":
+            text = b["text"]
+        if b.get("type") == "tool_use":
+            try:
+                with open(b["input"].get("file_path", "")) as f:
+                    got, err = f.read(), False
+            except OSError as e:
+                got, err = str(e), True
+            results.append({"type": "tool_result", "tool_use_id": b["id"], "content": got,
+                            "is_error": err})
+    if reply.get("stop_reason") != "tool_use":
+        break
+    messages.append({"role": "user", "content": results})
+    out({"type": "user", "message": {"role": "user", "content": results}})
+if os.path.exists(os.path.join(here, "writes")):
+    with open("fixed.txt" if "The lane's check" in prompt else "a.txt", "w") as f:
+        f.write(sid + "\n")
+if "--no-session-persistence" not in argv:
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(folder, sid + ".jsonl"), "w") as f:
+        f.write("".join(json.dumps(m) + "\n" for m in messages))
+out({"type": "result", "subtype": "success", "is_error": False, "terminal_reason": "completed",
+     "result": text, "session_id": sid, "total_cost_usd": 0.01, "num_turns": 1})
+'''
+
+
+def resumer(folder):
+    """The stand-in CLI in `folder/bin/claude`; its folder."""
+    bin_dir = os.path.join(folder, "bin")
+    os.makedirs(bin_dir)
+    path = os.path.join(bin_dir, "claude")
+    with open(path, "w") as fh:
+        fh.write(RESUMER)
+    os.chmod(path, 0o755)
+    return bin_dir
+
+
+def argvs(bin_dir):
+    with open(os.path.join(bin_dir, "argv.jsonl")) as fh:
+        return [json.loads(x) for x in fh if x.strip()]
+
+
+def writer_rec(*extra):
+    t = T.TYPES["implement"]
+    return {"writer": {"version": "9", "ok": True, "type": t.name, "tools": sorted(t.tools),
+                       "format": "stream-json", "checks": [
+                           {"name": n, "ok": True} for n in P.WRITER_CHECKS] + list(extra)}}
+
+
+class ProbeResumeTest(unittest.TestCase):
+    def test_the_resume_check_is_outside_the_writers_pass(self):
+        t = T.TYPES["implement"]
+        rec = writer_rec()          # a record made at 1.24.0: no `resume` check
+        self.assertIs(P.writer_verdict(rec, "9", t), True)
+        self.assertFalse(P.resume_verdict(rec))
+        rec = writer_rec({"name": "resume", "ok": False, "detail": "made up"})
+        self.assertIs(P.writer_verdict(rec, "9", t), True)
+        self.assertFalse(P.resume_verdict(rec))
+        rec = writer_rec({"name": "checktool", "ok": True}, {"name": "resume", "ok": True})
+        self.assertIs(P.writer_verdict(rec, "9", t), True)
+        self.assertTrue(P.resume_verdict(rec))
+        self.assertTrue(P.checktool_verdict(rec))
+        self.assertNotIn("resume", P.WRITER_CHECKS)
+
+    def go(self, gone=False):
+        root = os.path.realpath(tempfile.mkdtemp(prefix="al25-probe-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        bin_dir = resumer(root)
+        for d in ("job", "base", "tree", "home"):
+            os.makedirs(os.path.join(root, d))
+        put(os.path.join(root, "tree"), "README")
+        if gone:
+            put(bin_dir, "gone")
+        roots = type("R", (), {"home": os.path.join(root, "home"),
+                               "state": os.path.join(root, "base")})()
+        step = dict(claude=os.path.join(bin_dir, "claude"), roots=roots, build_argv=A.build,
+                    build_env=ENV.build, wrap=lambda a, **k: list(a),
+                    job=os.path.join(root, "job"), run_dir=os.path.join(root, "base"),
+                    stub_dir=None, reads=[])
+        got = P._resume(step, T.TYPES["implement"], os.path.join(root, "tree"),
+                        os.path.join(root, "base"))
+        return got, argvs(bin_dir), root
+
+    def test_the_probes_resume_check_under_the_stub(self):
+        (ok, detail), seen, root = self.go()
+        self.assertTrue(ok, detail)
+        self.assertIn("3 messages in order", detail)
+        first, second = seen
+        self.assertNotIn("--no-session-persistence", first + second)
+        self.assertNotIn("--resume", first)
+        at = second.index("--resume")
+        self.assertTrue(A.session_id(second[at + 1]))
+        self.assertEqual(second[at + 2], "--print")
+        self.assertEqual(second[:at] + second[at + 2:], first)
+        self.assertFalse(os.path.exists(os.path.join(root, "base", "resume-run")))
+
+    def test_a_resume_that_finds_no_session_is_the_checks_false(self):
+        (ok, detail), seen, _root = self.go(gone=True)
+        self.assertFalse(ok)
+        self.assertIn("the resumed turn sent no request (rc 1)", detail)
+
+    def test_a_fault_of_the_attempt_is_the_checks_false_and_never_the_pass(self):
+        with open(P.__file__) as fh:
+            src = fh.read()
+        self.assertIn("check(RESUME_CHECK, False, \"the resume attempt failed", src)
+        self.assertLess(src.index("ok = all(c[\"ok\"] is True for c in checks"),
+                        src.index("check(RESUME_CHECK, *_resume("))
 
 
 if __name__ == "__main__":

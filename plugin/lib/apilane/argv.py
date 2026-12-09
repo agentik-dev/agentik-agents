@@ -7,6 +7,7 @@ written once.
 """
 import math
 import os
+import re
 
 from . import types as _types
 
@@ -95,6 +96,31 @@ def with_tool(argv, path):
     at = argv.index("--disallowedTools")
     return argv[:2] + ["--mcp-config", path, "--strict-mcp-config"] + argv[2:at] + [
         checktool.TOOL_NAME] + argv[at:]
+
+
+# al25 R8: a session id as the CLI prints it in its envelope; any other value is no id
+SESSION_ID = re.compile(r"\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
+
+
+def session_id(val):
+    """`val` where it is a plain session id (the shape the CLI prints), else None: a leading
+    dash, a path separator or any other character is no id (al25 R8)."""
+    return val if isinstance(val, str) and SESSION_ID.match(val) else None
+
+
+def with_session(argv, resume=None):
+    """`argv` with the turn's session kept in the run's config folder: `--no-session-persistence`
+    left out; with `resume`, a plain session id, `--resume <id>` before `--print` (al25 R8,
+    probe 5). The rest is the argv as given, in its order."""
+    argv = list(argv)
+    if "--no-session-persistence" in argv:
+        argv.remove("--no-session-persistence")
+    if resume is not None:
+        if session_id(resume) is None:
+            raise ValueError("--resume: not a session id")
+        at = argv.index("--print")
+        argv[at:at] = ["--resume", resume]
+    return argv
 
 
 def build(shard, *, claude, dirs, ceiling_usd, run_dir, restricted=True):
