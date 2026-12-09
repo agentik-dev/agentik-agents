@@ -119,10 +119,11 @@ def read(path, offset=0):
 
 
 def brief(obj):
-    """The plain form's one short line of an event."""
+    """The plain form's one short line of an event; a check event names its run, `call` or
+    `trial`, round and command, so two commands' lines differ (review 3 B1)."""
     bits = ["%s" % obj.get("n"), str(obj.get("event"))]
     for k in ("run", "label", "phase", "state", "exit", "cut", "seconds", "head", "ok",
-              "failed", "spent_usd", "cost_usd", "turns", "round", "command"):
+              "failed", "spent_usd", "cost_usd", "turns", "trial", "call", "round", "command"):
         v = obj.get(k)
         if v is not None and not isinstance(v, (dict, list)):
             bits.append("%s=%s" % (k, v))

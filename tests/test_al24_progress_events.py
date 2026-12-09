@@ -702,6 +702,49 @@ class ToolCallEventsTest(unittest.TestCase):
                                  {"check": "/bin/echo b"}, {"check": None}])   # no phase moved
 
 
+import test_al22_check_tool as al22  # noqa: E402
+
+
+class ToolCallNumberTest(al22.Tool):
+    """Review 3 B1: a call's `command` is the command's number in the job's own commands, and
+    the plain `watch` line names the call and the trial."""
+
+    def setUp(self):
+        super().setUp()
+        os.makedirs(RUNS.folder(self.roots, "c1"), mode=0o700)
+
+    def test_a_later_call_of_the_second_command_alone_names_it_as_the_after_turn_check_does(self):
+        cmds = [al21b.sh("true"), al21b.sh("test -f ok.txt")]
+        answers = []
+
+        def script(h, n, turn):
+            al21b.put(h.tree, "ok.txt")
+            al21b.put(h.tree, "f%d.txt" % n)
+            answers.append((h.ask(), h.ask([1])))
+        self.tool({"commands": cmds, "rounds": 1}, script, shards=2)
+        self.assertTrue(all(a and b for a, b in answers), answers)
+        ev, _ = PROG.read(os.path.join(RUNS.folder(self.roots, "c1"), PROG.NAME))
+        checks = [e for e in ev if e["event"] in ("check.start", "check.end")]
+        for run in ("c1-01", "c1-02"):
+            calls = [(e["event"], e["call"], e["command"], e["argv"]) for e in checks
+                     if e.get("run") == run and "call" in e]
+            self.assertEqual(calls, [("check.start", 1, 1, cmds[0]), ("check.end", 1, 1, cmds[0]),
+                                     ("check.start", 1, 2, cmds[1]), ("check.end", 1, 2, cmds[1]),
+                                     ("check.start", 2, 2, cmds[1]), ("check.end", 2, 2, cmds[1])])
+            after = [(e["event"], e["command"], e["argv"]) for e in checks
+                     if e.get("run") == run and "call" not in e]
+            self.assertIn(("check.start", 2, cmds[1]), after)
+        lines = [PROG.brief(e) for e in checks]
+        rest = [x.split(" ", 1)[1] for x in lines]
+        self.assertEqual(len(set(rest)), len(rest), lines)     # distinct after their `n`
+        mine = [x for x, e in zip(rest, checks) if e.get("run") == "c1-01"]
+        self.assertIn("check.start run=c1-01 call=1 command=2", mine)
+        self.assertIn("check.start run=c1-01 call=2 command=2", mine)
+        self.assertIn("check.start run=c1-01 round=1 command=2", mine)
+        trial = [x for x, e in zip(rest, checks) if e.get("trial")]
+        self.assertEqual(trial[0], "check.start trial=True round=1 command=1", lines)
+
+
 class JoinTest(Job):
     """Phase 2: al23's overlap report and trial merge are events, and the trial a job-level
     phase of the live record while it runs."""

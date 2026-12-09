@@ -660,7 +660,8 @@ def _tool_work(ctx, slot, serve, idx, stop, n, deadline=None):
         results, code, short = [], None, False
         pre = _made_listing(w["worktree"])
         try:
-            got = _tool_cmds(ctx, slot, serve, cmds, w, run_dir, deadline, stop, results, n)
+            got = _tool_cmds(ctx, slot, serve, cmds, w, run_dir, deadline, stop, results, n,
+                             nums=[k + 1 for k in idx])
         finally:
             post = _made_listing(w["worktree"]) if pre is not None else None
             if post is not None:     # al22 review 2 B3: kept for the turn's after-turn step
@@ -683,14 +684,18 @@ def _made_listing(tree):
     return set(changed) | set(ignored)
 
 
-def _tool_cmds(ctx, slot, serve, cmds, w, run_dir, deadline, stop, results, call=None):
+def _tool_cmds(ctx, slot, serve, cmds, w, run_dir, deadline, stop, results, call=None,
+               nums=None):
     """The commands of one call, in order, into `results`: (the lane's refusal code or None,
     whether the call's time ran out), or None where the call was ended. Each command's events
-    carry the shard's run and `call` (al24, phase 2), and the helper's view names the command
-    running and its seconds while its phase stays `turn`."""
+    carry the shard's run and `call` (al24, phase 2), and `command`, its number in the job's
+    own commands (`nums`, the call's indexes + 1), the number the after-turn check gives it
+    (review 3 B1); the helper's view names the command running and its seconds while its
+    phase stays `turn`."""
     import time
     code, short = None, False
-    for i, argv in enumerate(cmds, 1):
+    nums = list(nums) if nums is not None else list(range(1, len(cmds) + 1))
+    for i, argv in zip(nums, cmds):
         left = deadline - _kept_sec() - time.monotonic()
         if left < 1:
             short = True
