@@ -183,6 +183,16 @@ A virtual environment is listed in `dirs` and its interpreter named by its absol
 
 `verified` says that the named commands exited 0 on the committed tree, in the sandbox; it says nothing about commands not named, the merge with other helpers' branches, the network, or a review. A helper that edits a test until it passes is verified, so read the branch's changed paths before you merge it. The lane runs no baseline: a command that fails on `from` fails for every helper, so name commands that pass there. The memory cap is sampled, a process may pass it for up to a second, and disk is not capped.
 
+### Following a job
+
+While a job runs, its live record names each helper: its label, type and run id, its `phase` (`queued`, `worktree`, `turn`, `screen`, `check`, `commit` or `done`), the round of its rounds, the check command running and its seconds, its turns and cost so far, its last tool call (the tool's name and a path in the worktree), its branch and its head. `agentik agents fanout status ID` prints one line a helper; while a job of several writers runs its trial merge, the job's own phase is `trial` and a `trial merge` line names the check command it runs. `agentik agents status` and the session's line at each prompt show each writer's phase.
+
+The lane writes the job's events to `events.jsonl` in the job's folder, a foreground job too: one JSON line an event, `{n, at, event, ...}`, `n` from 1 with no gap. The events are `plan`, `reserved`, `shard.start`, `turn.start`, `turn.end`, `check.start`, `check.end`, `commit`, `shard.end`, `overlap`, `trial` and, last, `done`; no event holds a prompt, a check's tail or a result's text. Each turn's own lines go to `events-<round>.jsonl` in its run folder, up to 64 MB; a line past that is counted and dropped. `agentik agents fanout watch ID [--since N] [--json]` prints one line an event as it is written, from event N + 1, and ends with the job, with `fanout wait`'s exit codes; `--json` prints each event's object.
+
+`fanout wait ID --json` and `fanout status ID --json` give, for each helper, `state`, `verify`, `commit`, `branch`, `head`, `from_sha`, `paths`, `rounds`, `turns`, `cost_usd`, `seconds`, `result` (its last message, cut to 16 KB; the whole is in `result_path`), `events_path`, each check's `log` in `logs`, and `next`, the lines a caller may run next: the merge and the two that remove the worktree and the branch. The job's `overlap` and `trial` ride beside them. Every `fanout` verb under `--json` prints one JSON object, a refusal included: `{"schema": "agentik.fanout.error/1", "code", "fields", "text", "fix"}`, with the exit code and the stderr line it has without `--json`; `watch --json` prints one line an event, and its refusal is one object.
+
+The lane reads each turn in Claude Code's stream format, so after this version the probe is owed again: `api status` names it as a step left until `agentik agents api probe` has run its passes in that format.
+
 ## Where the rest is
 
 - `design/05-local-lane-guide.md`: the router's changes, the rig, the knobs and the credentials.
