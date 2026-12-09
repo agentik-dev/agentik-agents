@@ -1864,8 +1864,9 @@ def take_lock(d):
             pass
         os.close(fd)
         pid = "%d" % pid if pid is not None else "unknown"
-        raise Refused("lane-validate: another run holds this out folder (pid %s); nothing ran. It is live: wait for "
-                      "its report, or stop it with `kill -TERM %s` and then resume" % (pid, pid))
+        raise Refused("lane-validate: another run holds this out folder (pid %s); nothing ran. It is live: wait "
+                      "for its report, the log's last line `lane-validate exit <code>`, and resume only if it was "
+                      "cut" % pid)
     os.ftruncate(fd, 0)
     os.write(fd, (json.dumps({"pid": os.getpid(), "at": stamp()}) + "\n").encode())
     return fd
@@ -2013,9 +2014,14 @@ def main(argv, out=sys.stdout, err=sys.stderr):
                 else:
                     run_reading(run, p, key)
         except BudgetStop:
-            err.write("lane-validate: the budget stopped the run: the next job could pass %s; left: %s\n" % (
-                usd(opts["budget"]), ", ".join(p for p in opts["only"]
-                                               if not (read_json(os.path.join(d, "phase-%s.json" % p)) or {}).get("whole"))))
+            # the phases the budget left, apart from those the lane refused (review 2 note 6)
+            recs = {p: read_json(os.path.join(d, "phase-%s.json" % p)) for p in opts["only"]}
+            open_ = [p for p in opts["only"] if not (recs[p] or {}).get("whole")]
+            refused_ = [p for p in open_ if refused_lines({p: recs[p]}, [p])]
+            err.write("lane-validate: the budget stopped the run: the next job could pass %s; left: %s%s\n" % (
+                usd(opts["budget"]), ", ".join(p for p in open_ if p not in refused_) or "none",
+                "; the lane refused a job of %s, whose reason the failures name" % ", ".join(refused_)
+                if refused_ else ""))
             rc = 4
         if rc == 0:
             left = [p for p in opts["only"]

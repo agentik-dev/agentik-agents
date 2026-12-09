@@ -1085,6 +1085,17 @@ class RefusedRunTest(Bench):
                     self.assertNotIn(self.home, fh.read(), name)
         self.assertNotIn(self.home, err + "".join(l for l in out.splitlines() if " refused " in l))
 
+    def test_the_budget_stop_names_only_its_own_phases(self):
+        """Review 2 note 6: a phase the lane refused is named apart from what the budget left."""
+        self.scenario({"refuse": {"-a1": "budget.day"}})
+        rc, _out, err = self.run_lv("--budget-usd", "25", "--repeat", "1")
+        self.assertEqual(rc, 4, err)
+        line = [l for l in err.splitlines() if "the budget stopped the run" in l][0]
+        left = line.split("; left: ", 1)[1].split(";")[0].split(", ")
+        self.assertNotIn("a1", left)
+        self.assertIn("b", left)
+        self.assertIn("; the lane refused a job of a1, whose reason the failures name", line)
+
     def test_a_refused_phase_is_left_and_run_again(self):
         self.scenario({"refuse": {"-a2": "budget.day", "-b3-r1": "budget.day"}})
         rc, out, err = self.run_lv("--budget-usd", "50", "--repeat", "1", "--only", "a2", "--only", "b")
@@ -1112,6 +1123,8 @@ class LockTest(Spawn):
         rc, _out, err = self.run_lv("--budget-usd", "50", "--only", "a1")
         self.assertEqual(rc, 2, err)
         self.assertIn("another run holds this out folder (pid %d" % p.pid, err)
+        self.assertIn("It is live: wait for its report", err)       # review 2 B3: never told to stop it
+        self.assertNotIn("kill", err)
         self.assertEqual(len(self.starts("-a1")), 1)
         p.send_signal(signal.SIGTERM)
         p.communicate(timeout=60)
@@ -1175,6 +1188,56 @@ class LockTest(Spawn):
         self.assertEqual(rc, 0, err)
         for n in range(20):
             self.assertIn("- job refused code%02d: 1" % n, out)
+
+
+class PageTest(Spawn):
+    """Review 2 B3 and notes 3, 4, 11: the page's own commands."""
+
+    def page(self):
+        with open(os.path.join(REPO, "scripts", "lane-validate.md")) as fh:
+            return fh.read()
+
+    def test_the_background_line_returns_at_once(self):
+        line = [l for l in self.page().splitlines() if l.startswith("(cd ~/lane-validate && exec nohup")][0]
+        self.assertIn(") < /dev/null > ~/lane-validate/out-1.log 2>&1 &", line)
+        tools = os.path.join(self.home, "lane-tools")
+        os.makedirs(tools)
+        shutil.copy2(SCRIPT, os.path.join(tools, "lane-validate"))
+        os.makedirs(self.fixture)
+        self.out = os.path.join(self.fixture, "out-1")
+        self.scenario({"hang": ["-a1"]})
+        t0 = time.monotonic()
+        p = subprocess.run(["/bin/sh", "-c", line], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, env=self.env(), timeout=20)     # a session's shell call
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertLess(time.monotonic() - t0, 10)
+        self.await_hang()                               # the run goes on after the call returned
+        with open(os.path.join(self.out, "lock")) as fh:
+            pid = json.load(fh)["pid"]
+        rc, _o, err = self.run_lv("--budget-usd", "50")
+        self.assertEqual(rc, 2, err)
+        self.assertIn("(pid %d)" % pid, err)
+        os.kill(pid, signal.SIGTERM)
+        log = os.path.join(self.fixture, "out-1.log")
+        deadline = time.monotonic() + 60
+        while True:
+            with open(log) as fh:
+                text = fh.read()
+            if "lane-validate exit" in text:
+                break
+            self.assertLess(time.monotonic(), deadline, text[-400:])
+            time.sleep(0.2)
+        self.assertEqual(text.strip().splitlines()[-1], "lane-validate exit 143")
+
+    def test_the_page_tells_live_from_cut_by_the_lock(self):
+        page = self.page()
+        self.assertIn("flock -n ~/lane-validate/out-1/lock true", page)
+        self.assertIn("Never use `ps -p`", page)
+        self.assertNotIn("`ps -p <pid>` with", page)
+        self.assertIn("| 137 |", page)
+        self.assertIn("| 2 | the folder holds no `preflight.json`", page)
+        self.assertIn("chmod 755 ~/lane-tools/lane-validate", page)
+        self.assertIn("python3 ~/lane-tools/lane-validate", page)
 
 
 @unittest.skipUnless(sys.platform.startswith("linux") and LV.bwrap_ok(),
