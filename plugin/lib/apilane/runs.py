@@ -984,7 +984,7 @@ def helper(roots, shard, repo=None):
         "state": s.get("state", w.get("state")), "verify": v, "commit": w.get("commit"),
         "branch": w.get("branch"), "head": w.get("head"), "from_sha": w.get("from_sha"),
         "paths": w.get("paths"), "rounds": (v or {}).get("rounds"),
-        "turns": rec.get("turns", (rec.get("stream") or {}).get("turns")),
+        "turns": rec.get("turns_sum", rec.get("turns", (rec.get("stream") or {}).get("turns"))),
         "cost_usd": s.get("cost_usd", rec.get("cost_usd")),
         "seconds": _secs(rec.get("started"), rec.get("ended")),
         "result": None if text is None else _cut(text), "result_path": s.get("result_path"),

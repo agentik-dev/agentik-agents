@@ -303,6 +303,21 @@ class ShapeTest(al24.Job):
         self.assertEqual(turns, [1, 3])
         self.assertEqual(CLI.result_obj(res, "sess-1")["shards"][0]["state"], "ok")
 
+    def test_an_ended_writer_with_a_mend_turn_keeps_its_last_running_turns(self):
+        res = self.go(shards=1, fail_first=True)
+        end = CLI.result_obj(res, "sess-1")
+        path = os.path.join(self.roots.state, "runs", "c1-01", "run.json")
+        rec = RUNS._read_own(path)
+        # each turn noted 2 stream turns, so the helper's summed count is 4; run.json's own
+        # `turns` keeps its meaning, the writer's 2 turns
+        self.assertEqual((rec["turns"], rec["turns_sum"]), (2, 4))
+        self.assertGreaterEqual(rec["turns_sum"], self.lives[-1]["shards"][0]["turns"])
+        self.assertEqual(RUNS.helpers(self.roots, end)[0]["turns"], 4)
+        # a record made before this version reads as today
+        del rec["turns_sum"]
+        al21b.RUN._write_json(path, rec)
+        self.assertEqual(RUNS.helpers(self.roots, end)[0]["turns"], 2)
+
     def test_a_running_helper_holds_every_key_of_an_ended_one(self):
         self.go(shards=1, fail_first=True)
         live = dict(self.lives[-1])

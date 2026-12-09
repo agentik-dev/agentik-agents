@@ -549,7 +549,27 @@ class _Run(object):
         rec = dict(slot.result._asdict())
         if slot.wrec is not None:
             rec["write"] = slot.wrec
+        self.turns_sum(slot)
         self.event("shard.end", run=slot.run, record=rec)
+
+    def turns_sum(self, slot):
+        """al26 R8: run.json's `turns_sum` is the helper's stream turns summed over its rounds,
+        the slot's last live `turns`; run.json's own `turns` keeps its meaning."""
+        t = (getattr(slot, "view", None) or {}).get("turns")
+        run = getattr(slot, "run", None)
+        if not isinstance(t, int) or isinstance(t, bool) or not isinstance(run, str) \
+                or "/" in run or not t:
+            return
+        from apilane import run as _run
+        path = os.path.join(self.roots.state, "runs", run, "run.json")
+        try:
+            with open(path) as fh:
+                rec = json.load(fh)
+            if isinstance(rec, dict):
+                rec["turns_sum"] = t
+                _run._write_json(path, rec)
+        except (OSError, ValueError):
+            pass
 
     def write_live(self, ended=None):
         """One rename; the caller holds self.cond."""
