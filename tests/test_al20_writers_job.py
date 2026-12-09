@@ -617,6 +617,70 @@ class CliOneWriterTest(Writers):
                          json.dumps(pin, sort_keys=True, indent=1))
 
 
+class CliSeveralWritersTest(Writers):
+    """B2 and N2: several writers through `cli._foreground`, plain, --json and the detached child."""
+
+    LINE = r"(?m)^ok .* s%d  branch w1-0%d at [0-9a-f]{7}, 1 path$"
+
+    def settled(self, n):
+        self.assertEqual(ledger_of(self), (["reserve"] + ["shard"] * n + ["settle"], 0.0, []))
+        with open(os.path.join(self.roots.state, "fanouts", "w1", "start.json")) as fh:
+            self.assertEqual(json.load(fh)["cwd"], self.repo)
+        self.assertEqual([b for b in self.branches() if b.startswith("w1")],
+                         ["w1-0%d" % i for i in range(1, n + 1)])
+
+    def test_plain(self):
+        rc, out, err = cli_run(self, 2, "--yes", kinds=("implement", "mend"))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(out.splitlines()), 2, out)
+        for i in (1, 2):
+            self.assertRegex(out, self.LINE % (i, i))
+        self.assertEqual(self.parts.probed, ["implement", "mend"])
+        self.settled(2)
+
+    def test_json(self):
+        rc, out, err = cli_run(self, 3, "--yes", "--json")
+        self.assertEqual(rc, 0, err)
+        obj = json.loads(out)
+        self.assertEqual([(s["write"]["branch"], s["write"]["commit"], s["write"]["paths"])
+                          for s in obj["shards"]],
+                         [("w1-0%d" % i, "ok", ["f%d.txt" % i]) for i in (1, 2, 3)])
+        self.settled(3)
+
+    def test_the_detached_childs_path(self):
+        rc, out, err = cli_run(self, 2, "--yes", child=True)
+        self.assertEqual(rc, 0, err + out)
+        for i in (1, 2):
+            self.assertRegex(out, self.LINE % (i, i))
+        with open(os.path.join(self.roots.state, "fanouts", "w1", "fanout.json")) as fh:
+            rec = json.load(fh)
+        self.assertEqual([s["write"]["commit"] for s in rec["shards"]], ["ok", "ok"])
+        self.settled(2)
+
+
+class ReserveReleaseTest(Writers):
+    """B2: a raise after the ledger's reservation, in the caller's `reserved` line or later,
+    settles the reservation with what was booked, then goes on up."""
+
+    def boom_at(self, at):
+        def emit(event, **_f):
+            if event == at:
+                raise RuntimeError("made-up fault at " + at)
+        return emit
+
+    def test_a_raise_in_the_reserved_line_settles_it(self):
+        with self.assertRaises(RuntimeError):
+            self.fan(self.job(kinds=("implement", "implement")), emit=self.boom_at("reserved"))
+        self.assertEqual(ledger_of(self), (["reserve", "settle"], 0.0, []))
+        self.assertEqual([b for b in self.branches() if b.startswith("w1")], [])
+
+    def test_a_raise_at_a_shards_start_settles_what_was_booked(self):
+        with self.assertRaises(RuntimeError):
+            self.fan(self.job(), emit=self.boom_at("shard.start"))
+        kinds, held, unsettled = ledger_of(self)
+        self.assertEqual((kinds[0], kinds[-1], held, unsettled), ("reserve", "settle", 0.0, []))
+
+
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--pin-cli"]:
         case = Writers("run")

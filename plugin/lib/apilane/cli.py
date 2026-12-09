@@ -339,7 +339,9 @@ def _foreground(job, roots, lane, parts, stdout, err, as_json):
             held["late"] = fields.get("late") or []
             pid = os.getpid()
             plan = held.get("plan") or {}
-            repo = (plan.get("write") or {}).get("repo") or getattr(job, "repo", None)
+            # one record a shard for several writers, one record for one (al20 review 1 B2)
+            repo = ((_fanout.writes_of(plan) or [{}])[0].get("repo")
+                    or getattr(job, "repo", None))
             dirs = plan.get("dirs") or getattr(job, "dirs", None)
             runs.write(roots, job.id, "start.json", {
                 "schema": runs.START_SCHEMA, "id": job.id, "pid": pid,

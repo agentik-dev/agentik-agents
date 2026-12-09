@@ -582,89 +582,103 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
                           max_day_usd=lane.max_day_usd, session=session, pid=os.getpid(),
                           pid_started=pid_started, now=now, soft=SOFT, warn=planned,
                           max_month_usd=getattr(lane, "max_month_usd", None))
-    warned = held["warn"]
-    # review 1 F3: a day warning the plan did not print, said at the reserve, before any shard
-    late = [w for w in day_warn(job.budget_usd, asked, held["day_sum_usd"], lane.max_day_usd,
-                                held["hard_usd"]) if w["code"] in warned and w["code"] not in planned]
-    from apilane import month as _month
-    if mark:
-        _month.mark(roots, levels(p), now=now)
-    emit("reserved", fanout=job.id, budget_usd=job.budget_usd,
-         day_sum_usd=ledger.day(roots, now=now)["sum_usd"], **({"warn": warned} if warned else {}),
-         **({"late": late} if late else {}))
-
-    cwd = _runs.cwd_for((ws or [{}])[0].get("repo") or getattr(job, "repo", None),
-                        p.get("dirs") or getattr(job, "dirs", None))
-    state = _Run(job, lane, roots, session, emit, now, started, pid_started, cwd=cwd)
-    slots = [_Slot(n, s, "%s-%02d" % (job.id, n), p["shards"][n - 1]["model"])
-             for n, s in enumerate(job.shards, start=1)]
-    kwargs = dict(session=session, roots=roots, lane=lane, claude=claude,
-                  dirs=p["dirs"], timeout_sec=job.timeout_sec, restricted=restricted,
-                  wrap=wrap, key=lambda: value)
-    wrecs = excl = None
-    if ws is not None:
-        from apilane import run as _run, write as _write
-        if check_dirs is None:
-            from apilane import wall
-            check_dirs = wall.check_dirs
-        settle_write = settle_write or _write.settle
-        lock = threading.Lock()     # every git call that writes in the repo (al20 R5)
-        for slot, w in zip(slots, ws):
-            slot.w, slot.roots_state = w, roots.state
-            why = _write.hold(w, lock)      # each branch held from the reservation (al20 R4)
-            slot.held, slot.hold_why = why is None, why
-
-        def prepare(slot):
-            if slot.hold_why:
-                return slot.hold_why
-            before = os.path.lexists(slot.w["worktree"])
-            why = _write.make(slot.w, check_dirs, roots.home, lock=lock, held=True)
-            slot.made = not before and os.path.lexists(slot.w["worktree"])
-            slot.exclude = slot.w.pop("exclude", None)  # the done line's, never a record's (al9e)
-            return why
-
-        def settle_one(slot, shard_state):
-            with state.cond:
-                if slot.settling:
-                    return
-                slot.settling = True
-            try:
-                rec = settle_write(slot.w, state=shard_state, label=slot.shard.label,
-                                   run=slot.run, key=value, home=roots.home,
-                                   kind=slot.shard.type, lock=lock)
-            except Exception as e:   # noqa: BLE001 -- the record says it; the others go on
-                rec = dict(slot.w, head=slot.w["from_sha"], paths=[], ignored=[],
-                           commit="refused:git", refused=[], state=shard_state,
-                           error="error:%s" % type(e).__name__)
-            path = os.path.join(roots.state, "runs", slot.run, "run.json")
-            try:
-                with open(path) as fh:
-                    run_rec = json.load(fh)
-                run_rec.update(rec)
-                _run._write_json(path, run_rec)
-            except (OSError, ValueError):
-                pass
-            slot.wrec = rec
-            emit("write.end", run=slot.run, write=rec)
-
-        state.prepare, state.settle_one = prepare, settle_one
-    previous = {}
-    if threading.current_thread() is threading.main_thread():
-        for name in STOP_SIGNALS:
-            sig = getattr(signal, name)
-            previous[sig] = signal.signal(sig, state.on_signal)
+    # al20 review 1 B2: from here a raise, in a caller's line or the lane's own code, settles the
+    # reservation with what was booked before it goes on up, so no day holds a job's whole budget
+    booked = [lambda: 0.0]
     try:
-        state.go(slots, run_shard, kwargs)
+        warned = held["warn"]
+        # review 1 F3: a day warning the plan did not print, said at the reserve, before any shard
+        late = [w for w in day_warn(job.budget_usd, asked, held["day_sum_usd"], lane.max_day_usd,
+                                    held["hard_usd"]) if w["code"] in warned and w["code"] not in planned]
+        from apilane import month as _month
+        if mark:
+            _month.mark(roots, levels(p), now=now)
+        emit("reserved", fanout=job.id, budget_usd=job.budget_usd,
+             day_sum_usd=ledger.day(roots, now=now)["sum_usd"], **({"warn": warned} if warned else {}),
+             **({"late": late} if late else {}))
+
+        cwd = _runs.cwd_for((ws or [{}])[0].get("repo") or getattr(job, "repo", None),
+                            p.get("dirs") or getattr(job, "dirs", None))
+        state = _Run(job, lane, roots, session, emit, now, started, pid_started, cwd=cwd)
+        booked[0] = lambda: state.pool.settled
+        slots = [_Slot(n, s, "%s-%02d" % (job.id, n), p["shards"][n - 1]["model"])
+                 for n, s in enumerate(job.shards, start=1)]
+        kwargs = dict(session=session, roots=roots, lane=lane, claude=claude,
+                      dirs=p["dirs"], timeout_sec=job.timeout_sec, restricted=restricted,
+                      wrap=wrap, key=lambda: value)
+        wrecs = excl = None
         if ws is not None:
-            wrecs = [_write_end(slot, settle_one) for slot in slots]
-            excl = next((s.exclude for s in slots if s.exclude), None)
-        spent = round(state.pool.settled, 6)
-        ledger.settle(roots, fanout=job.id, spent_usd=spent, now=now,
-                      max_month_usd=getattr(lane, "max_month_usd", None))
-        state.close_live()
-    finally:
-        for sig, handler in previous.items():
-            signal.signal(sig, handler)
+            from apilane import run as _run, write as _write
+            if check_dirs is None:
+                from apilane import wall
+                check_dirs = wall.check_dirs
+            settle_write = settle_write or _write.settle
+            lock = threading.Lock()     # every git call that writes in the repo (al20 R5)
+            for slot, w in zip(slots, ws):
+                slot.w, slot.roots_state = w, roots.state
+                why = _write.hold(w, lock)      # each branch held from the reservation (al20 R4)
+                slot.held, slot.hold_why = why is None, why
+
+            def prepare(slot):
+                if slot.hold_why:
+                    return slot.hold_why
+                before = os.path.lexists(slot.w["worktree"])
+                why = _write.make(slot.w, check_dirs, roots.home, lock=lock, held=True)
+                slot.made = not before and os.path.lexists(slot.w["worktree"])
+                slot.exclude = slot.w.pop("exclude", None)  # the done line's, never a record's (al9e)
+                return why
+
+            def settle_one(slot, shard_state):
+                with state.cond:
+                    if slot.settling:
+                        return
+                    slot.settling = True
+                try:
+                    rec = settle_write(slot.w, state=shard_state, label=slot.shard.label,
+                                       run=slot.run, key=value, home=roots.home,
+                                       kind=slot.shard.type, lock=lock)
+                except Exception as e:   # noqa: BLE001 -- the record says it; the others go on
+                    rec = dict(slot.w, head=slot.w["from_sha"], paths=[], ignored=[],
+                               commit="refused:git", refused=[], state=shard_state,
+                               error="error:%s" % type(e).__name__)
+                path = os.path.join(roots.state, "runs", slot.run, "run.json")
+                try:
+                    with open(path) as fh:
+                        run_rec = json.load(fh)
+                    run_rec.update(rec)
+                    _run._write_json(path, run_rec)
+                except (OSError, ValueError):
+                    pass
+                slot.wrec = rec
+                emit("write.end", run=slot.run, write=rec)
+
+            state.prepare, state.settle_one = prepare, settle_one
+        previous = {}
+        if threading.current_thread() is threading.main_thread():
+            for name in STOP_SIGNALS:
+                sig = getattr(signal, name)
+                previous[sig] = signal.signal(sig, state.on_signal)
+        try:
+            state.go(slots, run_shard, kwargs)
+            if ws is not None:
+                wrecs = [_write_end(slot, settle_one) for slot in slots]
+                excl = next((s.exclude for s in slots if s.exclude), None)
+            spent = round(state.pool.settled, 6)
+            booked[0] = None     # the settle below is the one; a raise in it is not settled twice
+            ledger.settle(roots, fanout=job.id, spent_usd=spent, now=now,
+                          max_month_usd=getattr(lane, "max_month_usd", None))
+            state.close_live()
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+    except BaseException:
+        if booked[0] is not None:
+            try:
+                ledger.settle(roots, fanout=job.id, spent_usd=round(booked[0](), 6), now=now,
+                              max_month_usd=getattr(lane, "max_month_usd", None))
+            except Exception:   # noqa: BLE001 -- the first fault is the one that goes up
+                pass
+        raise
     shards = [s.result for s in slots]
     ok = sum(1 for r in shards if r.state == "ok")
     emit("done", fanout=job.id, ok=ok, failed=len(shards) - ok, spent_usd=spent,
