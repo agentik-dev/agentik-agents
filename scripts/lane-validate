@@ -2,8 +2,12 @@
 """lane-validate: a paid validation run of the API lane, and its report.
 
     lane-validate preflight [--home-dir D]
-    lane-validate run --budget-usd N --out DIR [--home-dir D] [--only a1|a2|a3|a4|b]... [--repeat K]
+    lane-validate run --budget-usd N --out DIR [--home-dir D] [--only WORD]... [--repeat K] [--opus-usd N]
     lane-validate report DIR
+    lane-validate compare OLD NEW
+
+--only takes a1, a2, a3, a4, b (lv1's phases, the default), slices (phase c), check (phase k: b and
+c once more with the lane's check), opus (phase d, which needs --opus-usd), ops (phase e) or all.
 
 It reaches the lane only as a user does, `agentik agents ...` found on PATH (`LANE`), and reads
 the files the verbs name. Every key it reads from the lane is read defensively: a figure the
@@ -74,7 +78,7 @@ JOB_SEC = 3600                      # a detached job waited for, at most, then s
 TEST_SEC = 60                       # one sandboxed test run, wall-clock
 OUT_CAP = 1 << 20                   # a test run's output read, at most
 READ_CAP = 8 << 20                  # a result file read, at most
-REPORT_MAX = 150
+REPORT_MAX = 220                    # ruling 7 of lv2 (lv1's was 150)
 SOFT = 1.5                          # the lane's hard bounds are 1.5 times its ceilings (config.SOFT)
 Z90 = 1.6448536269514722
 CODE = re.compile(r"[a-z][a-z0-9_.:-]{0,40}\Z")

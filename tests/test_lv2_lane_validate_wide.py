@@ -435,5 +435,57 @@ class CompareTest(Bench):
         self.assertEqual(rc, 2)
 
 
+NEW_SECTIONS = ("## Parallel slices (phase c)", "## The lane's check (phase k)", "## Opus sample (phase d)",
+                "## Operations (phase e)", "## Judged notes (a model's judgment, no measurement)")
+
+
+def without_new_sections(report):
+    out, skip = [], False
+    for line in report.splitlines():
+        if line.startswith("## "):
+            skip = line in NEW_SECTIONS
+        if not skip:
+            out.append(line)
+    return "\n".join(out)
+
+
+class ReportTest(Bench):
+    """Acceptance: the report under its bound of 220 lines with no prompt or result text; a run with
+    none of this row's phases gives lv1's report but for the new sections."""
+
+    def test_lv1_report_unchanged(self):
+        old = subprocess.run(["git", "-C", T1.REPO, "show", "0b268a2:scripts/lane-validate"], stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL)
+        if old.returncode != 0:
+            self.skipTest("lv1's landed script, 0b268a2, is not in this clone")
+        script = os.path.join(self.tmp, "lane-validate-lv1")
+        with open(script, "wb") as fh:
+            fh.write(old.stdout)
+        rc, out, err = self.run_lv("--budget-usd", "50", "--repeat", "1")
+        self.assertEqual(rc, 0, err)
+        p = subprocess.run([sys.executable, script, "report", self.out], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           env=self.env(), timeout=60)
+        self.assertEqual(p.returncode, 0, p.stderr.decode())
+        for h in NEW_SECTIONS:
+            self.assertIn(h, out)
+        self.assertEqual(without_new_sections(out), p.stdout.decode().rstrip("\n"))
+
+    def test_whole_wide_run_under_its_bound(self):
+        self.scenario(dict(CHECKED, several=True, files=SLICE_FILES, overlap=["tidepool/station.py"], **OPS))
+        rc, out, err = self.run_lv("--budget-usd", "70", "--only", "all", "--opus-usd", "60", "--repeat", "1")
+        self.assertEqual(rc, 0, err + out[-800:])
+        self.assertEqual(LV.REPORT_MAX, 220)
+        lines = out.splitlines()
+        self.assertLessEqual(len(lines), 220)
+        self.assertGreater(len(lines), 100)
+        for bit in T1.PROMPT_BITS + ("Done: I changed", "Review the two Python files", "Read README.md",
+                                     self.home, self.tmp):
+            self.assertNotIn(bit, out)
+        s = self.summary(out)
+        for k in ("slices", "check", "opus", "operations"):
+            self.assertIn(k, s)
+        self.assertEqual(lines[-1], "```")
+
+
 if __name__ == "__main__":
     unittest.main()
