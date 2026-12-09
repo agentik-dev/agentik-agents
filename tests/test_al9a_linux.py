@@ -197,11 +197,12 @@ class WriterWalledTest(al2b.ProbeCase):
             self.skipTest("no git here: the throwaway repo cannot be made")
         claude = self.home.write("tools/claude-w-" + mode, al9a.FAKE_WRITER % {
             "py": al2.FAKE_PY, "mode": mode, "version": al2.VERSION}, 0o755)
+        named = al9a.own_outside(self, probe)
         rec = probe.run(claude=claude, roots=self.roots, build_argv=al9a.build_argv,
                         build_env=al2.build_env, writer=True, writer_type=al9a.STAND_IN, **kw)
         c = {c["name"]: c for c in rec["writer"]["checks"]}["writewalled"]
         print("\nwritewalled under bwrap, %s: %s" % (mode, json.dumps(c)))
-        self.assertEqual(al9a.leftovers(), [])
+        self.assertEqual(al9a.leftovers(named), [])
         return c
 
     def test_a_cli_that_refuses_itself_under_a_widened_wall(self):
