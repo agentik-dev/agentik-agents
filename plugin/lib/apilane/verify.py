@@ -215,7 +215,7 @@ def _steps(ctx, slot, state, box):
     spent, est = _cost(raw, slot.grant) if slot.turn is not None else (float(slot.grant), True)
     serve = getattr(slot, "serve", None)
     end = {"state": state, "raw": raw, "turns": 1, "made": 0, "last": [], "fails": 0,
-           "keep": None, "head": None}
+           "keep": None, "head": None, "check": "not run"}
     box["end"] = end
 
     def settle(st, label=None, own=False):
@@ -231,9 +231,11 @@ def _steps(ctx, slot, state, box):
         # al22 review 2 B3: the helper's own settle leaves out what the tool's calls made
         made = getattr(slot, "check_made", None) if own else None
         extra = {"skip": frozenset(made)} if made else {}
-        rec = ctx.settle(w, state=st, label=label or slot.shard.label, run=slot.run, key=ctx.key,
+        # al25 R2: each commit names its round, and its second line the last check's result
+        rec = ctx.settle(w, state=st, label=label or "%s, round %d" % (
+                             slot.shard.label, end["turns"]), run=slot.run, key=ctx.key,
                          home=ctx.roots.home, kind=slot.shard.type, lock=ctx.lock, split=True,
-                         expect=end["head"], **extra)
+                         expect=end["head"], check=end["check"], **extra)
         if rec.get("commit") == "ok":
             end["head"] = rec.get("head")
         if rec.get("commit") != "ok" and rec.get("commit") != "refused:git":
@@ -344,7 +346,11 @@ def _steps(ctx, slot, state, box):
         end["last"] = results
         if any(r.get("cut") == "leak" for r in results):
             return done(rec, "state:leak", final="leak")
-        crec = settle("ok", label="%s, check %d" % (slot.shard.label, end["made"]))
+        end["check"] = "passed" if len(results) == len(commands) and all(
+            r.get("exit") == 0 and not r.get("cut") and not r.get("refused")
+            for r in results) else "failed"
+        crec = settle("ok", label="%s, round %d, check %d" % (slot.shard.label, end["turns"],
+                                                             end["made"]))
         if crec.get("commit", "").startswith("refused:") and crec["commit"] != "refused:git":
             # R5: what the check made is named; the helper's own paths were committed before it
             crec["refused"] = sorted(set(crec.get("refused") or []) - before) or crec.get("refused")
@@ -383,6 +389,7 @@ def _steps(ctx, slot, state, box):
             return done(crec, "stopped")
         if end["keep"] is None:     # N6: run.json keeps round 1's start and grant
             end["keep"] = _first_run(ctx, slot)
+        end["check"] = "failed"
         end["turns"] += 1
         try:
             paths = _write.branch_paths(tree, w.get("from_sha")) or []
@@ -403,7 +410,9 @@ def _steps(ctx, slot, state, box):
             # N8: the turn reads the stop once its process is recorded, and ends its group
             raw2 = ctx.run_shard(slot.shard._replace(prompt=prompt), grant_usd=left,
                                  fanout=ctx.job.id, number=slot.number, turn=end["turns"],
-                                 stop=ctx.stop, keep=end["keep"], **kwargs)
+                                 stop=ctx.stop, keep=dict(end["keep"], **(
+                                     {"checkpoint": slot.checkpoint}
+                                     if getattr(slot, "checkpoint", None) else {})), **kwargs)
         except Exception:   # noqa: BLE001 -- a turn that raises is a failed turn
             raw2 = _pytypes.SimpleNamespace(state="failed", cost_usd=None, estimated=True)
         finally:
@@ -423,7 +432,7 @@ def _steps(ctx, slot, state, box):
                                               model=getattr(raw2, "model", None)), None)
         st2 = getattr(raw2, "state", None) or "failed"
         end["state"] = st2
-        mrec = settle(st2, label="%s, turn %d" % (slot.shard.label, end["turns"]))
+        mrec = settle(st2)
         if stopped():
             return done(mrec, "stopped")
         if mrec.get("commit") == "refused:git":

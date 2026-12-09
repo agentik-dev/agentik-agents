@@ -480,19 +480,10 @@ def default_child(env=None):
 
 
 def job_obj(job):
-    """The parsed job as its JSON form, its id and tag fixed: the child's stdin. A job's and a
-    shard's `check` ride with it (al21b R1)."""
+    """The parsed job as its JSON form, its id and tag fixed: the child's stdin, `job.to_obj`
+    (al25 R3). A job's and a shard's `check` ride with it (al21b R1)."""
     from apilane import job as _jobs
-    return {"schema": "agentik.fanout.job/1", "id": job.id, "tag": getattr(job, "tag", None),
-            "budget_usd": job.budget_usd, "dirs": list(job.dirs),
-            "shards": [dict({"label": s.label, "type": s.type, "prompt": s.prompt},
-                            **({"fable": True} if getattr(s, "fable", False) is True else {}),
-                            **({"check": {"commands": [list(a) for a in s.check]}}
-                               if getattr(s, "check", None) else {}))
-                       for s in job.shards],
-            "max_shard_usd": job.max_shard_usd, "jobs": job.jobs, "timeout_sec": job.timeout_sec,
-            **({"repo": job.repo, "from": job.from_branch} if getattr(job, "repo", None) else {}),
-            **({"check": _jobs.check_obj(job.check)} if getattr(job, "check", None) else {})}
+    return _jobs.to_obj(job)
 
 
 def _text(path):

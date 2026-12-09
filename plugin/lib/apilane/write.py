@@ -135,6 +135,20 @@ def _local_branch(repo, name):
     return _branch_sha(repo, name) if rc == 0 else None
 
 
+SHA_RE = re.compile(r"^[0-9a-fA-F]{4,40}\Z")
+
+
+def resolve(repo, ref):
+    """al25 R5: the sha a shard's `from` names, a local branch's own name or a commit named by 4
+    to 40 hex digits, else None."""
+    sha = _local_branch(repo, ref)
+    if sha is not None or not isinstance(ref, str) or not SHA_RE.match(ref):
+        return sha
+    rc, out, _err = git(repo, "rev-parse", "--verify", "--quiet", "%s^{commit}" % ref)
+    got = out.decode().strip() if rc == 0 else ""
+    return got if got and got.startswith(ref.lower()) else None
+
+
 def names(job):
     """Each shard's worktree and branch name (al20 R3): the job's id for one shard, else the
     shard's run id, `<id>-01`, `<id>-02`, as `fanout.run` numbers its runs."""
@@ -246,11 +260,18 @@ def plan(job, lane, roots):
     from_sha = _local_branch(real, job.from_branch)
     if from_sha is None:
         raise WriteError("write.from", repo=real, **{"from": job.from_branch})
+    starts, own = [], any(getattr(s, "from_ref", None) for s in job.shards)
+    for s in job.shards:            # al25 R5: a shard's own `from`, each resolved to a commit
+        ref = getattr(s, "from_ref", None)
+        sha = from_sha if ref is None else resolve(real, ref)
+        if sha is None:
+            raise WriteError("write.from", repo=real, **{"from": ref})
+        starts.append((job.from_branch if ref is None else ref, sha))
     out = []
     # review 2 B3: a worktree folder or a branch that differs from a name only by case is taken
     trees = os.path.join(real, ".claude", "worktrees")
     entries, branches = _folded_entries(trees), _folded_branches(real)
-    for name in names(job):
+    for name, (ref, sha) in zip(names(job), starts):
         rc, got, _err = git(real, "check-ref-format", "--branch", name)
         if rc != 0 or got.decode("utf-8", "replace").strip() != name:
             raise WriteError("write.branch", branch=name, id=job.id)
@@ -261,8 +282,8 @@ def plan(job, lane, roots):
         if _branch_sha(real, name) is not None or _fold(name) in branches:
             raise WriteError("write.taken", path="branch " + branches.get(_fold(name), name),
                              id=job.id)
-        out.append({"repo": real, "worktree": tree, "branch": name, "from": job.from_branch,
-                    "from_sha": from_sha})
+        out.append(dict({"repo": real, "worktree": tree, "branch": name, "from": ref,
+                         "from_sha": sha}, **({"base_sha": from_sha} if own else {})))
     return out
 
 
@@ -795,7 +816,7 @@ def ignored_gits(tree, ignored):
 
 
 def settle(w, *, state, label, run, key=None, home=None, commit_step=None, kind="implement",
-           lock=None, split=False, expect=None, skip=None):
+           lock=None, split=False, expect=None, skip=None, check=None):
     """After the shard (R10, R11): the record R12 names. A refused run commits nothing and
     leaves the worktree as it is; the shard's `state` stands but for `empty` and `leak`. A
     changed or ignored path holding a control character is `refused:kind`, and every path the
@@ -805,14 +826,16 @@ def settle(w, *, state, label, run, key=None, home=None, commit_step=None, kind=
     alone; anything else ignored is listed, never committed and never a refusal. `expect`, the
     lane's last commit on the branch (the shard's `from_sha` where None), is the one head the
     commit is made onto (review 2 B2). `skip`, the paths a check tool's call made in the turn
-    (al22 review 2 B3), are left out of the listing as if absent; None leaves it as it was."""
+    (al22 review 2 B3), are left out of the listing as if absent; None leaves it as it was.
+    `check`, the last check's result where the shard has a check (al25 R2), ends the message's
+    second line."""
     return _shown_rec(_settle(w, state=state, label=label, run=run, key=key, home=home,
                               commit_step=commit_step, shard_type=kind, lock=lock, split=split,
-                              expect=expect, skip=skip))
+                              expect=expect, skip=skip, check=check))
 
 
 def _settle(w, *, state, label, run, key, home, commit_step, shard_type="implement", lock=None,
-            split=False, expect=None, skip=None):
+            split=False, expect=None, skip=None, check=None):
     rec = dict(w, head=w.get("from_sha"), paths=[], ignored=[], commit="none", refused=[],
                state=state)
     tree = w["worktree"]
@@ -866,7 +889,8 @@ def _settle(w, *, state, label, run, key, home, commit_step, shard_type="impleme
             rec["state"] = "empty"
         return rec
     message = ("%s: %s" % (w["branch"], label),
-               "api lane %s, run %s, state %s" % (shard_type, run, state))
+               "api lane %s, run %s, state %s" % (shard_type, run, state)
+               + ("" if check is None else ", check %s" % check))
     expect = expect or w.get("from_sha")
     step = commit_step or (lambda t, p, m: commit_paths(t, p, m, branch=w.get("branch"),
                                                         expect=expect))

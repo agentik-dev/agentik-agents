@@ -27,7 +27,7 @@ WRITERS_ID_MAX = 55     # al20 R3: a job of several writers names `<id>-NN` bran
 WRITERS_ID_WHY = (" is too long for a job of several writers, which names its branches <id>-NN: "
                   "its id is at most %d characters in all" % WRITERS_ID_MAX)
 DEFAULT_FROM = "main"
-SHARD_KEYS = ("label", "type", "prompt", "fable", "check")
+SHARD_KEYS = ("label", "type", "prompt", "fable", "check", "from")
 # al21b R1: a writing job's `check`; a shard's `check` holds `commands` alone
 CHECK_KEYS = ("commands", "env", "wall_sec", "memory_mb", "rounds", "jobs")
 CHECK_ROUNDS = (1, 5)
@@ -39,7 +39,9 @@ REFUSED = ("--model", "--out", "--claude-arg", "--phase", "--stagger-sec")
 VALUED = ("--budget-usd", "--profile", "--tasks", "--add-dir", "-j", "--jobs",
           "--max-shard-usd", "--timeout-sec", "--id", "--tag")
 
-Shard = collections.namedtuple("Shard", "label type prompt fable check", defaults=(False, None))
+# al25 R5: a writing shard's own `from`, a branch or a commit of the job's repo; None is the job's
+Shard = collections.namedtuple("Shard", "label type prompt fable check from_ref",
+                               defaults=(False, None, None))
 Job = collections.namedtuple(
     "Job", "id budget_usd dirs shards max_shard_usd jobs timeout_sec tag repo from_branch check",
     defaults=(None, None, None, None))
@@ -246,7 +248,10 @@ def from_obj(obj, *, types=None):
             if "commands" not in c:
                 raise _shape(where + ".check.commands", "missing")
             own = _commands(c["commands"], where + ".check.commands")
-        shards.append(Shard(label, kind, prompt, fable, own))
+        ref = item.get("from")
+        if "from" in item and (not isinstance(ref, str) or not ref):
+            raise _shape(where + ".from", "kind")
+        shards.append(Shard(label, kind, prompt, fable, own, ref))
     repo = from_branch = None
     if any(writes(s.type) for s in shards):
         # al20 R2, R3: one or more shards, every one of a writing type; several writers name
@@ -272,6 +277,8 @@ def from_obj(obj, *, types=None):
         for n, s in enumerate(shards):
             if s.check is not None:
                 raise _shape("shards[%d].check" % n, "unknown")
+            if s.from_ref is not None:     # al25 R5: a reader starts at no commit
+                raise _shape("shards[%d].from" % n, "unknown")
     max_shard = _positive(obj, "max_shard_usd", None)
     jobs = obj.get("jobs", DEFAULT_JOBS)
     if not isinstance(jobs, int) or isinstance(jobs, bool):
@@ -285,6 +292,23 @@ def from_obj(obj, *, types=None):
     return Job(jid, budget, tuple(dirs), tuple(shards),
                None if max_shard is None else float(max_shard), jobs, timeout, tag, repo,
                from_branch, check)
+
+
+def to_obj(job):
+    """The job as its JSON form, the object `from_obj` takes, each prompt whole, its id and tag
+    fixed: a detached run's stdin and every run's `job.json` (al25 R3). A job's and a shard's
+    `check` and a shard's `from` ride with it."""
+    return {"schema": SCHEMA, "id": job.id, "tag": getattr(job, "tag", None),
+            "budget_usd": job.budget_usd, "dirs": list(job.dirs),
+            "shards": [dict({"label": s.label, "type": s.type, "prompt": s.prompt},
+                            **({"fable": True} if getattr(s, "fable", False) is True else {}),
+                            **({"check": {"commands": [list(a) for a in s.check]}}
+                               if getattr(s, "check", None) else {}),
+                            **({"from": s.from_ref} if getattr(s, "from_ref", None) else {}))
+                       for s in job.shards],
+            "max_shard_usd": job.max_shard_usd, "jobs": job.jobs, "timeout_sec": job.timeout_sec,
+            **({"repo": job.repo, "from": job.from_branch} if getattr(job, "repo", None) else {}),
+            **({"check": check_obj(job.check)} if getattr(job, "check", None) else {})}
 
 
 def _decode(text):

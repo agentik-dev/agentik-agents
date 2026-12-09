@@ -135,6 +135,11 @@ def _seconds(n):
     return "%g" % n
 
 
+# The record's keys a mend turn keeps: round 1's start and grant (al21b N6) and the helper's
+# checkpoint (al25 R2)
+KEEP = ("started", "grant_usd", "checkpoint")
+
+
 def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude, dirs,
               timeout_sec, restricted=True, wrap=None, key=None, write=None, turn=None,
               stop=None, keep=None, tick=None, mcp=None, note=None):
@@ -180,7 +185,7 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
               "type": t.name, "model": model, "label": shard.label, "session": session,
               "fanout": fanout, "cwd": cwd, "grant_usd": grant_usd, "started": _now(),
               "state": "running"}
-    record.update({k: v for k, v in (keep or {}).items() if k in ("started", "grant_usd")})
+    record.update({k: v for k, v in (keep or {}).items() if k in KEEP})
     if tree:
         record.update({k: write.get(k) for k in ("repo", "worktree", "branch", "from", "from_sha")})
     run_json = os.path.join(run_dir, "run.json")

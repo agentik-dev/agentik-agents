@@ -421,6 +421,29 @@ class _Run(object):
             slot.view.update(fields)
             slot.view["changed"] = ledger.stamp(ledger.utcnow())
             self.write_live()
+            if "phase" in fields:
+                self.checkpoint(slot)
+
+    def checkpoint(self, slot):
+        """al25 R2: a writer's `run.json` names its phase, its round, the head the lane last
+        committed and the money spent so far, rewritten by one rename at each phase change where
+        the turn has written it. A fault here leaves the record as it was."""
+        if getattr(slot, "w", None) is None or not getattr(slot, "cmds", None):
+            return      # R12: a writer with no check makes one round, and its record is main's
+        v = slot.view
+        slot.checkpoint = {"phase": v.get("phase"), "round": v.get("round") or 0,
+                           "head": v.get("head"), "cost_usd": v.get("cost_usd") or 0.0,
+                           "at": v.get("changed")}
+        path = os.path.join(self.roots.state, "runs", slot.run, "run.json")
+        try:
+            from apilane import run as _run
+            with open(path) as fh:
+                rec = json.load(fh)
+            if isinstance(rec, dict):
+                rec["checkpoint"] = slot.checkpoint
+                _run._write_json(path, rec)
+        except (OSError, ValueError):
+            pass
 
     def event(self, name, **fields):
         _progress.add(self.events, name, **fields)
@@ -844,6 +867,13 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
             _progress.add(events, event, **fields)
         told(event, **fields)
     p = plan(job, lane=lane, roots=roots, models=models, check_dirs=check_dirs, now=now)
+    if events is not None:
+        # al25 R3: the job as it was read, before its floors and the reservation, kept for a
+        # resume; where it cannot be written the job runs, and `resume` reads `run.path`
+        try:
+            _runs.write(roots, job.id, "job.json", _job.to_obj(job))
+        except _runs.RunError:
+            pass
     job = floored(job)[0]       # the plan's job, raised to its floors (al17 B1)
     emit("plan", plan=p)
     if wrap is None:

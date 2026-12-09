@@ -272,7 +272,7 @@ class StepsTest(Checks):
         inner = prompt.split("````")[1]
         self.assertIn("bad ```", inner)
         self.assertIn("```\\x1b", inner)
-        self.assertEqual(self.log(), ["c1: s1, turn 2", "c1: s1"])
+        self.assertEqual(self.log(), ["c1: s1, round 2", "c1: s1, round 1"])   # al25 R2
         self.assertEqual(sorted(w["paths"]), ["a.txt", "fixed.txt"])
         self.assertEqual(res.spent_usd, 0.02)
         self.assertEqual(res.rc, 0)
@@ -305,7 +305,7 @@ class ScreenTest(Checks):
                             lambda t, n, k: put(t, "ok.txt"))
         self.assertEqual((w["commit"], v["why"], w["refused"]),
                          ("refused:gated", "check-wrote:gated", [GATED]), w)
-        self.assertEqual(self.log(), ["c1: s1"])
+        self.assertEqual(self.log(), ["c1: s1, round 1"])   # al25 R2
         self.assertEqual(w["head"], self.git("rev-parse", "c1").strip())
         self.assertEqual(w["paths"], ["ok.txt"])
 
@@ -313,7 +313,7 @@ class ScreenTest(Checks):
         w, v, _r = self.one({"commands": [sh("printf 'tidy\\n' > ok.txt")]},
                             lambda t, n, k: put(t, "ok.txt", "messy\n"))
         self.assertEqual((v["proof"], v["rounds"]), ("verified", 2), w)
-        self.assertEqual(self.log(), ["c1: s1, check 1", "c1: s1"])
+        self.assertEqual(self.log(), ["c1: s1, round 1, check 1", "c1: s1, round 1"])   # al25 R2
         self.assertEqual(self.git("show", "c1:ok.txt").strip(), "tidy")
 
     def test_a_check_that_changes_the_tree_each_run_is_unstable(self):
@@ -382,7 +382,7 @@ class WhyTest(Checks):
         w, v, _r = self.why({"commands": [["false"]], "rounds": 2})
         self.assertEqual((v["why"], v["rounds"]), ("rounds", 2))
         self.assertEqual(self.calls[1:], [("shard", 1, 1), ("shard", 1, 2)])
-        self.assertEqual(self.log(), ["c1: s1, turn 2", "c1: s1"])
+        self.assertEqual(self.log(), ["c1: s1, round 2", "c1: s1, round 1"])   # al25 R2
 
     def test_budget(self):
         w, v, res = self.why({"commands": [["false"]]}, cost=lambda n, k: res_grant[0] - 0.5)
@@ -434,7 +434,7 @@ class StopTest(Checks):
         self.assertLess(time.monotonic() - t0, 20)
         self.assertEqual((v["proof"], v["why"], w["commit"]), ("unverified", "stopped", "ok"), w)
         self.assertEqual(v["commands"][0]["cut"], "stopped")
-        self.assertEqual(self.log(), ["c1: s1"])
+        self.assertEqual(self.log(), ["c1: s1, round 1"])   # al25 R2
         self.assertEqual(_sleepers(tag), [])
         self.assertEqual(res.rc, 1)
 
@@ -636,7 +636,7 @@ class GateLinkTest(Checks):
         self.assertEqual([p for p in opened if p.startswith(out)], [])
         self.assertEqual((w["commit"], v["why"]), ("refused:kind", "check-wrote:kind"), w)
         self.assertIn(".claude", w["refused"])
-        self.assertEqual(self.log(), ["c1: s1"])
+        self.assertEqual(self.log(), ["c1: s1, round 1"])   # al25 R2
 
     def test_the_screen_reads_a_real_list_and_refuses_a_linked_one(self):
         tree = os.path.join(self.root, "t")
