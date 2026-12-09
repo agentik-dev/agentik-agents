@@ -538,7 +538,7 @@ def fanout_resume(args, roots, lane, parts, stdin, stdout, err, child, dry, yes,
         return 0
     job = _jobs.from_obj(new)
     return _run_job(job, roots, lane, parts, stdin, stdout, err, child, dry, yes, as_json, detach,
-                    resumed=info)
+                    resumed=info, words=args)
 
 
 def _resume_lines(info):
@@ -582,11 +582,16 @@ def _run_job(job, roots, lane, parts, stdin, stdout, err, child, dry, yes, as_js
         # al26 R7 (n214): under --json the verb never asks; the refusal is its one object
         # the caller's words where they join to at most 200 bytes, else JOB (a long prompt)
         # review 1 note 7: `--detach` kept where the caller gave it; a job on stdin is JOB
-        said = " ".join("JOB" if a == "-" else shlex.quote(a) for a in words or ())
+        # review 2 B2: a resume's line is the caller's own resume words, over 200 bytes its id
+        # and OPTIONS
+        said = " ".join("JOB" if a == "-" and not resumed else shlex.quote(a)
+                        for a in words or ())
+        short = said and len(said.encode("utf-8")) <= 200
         tail = " --detach --json" if detach else " --json"
-        seen = (("agentik agents fanout resume %s --dry-run" % shlex.quote(resumed["from"]))
+        seen = (("agentik agents fanout resume %s --dry-run" % (
+                    said if short else shlex.quote(resumed["from"]) + " OPTIONS"))
                 if resumed else "agentik agents fanout plan %s" % (
-                    said if said and len(said.encode("utf-8")) <= 200 else "JOB")) + tail
+                    said if short else "JOB")) + tail
         text = messages.say("yes.need.json", plan=seen)
         fanout_error(stdout, "yes.need", text=text,
                      fix="add --yes to run the job; %s shows what it would run" % seen)

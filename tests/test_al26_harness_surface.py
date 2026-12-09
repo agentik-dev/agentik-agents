@@ -94,6 +94,37 @@ class YesTest(World):
         self.assertIn("--yes", obj["fix"])
         self.assertIn("agentik agents fanout resume c1 --dry-run --json", obj["fix"])
 
+    def test_a_resumes_fix_names_the_callers_own_plan(self):
+        """Review 2 B2: the line a resume's `fix` names, run as written, prints the plan the
+        caller's own `--dry-run --json` prints: `--budget-usd`, `--only`, `--prompt-file` kept."""
+        import shlex
+
+        def fake(roots, word, alive=None, budget_usd=None, only=None, prompt=None):
+            job = dict(READER, id="c1-r2", budget_usd=budget_usd or 1.0)
+            if only:
+                job["shards"] = [{"label": only, "type": "explore", "prompt": prompt}]
+            return job, {"from": "c1", "first": "c1", "base": "a" * 40,
+                         "budget_usd": job["budget_usd"], "spent_usd": 0.0, "kept": [],
+                         "notes": []}
+        prompt = os.path.join(self.home, "p q.txt")
+        with open(prompt, "w") as fh:
+            fh.write("go on\n")
+        with mock.patch.object(RESUME, "plan", side_effect=fake), \
+                mock.patch.object(CLI.time, "time", return_value=1.8e9):
+            for opts in (["--budget-usd", "3"], ["--only", "a", "--prompt-file", prompt]):
+                rc, out, err = self.fan("resume", "c1", *opts, "--json")
+                obj = json.loads(out)
+                self.assertEqual((rc, obj["code"]), (2, "yes.need"), opts)
+                seen = obj["fix"].split("; ", 1)[1].rsplit(" shows ", 1)[0]
+                self.assertIn(seen, obj["text"])
+                argv = shlex.split(seen)
+                self.assertEqual(argv[:4], ["agentik", "agents", "fanout", "resume"], seen)
+                named = self.fan(*argv[3:])
+                own = self.fan("resume", "c1", *opts, "--dry-run", "--json")
+                self.assertEqual(named, own, seen)
+                self.assertEqual(json.loads(own[1])["plan"]["budget_usd"],
+                                 3.0 if "3" in opts else 1.0)
+
     def test_the_fix_keeps_detach_and_names_a_job_on_stdin_job(self):
         """Review 1 note 7: the plan named is the one the caller's run would meet."""
         path = self.file(READER)
