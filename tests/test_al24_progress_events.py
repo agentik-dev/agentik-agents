@@ -288,7 +288,7 @@ class Lane(Stream):
                     roots=self.roots, lane=self.lane,
                     claude=al1.mod("argv").find_claude(self.bin), dirs=[self.work],
                     timeout_sec=timeout, key=self.key, tick=tick, stop=stop, turn=turn,
-                    wrap=lambda argv, **kw: [sys.executable, "-I", fake, mode] + list(args))
+                    wrap=lambda argv, **kw: [sys.executable, "-I", fake, mode] + [str(a) for a in args])
             except BaseException as e:   # noqa: BLE001 -- raised again in the test's thread
                 box["e"] = e
         t0 = time.monotonic()
@@ -376,6 +376,24 @@ class PlantedTest(Lane):
         self.assertIsNone(PROG.open_for(folder))
         with open(outside, "rb") as fh:
             self.assertEqual(fh.read(), b"USER FILE\n")
+
+
+class ReadLoopTest(Lane):
+    """B3: after stdout's end the loop wakes until the process exits; B2: `tick` is on time."""
+
+    def test_a_child_that_closes_stdout_and_lives_on_is_a_timeout(self):
+        r = self.go("closeout", 20, timeout=3, deadline=30)
+        self.assertEqual((r.state, r.reason), ("timeout", "timeout:3"))
+        self.assertLess(self.took, 6)
+
+    def test_a_stop_after_stdout_ends_ends_the_group_and_the_tick_goes_on(self):
+        times = []
+        stop = threading.Event()
+        threading.Timer(0.5, stop.set).start()
+        self.go("closeout", 20, timeout=3, stop=stop, deadline=30,
+                tick=lambda: times.append(time.monotonic()) or 0.0)
+        self.assertLess(self.took, 1.6)
+        self.assertGreaterEqual(len(times), 2, "the tick is called while the child lives")
 
 
 class EnvTest(Stream):

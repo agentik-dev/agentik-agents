@@ -448,17 +448,27 @@ def _read_turn(child, prompt, secret, timeout_sec, fd, *, tree=None, tick=None,
     needle = secret.encode() if secret else None
     box = {"lines": 0, "bad": 0, "dropped": 0, "turns": 0, "last": None, "ids": set(),
            "envelope": None, "result": "", "leak": False, "timed_out": False, "seen": False}
-    size, carry, part, ended = 0, b"", b"", False
+    size, carry, part, ended, eof = 0, b"", b"", False, False
     deadline = time.monotonic() + timeout_sec
     last_tick = time.monotonic()
     try:
         while True:
-            try:
-                item = q.get(timeout=WAKE_SEC)
-            except queue.Empty:
-                item = False
+            if eof:
+                # review 1 B3: stdout ended, the process may live on; the loop wakes as before
+                # (the deadline, the stop, `tick`) until it exits, with no second timeout
+                try:
+                    child.wait(WAKE_SEC)
+                    break
+                except subprocess.TimeoutExpired:
+                    item = False
+            else:
+                try:
+                    item = q.get(timeout=WAKE_SEC)
+                except queue.Empty:
+                    item = False
             if item is None:
-                break
+                eof = True
+                continue
             if item and not box["leak"]:
                 data, whole = item
                 if data.strip():
