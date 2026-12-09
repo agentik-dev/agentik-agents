@@ -207,14 +207,21 @@ def check_plan(job, lane, roots):
     # before anything is reserved: each variable (`check.env`), each command (`check.command`),
     # and a command whose argv and variables alone pass the system's limit
     extra = _check.pairs(c.get("env") or {})
-    env_bytes = sum(len(os.fsencode(k)) + len(os.fsencode(v)) + 2 * (1 + 8) for k, v in extra)
+    from apilane import probe as _probe
+    py = _probe._launch_python()
     shards = []
-    for s in job.shards:
+    for n, s in enumerate(job.shards, 1):
         cmds = _job.shard_check(job, s)
         got = []
+        # review 2 note 2: counted as the run counts it, by the one function, with the shard's
+        # own check folder and the wall's words held back
+        check_dir = os.path.join(os.path.realpath(os.path.join(
+            roots.state, "runs", "%s-%02d" % (job.id, n))), _check.CHECK)
+        words = [x for pair in _check.variables(check_dir, entries, extra) for x in pair]
         for a in cmds or ():
-            argv = _check.resolve(list(a), entries, roots.home)[0]
-            size = env_bytes + sum(len(os.fsencode(w)) + 1 + 8 for w in argv)
+            argv, folder = _check.resolve(list(a), entries, roots.home)
+            size = _check.exec_bytes(argv, words=words, python=py, entries=entries,
+                                     reads=list(getattr(job, "dirs", ()) or ()) + [folder])
             if size > _check.ARG_ROOM:
                 raise _check.CheckError(
                     "check.command", command=_check._shown(list(a))[:200],
@@ -840,6 +847,12 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
                         rec = failed("error:%s" % type(e).__name__)
                     if not isinstance(rec, dict) or not rec.get("commit"):
                         rec = failed("error:record")
+                    if not slot.cmds and rec.get("commit") == "refused:git" and (
+                            _write.gone_line(rec.get("error")) or _verify._gone(slot.w)):
+                        # R10, review 2 B2: a worktree or branch gone or moved under the helper
+                        rec.update(state="failed", verify={
+                            "proof": "unverified", "why": "state:failed", "rounds": 0,
+                            "commands": []})
                     # al21b R7: every writing shard's record says what was proven
                     rec.setdefault("verify", _verify.no_check() if not slot.cmds else {
                         "proof": "unverified", "why": "state:failed", "rounds": 0,

@@ -343,7 +343,7 @@ def _raised_usd(job):
 
 def _foreground(job, roots, lane, parts, stdout, err, as_json):
     # bound here, before any closure reads them: `ensure_probe` asks `_fanout` (al20 review 1 B1)
-    from apilane import fanout as _fanout, messages, report, runs
+    from apilane import fanout as _fanout, messages, report, runs, write as _write
     session = session_id()
     held = {}
     claude = parts.find_claude()
@@ -363,7 +363,7 @@ def _foreground(job, roots, lane, parts, stdout, err, as_json):
                 "schema": runs.START_SCHEMA, "id": job.id, "pid": pid,
                 "pid_started": parts.started(pid), "session": session if session else "none",
                 "tag": getattr(job, "tag", None), "budget_usd": _raised_usd(job), "at": _stamp(),
-                "cwd": runs.cwd_for(repo, dirs),
+                "cwd": runs.cwd_for(repo, dirs), "writing": _write.writing(job),
                 **({"warn": fields["warn"]} if fields.get("warn") else {})})
             for w in fields.get("late") or []:     # review 1 F3: the day's warning at the reserve
                 err(messages.say(w["code"], **{k: v for k, v in w.items() if k != "code"}))

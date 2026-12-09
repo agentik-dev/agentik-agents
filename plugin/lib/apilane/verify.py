@@ -133,9 +133,12 @@ def _cost(raw, grant):
 
 
 def _refusal_rec(e, argv):
+    """A refusal's record; one with no command's number names no argv (review 2 note 3)."""
     from apilane import check as _check
-    return {"argv": list(argv), "exit": None, "seconds": 0.0, "cut": None, "tail": None,
-            "log": None, "refused": _check.refusal_text(e)}
+    rec = {"argv": list(argv)} if argv is not None else {}
+    rec.update({"exit": None, "seconds": 0.0, "cut": None, "tail": None, "log": None,
+                "refused": _check.refusal_text(e)})
+    return rec
 
 
 def _gone(w):
@@ -191,12 +194,16 @@ def _steps(ctx, slot, state, box):
     raw, error = slot.turn if slot.turn is not None else (None, None)
     spent, est = _cost(raw, slot.grant) if slot.turn is not None else (float(slot.grant), True)
     end = {"state": state, "raw": raw, "turns": 1, "made": 0, "last": [], "fails": 0,
-           "keep": None}
+           "keep": None, "head": None}
     box["end"] = end
 
     def settle(st, label=None):
+        # review 2 B2: each commit is made onto the lane's last one, the first onto `from_sha`
         rec = ctx.settle(w, state=st, label=label or slot.shard.label, run=slot.run, key=ctx.key,
-                         home=ctx.roots.home, kind=slot.shard.type, lock=ctx.lock, split=True)
+                         home=ctx.roots.home, kind=slot.shard.type, lock=ctx.lock, split=True,
+                         expect=end["head"])
+        if rec.get("commit") == "ok":
+            end["head"] = rec.get("head")
         if rec.get("commit") != "ok" and rec.get("commit") != "refused:git":
             got = _write.head(tree)
             if got:
@@ -206,9 +213,13 @@ def _steps(ctx, slot, state, box):
 
     def done(rec, why, final=None):
         st = final or end["state"]
+        gone = False
         if rec.get("commit") == "refused:git":
-            if _gone(w):            # R10: the worktree or branch went away
-                st, why = "failed", why or "state:failed"
+            if _gone(w) or _write.gone_line(rec.get("error")):
+                # R10, review 2 B2: the worktree or branch went away or moved; the lane's last
+                # commit is the record's head, and nothing is made where the branch was
+                st, why, gone = "failed", why or "state:failed", True
+                rec["head"] = end["head"] or w.get("from_sha")
             else:                   # B5: git's lock held past the retry; the turn's state stands
                 why = "stopped" if ctx.stop.is_set() else "git"
                 got = _write.head(tree)
@@ -216,7 +227,11 @@ def _steps(ctx, slot, state, box):
                     rec["head"] = got
         rec["state"] = st
         try:
-            paths = _write.branch_paths(tree, w.get("from_sha"))
+            if gone:        # what the lane committed, or the last listing where it made none
+                paths = _write.branch_paths(tree, w.get("from_sha"), end["head"]) \
+                    if end["head"] else None
+            else:
+                paths = _write.branch_paths(tree, w.get("from_sha"))
         except Exception:   # noqa: BLE001 -- the last listing stands
             paths = None
         if paths is not None:
@@ -394,8 +409,8 @@ def _check_once(ctx, slot, commands, tree, run_dir, round_no):
         n = e.fields.get("number")
         if isinstance(n, int) and 0 < n <= len(commands):
             argv = commands[n - 1]
-        else:       # raised before any command was named: the whole list was refused
-            argv = commands[0] if len(commands) == 1 else []
+        else:       # raised before any command was named: no argv (review 2 note 3)
+            argv = None
         return list(getattr(e, "records", None) or []) + [_refusal_rec(e, argv)], e.code
 
 

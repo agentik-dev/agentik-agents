@@ -36,6 +36,9 @@ GLOB = frozenset("*?[")
 TIMEOUT_SEC = 120
 LOCK_RETRY_SEC = 30      # al21b R10: a writing git call waits this long on git's held lock
 LOCK_WORDS = (b"index.lock", b".lock': File exists", b"Unable to create", b"cannot lock ref")
+# `update-ref <ref> <new> <old>` refused since the ref is gone or moved, said with the lock's words
+MOVED_WORDS = (b"but expected", b"unable to resolve reference", b"reference is missing")
+GONE = "is gone or moved"   # al21b review 2 B2: the refusal's words, read by `gone_line`
 LIST_CAP = 64 * 1024     # a list's bytes read, at most, as the session plugin reads one
 
 
@@ -351,16 +354,18 @@ def _gitpart(rel):
     return any(x.lower() == ".git" for x in _parts(rel))
 
 
-def nested(tree, changed, ignored):
+def nested(tree, changed, ignored, strict=False):
     """R10 b: each listed path with a `.git` part in any case, each listed folder, and each
-    `.git` found under a listed folder by `lstat`, never through a link."""
+    `.git` found under a listed folder by `lstat`, never through a link. `strict`, a shard with
+    a check, also walks no folder under a part that is a link (al21b review 1 B4)."""
     bad = []
     for rel in changed + ignored:
         name = rel.rstrip("/")
         p = os.path.join(tree, name)
         if _gitpart(rel) or rel.endswith("/"):
             bad.append(name)
-        if _real_parts(tree, name) and os.path.isdir(p) and not os.path.islink(p):
+        if (not strict or _real_parts(tree, name)) and os.path.isdir(p) \
+                and not os.path.islink(p):
             bad.append(name)
             bad += [r for r in _walk(tree, name) if _gitpart(r)]
     return sorted(set(bad))
@@ -485,8 +490,9 @@ def user_lines(home):
 
 
 def _real_parts(tree, rel):
-    """True where every part of `rel` but the last is a real folder under `tree` by `lstat`,
-    with no link on the way (al21b review 1 B4): a path is never opened through a link."""
+    """True where no part of `rel` but the last is, by `lstat`, anything but a real folder under
+    `tree` (al21b review 1 B4): a path is never opened through a link. A part that is missing is
+    a deletion and passes (review 2 B1); only a part that exists and is no real folder fails."""
     parts = [x for x in rel.rstrip("/").split("/") if x]
     at = tree
     for part in parts[:-1]:
@@ -494,6 +500,8 @@ def _real_parts(tree, rel):
         try:
             if not stat.S_ISDIR(os.lstat(at).st_mode):
                 return False
+        except FileNotFoundError:
+            return True
         except OSError:
             return False
     return True
@@ -551,8 +559,8 @@ def gated(tree, repo, home, changed, mine=None):
     the repo's list matches `rel`, a folder's list the path from that folder, and the user's
     list the absolute path. Written here; nothing is imported from another plugin."""
     fold = _folds(tree)
-    if mine is None:
-        mine = own_gates(tree)[0]
+    if mine is None:    # the pin's read (review 2 note 1); a shard with a check hands `mine`
+        mine = _gate_lines(os.path.join(tree, ".claude", "edit-gates"), follow=False)
     above = gate_lists(repo, home)
     user = user_lines(home)
     bad = []
@@ -598,14 +606,16 @@ def odd(tree, skip=None):
     return strange, gits
 
 
-def kinds(tree, changed, key):
+def kinds(tree, changed, key, strict=False):
     """R11 d: (kind, leak): each changed path not a regular file nor a deletion; each regular
-    file holding the key's value or an age key's prefix, opened without following a link."""
+    file holding the key's value or an age key's prefix, opened without following a link.
+    `strict`, a shard with a check, also refuses a path under a part that is a link or another
+    kind (al21b review 1 B4)."""
     kind, leak = [], []
     needles = [KEY_PREFIX] + ([key.encode()] if key else [])
     for rel in changed:
         p = os.path.join(tree, rel)
-        if not _real_parts(tree, rel):  # B4: a folder on the way became a link or another kind
+        if strict and not _real_parts(tree, rel):  # B4: a folder on the way became a link or another kind
             kind.append(rel)
             continue
         try:
@@ -667,27 +677,81 @@ def _locked_git(tree, *args):
     while True:
         rc, out, err = git(tree, *args)
         said = err if isinstance(err, bytes) else (err or "").encode("utf-8", "replace")
-        if rc == 0 or not any(w in said for w in LOCK_WORDS) or time.monotonic() >= end:
+        if rc == 0 or not any(w in said for w in LOCK_WORDS) or time.monotonic() >= end \
+                or any(w in said for w in MOVED_WORDS):
             return rc, out, err
         time.sleep(0.5)
 
 
-def commit_paths(tree, paths, message):
-    """`G add -- <paths>`, then `G commit`: (ok, git's first stderr line)."""
+def _ref_at(tree, ref):
+    rc, out, _e = git(tree, "rev-parse", "--verify", "--quiet", ref + "^{commit}")
+    return out.decode("utf-8", "replace").strip() if rc == 0 and out.strip() else None
+
+
+def gone_line(text):
+    """True where a commit's refusal says the branch is gone or moved (al21b review 2 B2)."""
+    return isinstance(text, str) and GONE in text
+
+
+def _expected(tree, branch, expect):
+    """(ref, expect, None) where the worktree's `HEAD` names `refs/heads/<branch>` and that ref
+    is at `expect`, else (ref, expect, the line that says the branch is gone or moved). With no
+    `branch` (an injected step), the one `HEAD` names; with no `expect`, where its ref is now."""
+    rc, out, _e = git(tree, "symbolic-ref", "-q", "HEAD")
+    named = out.decode("utf-8", "replace").strip() if rc == 0 else ""
+    if branch is None:
+        if not named.startswith("refs/heads/"):
+            return None, expect, "the worktree's branch %s: HEAD names no branch" % GONE
+        branch = named[len("refs/heads/"):]
+    ref = "refs/heads/" + branch
+    at = _ref_at(tree, ref)
+    expect = expect or at
+    if at is None:
+        return ref, expect, "branch %s %s: %s is missing; the lane's last head is %s" % (
+            branch, GONE, ref, (expect or "none")[:12])
+    if at != expect:
+        return ref, expect, "branch %s %s: it is at %s; the lane's last head is %s" % (
+            branch, GONE, at[:12], expect[:12])
+    if named != ref:
+        return ref, expect, "branch %s %s: the worktree's HEAD names %s" % (
+            branch, GONE, named or "no branch")
+    return ref, expect, None
+
+
+def commit_paths(tree, paths, message, branch=None, expect=None):
+    """`G add -- <paths>`, then the commit made onto the head the lane last saw and nowhere else
+    (al21b review 2 B2): the index's tree written, a commit of it made with `expect` its one
+    parent, and the branch's ref moved from `expect` to it by one compare-and-swap
+    (`update-ref <ref> <new> <expect>`), so a branch gone or moved under a helper is refused and
+    never made again as a root commit. (ok, git's first stderr line or the line that says the
+    branch is gone or moved). The message is the two paragraphs `git commit -m -m` would write."""
+    ref, expect, line = _expected(tree, branch, expect)
+    if line:
+        return False, line
     rc, _o, err = _locked_git(tree, "add", "--", *paths)
     if rc != 0:
         return False, _first(err) or "git add exit %d" % rc
-    rc, _o, err = _locked_git(tree, "commit", "-q", "-m", message[0], "-m", message[1])
+    rc, out, err = _locked_git(tree, "write-tree")
     if rc != 0:
-        return False, _first(err) or "git commit exit %d" % rc
+        return False, _first(err) or "git write-tree exit %d" % rc
+    rc, new, err = git(tree, "commit-tree", out.decode().strip(), "-p", expect,
+                       "-m", message[0].rstrip(), "-m", message[1].rstrip())
+    if rc != 0:
+        return False, _first(err) or "git commit-tree exit %d" % rc
+    rc, _o, err = _locked_git(tree, "update-ref", "-m", "commit: " + message[0].rstrip(), ref,
+                              new.decode().strip(), expect)
+    if rc != 0:
+        return False, _expected(tree, branch, expect)[2] or _first(err) \
+            or "git update-ref exit %d" % rc
     return True, None
 
 
-def branch_paths(tree, base):
-    """The branch's whole change from `base`, worktree-relative; None where git cannot say."""
+def branch_paths(tree, base, to="HEAD"):
+    """The branch's whole change from `base` to `to`, worktree-relative; None where git cannot
+    say."""
     if not base:
         return None
-    rc, out, _e = git(tree, "diff", "--name-only", "-z", "--no-renames", base, "HEAD")
+    rc, out, _e = git(tree, "diff", "--name-only", "-z", "--no-renames", base, to)
     if rc != 0:
         return None
     return sorted(os.fsdecode(p) for p in out.split(b"\0") if p)
@@ -722,20 +786,23 @@ def ignored_gits(tree, ignored):
 
 
 def settle(w, *, state, label, run, key=None, home=None, commit_step=None, kind="implement",
-           lock=None, split=False):
+           lock=None, split=False, expect=None):
     """After the shard (R10, R11): the record R12 names. A refused run commits nothing and
     leaves the worktree as it is; the shard's `state` stands but for `empty` and `leak`. A
     changed or ignored path holding a control character is `refused:kind`, and every path the
     record names is `shown`. `kind`, the shard's type, is named in the commit's body (al19 M3).
     `lock`, the job's one, is held over the add and the commit (al20 R5). `split` is al21b's
     ruling 5: the changed paths are judged as ever, and what is ignored is walked for a `.git`
-    alone; anything else ignored is listed, never committed and never a refusal."""
+    alone; anything else ignored is listed, never committed and never a refusal. `expect`, the
+    lane's last commit on the branch (the shard's `from_sha` where None), is the one head the
+    commit is made onto (review 2 B2)."""
     return _shown_rec(_settle(w, state=state, label=label, run=run, key=key, home=home,
-                              commit_step=commit_step, shard_type=kind, lock=lock, split=split))
+                              commit_step=commit_step, shard_type=kind, lock=lock, split=split,
+                              expect=expect))
 
 
 def _settle(w, *, state, label, run, key, home, commit_step, shard_type="implement", lock=None,
-            split=False):
+            split=False, expect=None):
     rec = dict(w, head=w.get("from_sha"), paths=[], ignored=[], commit="none", refused=[],
                state=state)
     tree = w["worktree"]
@@ -754,22 +821,26 @@ def _settle(w, *, state, label, run, key, home, commit_step, shard_type="impleme
         return rec
     if split:
         strange, gits = odd(tree, skip={r.rstrip("/") for r in ignored})
-        bad = sorted(set(nested(tree, changed, []) + gits + ignored_gits(tree, ignored)))
+        bad = sorted(set(nested(tree, changed, [], strict=True) + gits
+                         + ignored_gits(tree, ignored)))
     else:
         strange, gits = odd(tree)
         bad = sorted(set(nested(tree, changed, ignored) + gits))
     if bad:
         rec.update(commit="refused:nested", refused=bad)
         return rec
-    mine, bad = own_gates(tree)
-    if bad:         # al21b review 1 B4: refused as a link a helper made is refused
-        rec.update(commit="refused:kind", refused=bad)
-        return rec
+    if split:       # al21b review 1 B4: a linked list is refused as a link a helper made is
+        mine, bad = own_gates(tree)
+        if bad:
+            rec.update(commit="refused:kind", refused=bad)
+            return rec
+    else:           # review 2 note 1: a job with no check reads the list as the pin did
+        mine = _gate_lines(os.path.join(tree, ".claude", "edit-gates"), follow=False)
     bad = gated(tree, w["repo"], home, changed, mine=mine)
     if bad:
         rec.update(commit="refused:gated", refused=bad)
         return rec
-    kind, leak = kinds(tree, changed, key)
+    kind, leak = kinds(tree, changed, key, strict=split)
     kind = sorted(set(kind + strange))
     if kind:
         rec.update(commit="refused:kind", refused=kind)
@@ -783,10 +854,15 @@ def _settle(w, *, state, label, run, key, home, commit_step, shard_type="impleme
         return rec
     message = ("%s: %s" % (w["branch"], label),
                "api lane %s, run %s, state %s" % (shard_type, run, state))
+    expect = expect or w.get("from_sha")
+    step = commit_step or (lambda t, p, m: commit_paths(t, p, m, branch=w.get("branch"),
+                                                        expect=expect))
     with _held(lock):
-        ok, err = (commit_step or commit_paths)(tree, sorted(changed), message)
+        ok, err = step(tree, sorted(changed), message)
     if not ok:
         rec.update(commit="refused:git", error=err)
+        if expect:
+            rec["head"] = expect
         return rec
     rec["head"] = head(tree)
     got = committed(tree)

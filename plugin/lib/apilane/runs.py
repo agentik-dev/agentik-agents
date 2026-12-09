@@ -747,7 +747,9 @@ def stop(roots, word, *, session, alive=None, kill=os.kill, killpg=os.killpg, wa
                 pass
         if wait_sec is None:
             from apilane import write as _write
-            wait_sec = STOP_SEC + (_write.LOCK_RETRY_SEC if _write_shards(roots, run) else 0)
+            # review 2 note 4: judged by the job's own record, `start.json`, which a stop always
+            # reads; one that does not say `writing` false gets the longer wait
+            wait_sec = STOP_SEC + (0 if start.get("writing") is False else _write.LOCK_RETRY_SEC)
         t0 = clock()
         out = wait(roots, fid, session=session, timeout=wait_sec, alive=alive, clock=clock,
                    sleep=sleep)

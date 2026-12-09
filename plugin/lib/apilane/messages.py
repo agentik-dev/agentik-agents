@@ -413,7 +413,8 @@ def proof_text(w):
     if bad:
         how = ("refused" if bad.get("refused") else "cut %s" % bad["cut"] if bad.get("cut")
                else "exit %s" % bad.get("exit"))
-        out += " %s %s" % (argv_text(bad.get("argv") or []), how)
+        # review 2 note 3: a refusal with no command's number names no argv
+        out += " %s %s" % (argv_text(bad["argv"]), how) if bad.get("argv") else " " + how
     return out
 
 

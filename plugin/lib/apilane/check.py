@@ -111,6 +111,28 @@ def _arg_max():
 
 
 ARG_ROOM = _arg_max() - 4096
+# The wall's words, which only the run can build (they name the worktree it has not made yet): the
+# plan holds back this much and four times each read folder's bytes (review 2 note 2).
+WALL_ROOM = 8192
+
+
+def exec_bytes(argv, *, words, python, entries, wall=None, reads=()):
+    """The bytes `exec` gets for one command, counted one way at the plan and at the run (al21b
+    review 2 note 2): the lane's own variable (`PATH`), `nice` and its words, the wall's words,
+    the interpreter, `BODY`, the variables' `words` and the argv, a pointer and a NUL a word.
+    `wall` is the wrapped list the run builds; at the plan, with none, `WALL_ROOM` and each of
+    `reads` four times stand for the wall's words."""
+    env = {"PATH": ":".join(entries) or "/usr/bin:/bin"}
+    size = sum(len(os.fsencode(k)) + len(os.fsencode(v)) + 2 + 8 for k, v in env.items())
+    if wall is None:
+        wall = inner_argv(argv, words, python)
+        size += WALL_ROOM + sum(4 * (len(os.fsencode(d)) + 16) for d in reads)
+    return size + sum(len(os.fsencode(w)) + 1 + 8 for w in [NICE, "-n", NICENESS] + list(wall))
+
+
+def inner_argv(argv, words, python):
+    """What the wall runs: the interpreter, `BODY`, the variables' count and words, the argv."""
+    return [python, "-I", "-S", "-B", "-c", BODY, str(len(words) // 2)] + list(words) + list(argv)
 
 
 def _encoded(word):
@@ -687,11 +709,10 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
     for name, value in variables(check_dir, entries, extra):
         words += [name, value]
     py = python or probe._launch_python()
-    popen_env = {"PATH": ":".join(entries) or "/usr/bin:/bin"}
-    env_bytes = sum(len(os.fsencode(k)) + len(os.fsencode(v)) + 2 + 8 for k, v in popen_env.items())
+    popen_env = {"PATH": ":".join(entries) or "/usr/bin:/bin"}     # as `exec_bytes` counts it
 
     def build(argv, folder, n):
-        inner = [py, "-I", "-S", "-B", "-c", BODY, str(len(words) // 2)] + words + argv
+        inner = inner_argv(argv, words, py)
         rd = list(reads) + ([folder] if folder not in reads else [])
         try:
             cmd = [NICE, "-n", NICENESS] + list(wrap(inner, read=rd, write=[worktree, check_dir],
@@ -701,7 +722,7 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
             raise CheckError("check.folder", path=worktree, command=n,
                              why="the wall cannot be built: %s" % e)
         # the argv `exec` gets, held under the kernel's bound before anything runs (B3)
-        size = env_bytes + sum(len(os.fsencode(w)) + 1 + 8 for w in cmd)
+        size = exec_bytes(argv, words=words, python=py, entries=entries, wall=cmd[3:])
         if size > ARG_ROOM:
             raise CheckError("check.command", command=_shown(argv)[:200],
                              why="%d bytes of argv and variables, past the system's limit of %d"
