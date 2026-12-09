@@ -808,6 +808,10 @@ class KillTest(Resume):
         self.assertIn("NO-CHECK-SAID", p.split("The last check failed")[1])
         self.assertNotIn("tail", self.run_json("c1-02").get("checkpoint") or {})
 
+    def test_a_cut_turns_round_is_no_round_made(self):
+        new, _i = self.killed()
+        self.assertIn("after 1 round already made", new["shards"][0]["prompt"])
+
 
 class TellTest(Resume):
     """Ruling 11: `next` names the resume where a helper is not kept; `--help` names the verb."""

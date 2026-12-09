@@ -280,7 +280,9 @@ def plan(roots, fid, *, alive, budget_usd=None, only=None, prompt=None):
         cut = _cut(os.path.join(trees, names[i]), rec)
         v = w.get("verify") if isinstance(w.get("verify"), dict) else {}
         cp = rec.get("checkpoint") if isinstance(rec.get("checkpoint"), dict) else {}
-        rounds = _int(v.get("rounds")) or _int(cp.get("round"))
+        # review 1 B4: a cut turn's round (or one cut before its commit) is no round made
+        rounds = _int(v.get("rounds")) or max(_int(cp.get("round")) - (
+            1 if cp.get("phase") in ("turn", "screen") else 0), 0)
         bad = failed_check(roots, evs, run_id, v)
         text = (prompt if prompt is not None else s.prompt) + section(
             old.id, repo, since, tip, cut, rounds, bad)
