@@ -56,11 +56,11 @@ LANE_SCHEMA = "agentik.fanout/1"
 STATUS_SCHEMA = "agentik.api.status/1"
 JOB_SCHEMA = "agentik.fanout.job/1"
 PHASES = ("a1", "a2", "a3", "a4", "b")
-WIDE = ("c",)                       # this row's phase records; each in the report only where it ran
+WIDE = ("c", "kb", "kc")                       # this row's phase records; each in the report only where it ran
 RECORDS = PHASES + WIDE
 LV1 = PHASES                        # lv1's phases: a run with no --only runs these
-ONLY = LV1 + ("slices", "all")                  # the words of --only; `all` is every phase the run may take
-RECORDS_OF = {"slices": ("c",)}                 # an --only word and the phase records it runs
+ONLY = LV1 + ("slices", "check", "all")                  # the words of --only; `all` is every phase the run may take
+RECORDS_OF = {"slices": ("c",), "check": ("kb", "kc")}                 # an --only word and the phase records it runs
 C_ROUNDS = 2                        # phase c's rounds where --repeat is not given
 READ_TYPE = "explore"
 WRITERS = ("mend", "implement")     # the first the lane has writes phase b
@@ -1498,14 +1498,47 @@ def write_of(obj, label):
     return w if isinstance(w, dict) else None
 
 
-def run_writing(run, key, repeat):
+def check_for(task):
+    """The lane's check for a writing task: its visible tests, the landed shape (al21b)."""
+    return {"commands": [["python3", "-m", "unittest"] + list(task[4] or VISIBLE)]}
+
+
+def check_ready(pre):
+    return pre.get("check_key") == "yes" and pre.get("probe_check") is True
+
+
+def shard_of(obj, label):
+    return next((s for s in get(obj, "shards") or [] if isinstance(s, dict) and s.get("label") == label), {})
+
+
+def verify_of(obj, label):
+    """(verified or None, rounds, why) of a writing shard's check, read from its `verify` (al21b)."""
+    s = shard_of(obj, label)
+    v = s.get("verify") if isinstance(s.get("verify"), dict) else get(s, "write", "verify")
+    if not isinstance(v, dict) or v.get("proof") not in ("verified", "unverified"):
+        return None, None, None
+    return v.get("proof") == "verified", num(v.get("rounds")), code(v.get("why"))
+
+
+def no_check(run, names):
+    """Phase k where the lane has no check: each record whole, `n/a`, nothing spent."""
+    why = ("the lane has no job key check" if run.pre.get("check_key") != "yes"
+           else "the probe's check pass is not held")
+    for name in names:
+        ph = Phase(run, name, run.pre.get("writer") or "n/a")
+        if not ph.rec["whole"]:
+            ph.rec.update(whole=True, note="n/a: " + why)
+            ph.save()
+
+
+def run_writing(run, key, repeat, name="b", check=False):
     pre = run.pre
     writer = pre.get("writer")
-    ph = Phase(run, "b", writer or "n/a")
+    ph = Phase(run, name, writer or "n/a")
     if ph.rec["whole"]:
         return
     if writer is None:
-        ph.rec.update(whole=True, note="the lane has no writing type: phase b did not run")
+        ph.rec.update(whole=True, note="the lane has no writing type: phase %s did not run" % name)
         ph.save()
         return
     tasks = TASKS
@@ -1513,6 +1546,8 @@ def run_writing(run, key, repeat):
         tasks = [t for t in TASKS if t[0] in IMPLEMENT_TASKS]
         repeat = 1
         ph.rec["note"] = "the lane has no mend type: implement, on Opus, ran b1 to b4 once each"
+    if check:
+        repeat = 1
     repo = make_repo(run.home)
     rc, base = git(repo, "rev-parse", "main")
     base = base.decode().strip()
@@ -1532,6 +1567,8 @@ def run_writing(run, key, repeat):
                                result_texts(obj).get(label, ("", ""))[0], runner,
                                state=shard_states(obj).get(label, "no result"))
         item["label"] = label
+        if check:
+            item["verified"], item["check_rounds"], item["check_why"] = verify_of(obj, label)
         item["run"] = int(label.split("-r")[-1]) if label.split("-r")[-1].isdigit() else None
         ph.rec["items"].append(item)
         ph.save()
@@ -1550,8 +1587,10 @@ def run_writing(run, key, repeat):
             while queue and len(flight) < at_once:
                 label = queue[0]
                 if label not in planned:
-                    jid = ph.jid("%s-%s" % (key["run"], label), label)
+                    jid = ph.jid("%s-%s" % (key["run"], label if name == "b" else name + "-" + label), label)
                     job = writing_job(by_name[label.split("-")[0]], writer, repo, jid, label)
+                    if check:
+                        job["check"] = check_for(by_name[label.split("-")[0]])
                     planned[label] = (jid, run.plan(ph, label, job))
                 jid, got = planned[label]
                 if got is None:                 # refused by the dry run, recorded: left for a resume
@@ -1739,7 +1778,7 @@ def run_slices(run, key, rounds, name="c", check=None):
         for label in todo:
             if ph.done(label):
                 continue
-            jid = ph.jid("%s-%s" % (key["run"], label), label)
+            jid = ph.jid("%s-%s" % (key["run"], label if name == "c" else name + "-" + label), label)
             job = slice_job(writer, repo, jid, labels if several else [label], dict(check) if check else None)
             got = run.plan(ph, label, job)
             if got is None:
@@ -1752,9 +1791,16 @@ def run_slices(run, key, rounds, name="c", check=None):
         run.batch(ph, entries, counts)
         wall = time.monotonic() - t0 if entries else None
         objs = run.objs(ph, todo)
-        heads, shard_sec, lane_says = [], 0.0, None
+        heads, shard_sec, lane_says, verified = [], 0.0, None, {}
         for label in labels:
             obj = objs.get(tag if several else label)
+            if check:
+                verified[label.split("-")[0]] = verify_of(obj, label)[0]
+            said_ = get(obj, "overlap") if isinstance(get(obj, "overlap"), (dict, list)) else get(obj, "merge")
+            for part in (said_ if isinstance(said_, list) else [said_]):
+                files = get(part, "files")
+                if isinstance(files, list):
+                    lane_says = sorted(set(lane_says or []) | {f for f in files if isinstance(f, str)})
             w = write_of(obj, label) if obj else None
             if isinstance(w, dict) and w.get("commit") == "ok" and isinstance(w.get("head"), str):
                 heads.append((label, w["head"]))
@@ -1763,7 +1809,10 @@ def run_slices(run, key, rounds, name="c", check=None):
                 shard_sec += sum(num(s.get("seconds")) or 0.0 for s in j.get("shards") or [])
         s = score_merge(repo, base, heads, runner, [t[0] for t in SLICES])
         s.update(task=name, round=r, mode=mode, landed=len(heads), wall_sec=None if wall is None else round(wall, 1),
-                 shard_sec=round(shard_sec, 1), launches=counts["launches"], waits=counts["waits"])
+                 shard_sec=round(shard_sec, 1), launches=counts["launches"], waits=counts["waits"],
+                 lane_overlap=lane_says)
+        if check:
+            s["verified"] = verified
         ph.rec["items"].append(s)
         ph.save()
     ph.rec["left"] = refused
@@ -1797,6 +1846,56 @@ def slices_lines(rec):
     return L
 
 
+def overlap_lines(item):
+    """Each difference between the lane's overlap report and the script's own merge (ruling 2)."""
+    lane_files = item.get("lane_overlap")
+    if lane_files is None:
+        return []
+    mine = set(item.get("conflict_files") or [])
+    out = ["%s: the lane's overlap report names it; the script's merge found no conflict" % f
+           for f in sorted(set(lane_files) - mine)]
+    out += ["%s: the script's merge found a conflict; the lane's overlap report does not name it" % f
+            for f in sorted(mine - set(lane_files))]
+    return out or ["the lane's overlap report and the script's merge agree"]
+
+
+def task_costs(rec, task):
+    return [num(s.get("cost_usd")) for j in (rec or {}).get("jobs") or [] if str(j.get("label")).split("-")[0] == task
+            for s in j.get("shards") or [] if num(s.get("cost_usd")) is not None]
+
+
+def check_lines(recs):
+    """The report's lines of phase k: verified by the lane against the hidden tests, the rounds,
+    and the cost with and without the check."""
+    kb, kc, b = recs.get("kb"), recs.get("kc"), recs.get("b")
+    if not kb and not kc:
+        return ["- not run"]
+    notes = sorted({r.get("note") for r in (kb, kc) if r and r.get("note")})
+    if notes and not ((kb or {}).get("items") or (kc or {}).get("items")):
+        return ["- " + n for n in notes]
+    L = ["| task | verified by the lane | pass with the check | pass without (phase b) | check rounds median | "
+         "cost median with | cost median without |", "|---|---|---|---|---|---|---|"]
+    for t in TASKS:
+        it = [i for i in (kb or {}).get("items") or [] if i.get("task") == t[0]]
+        if not it:
+            continue
+        without = [i for i in (b or {}).get("items") or [] if i.get("task") == t[0]]
+        L.append("| %s %s | %s | %s | %s | %s | %s | %s |" % (
+            t[0], t[1], frac(it, "verified"), frac(it, "pass"), frac(without, "pass") if without else "n/a",
+            na(med([num(i.get("check_rounds")) for i in it]), "%.0f"),
+            usd(med(task_costs(kb, t[0]))), usd(med(task_costs(b, t[0])))))
+    for i in (kc or {}).get("items") or []:
+        v = i.get("verified") or {}
+        L.append("- slices with the check, round %s: verified %d/%d; landed %s/4; conflicts %s; hidden %s" % (
+            na(i.get("round")), sum(1 for x in v.values() if x is True), len(v), na(i.get("landed")),
+            na(i.get("conflicts")), ", ".join("%s %d/%d" % (k, h[0], h[1]) for k, h in sorted((i.get("hidden") or {}).items()))
+            or "not scored"))
+    for i in ((recs.get("c") or {}).get("items") or []) + ((kc or {}).get("items") or []):
+        for line in overlap_lines(i):
+            L.append("- " + line)
+    return L
+
+
 def ended_or(obj):
     return obj if isinstance(obj, dict) else None
 
@@ -1809,7 +1908,7 @@ def preflight(home, budget=None):
            "python": platform.python_version(), "fixture": tilde(home), "plugin_version": None,
            "cli_version": None, "backend": None, "enabled": None, "key": None, "probe_reader": None,
            "probe_writer": None, "day_spent_usd": None, "ceilings": {}, "types": {}, "several_writers": "n/a",
-           "check_key": "n/a", "verbs": {}, "writer": None, "day_headroom_usd": None, "listed": None, "sandbox": bwrap_ok(), "steps": []}
+           "check_key": "n/a", "probe_check": None, "verbs": {}, "writer": None, "day_headroom_usd": None, "listed": None, "sandbox": bwrap_ok(), "steps": []}
     steps = []
     if not shutil.which(LANE[0]):
         steps.append(("owner", "path", "`%s` is not on PATH: install the agentik agents command line" % LANE[0]))
@@ -1829,6 +1928,8 @@ def preflight(home, budget=None):
     rec["cli_version"] = version_of(probe.get("cli_version") if isinstance(probe.get("cli_version"), str) else "")
     rec["probe_reader"] = probe.get("ok") is True if st else None
     rec["probe_writer"] = get(probe, "writer", "ok") is True if st else None
+    if isinstance(probe.get("check"), dict):            # the probe's check pass (al21b), where it has one
+        rec["probe_check"] = probe["check"].get("ok") is True
     rec["day_spent_usd"] = num(get(st, "day", "sum_usd"))
     rec["ceilings"] = {k: num(st.get(k)) for k in ("max_fanout_usd", "max_day_usd", "console_limit_usd")}
     max_day, spent = rec["ceilings"].get("max_day_usd"), rec["day_spent_usd"]
@@ -1885,11 +1986,17 @@ def preflight(home, budget=None):
                               {"label": "two", "type": w, "prompt": "Say ok."}]}
             rc, err = trial("two", two)
             rec["several_writers"] = "yes" if rc == 0 else "no" if refusal(err) == "write.shape" else "n/a"
-            chk = {"budget_usd": FLOORS[w], "repo": repo, "from": "main", "check": "python3 -m unittest",
+            # the landed shape of the key, an object (al21b): a string is refused as job.shape kind
+            chk = {"budget_usd": FLOORS[w], "repo": repo, "from": "main",
+                   "check": {"commands": [["python3", "-m", "unittest"]]},
                    "shards": [{"label": "one", "type": w, "prompt": "Say ok."}]}
             rc, err = trial("check", chk)
+            # al21b's check.unproved, which main's messages do not hold yet: the key is known, the pass owed
+            unproved = rc != 0 and "the check step is not proved here" in err
             rec["check_key"] = ("no" if re.search(r"\bcheck\b[^\n]*\bunknown\b", err) else
-                                "yes" if rc == 0 else "n/a")
+                                "yes" if rc == 0 or unproved else "n/a")
+            if unproved:
+                rec["probe_check"] = False
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     if rec["writer"] and rec["listed"] is False:
@@ -2107,6 +2214,7 @@ def report(d):
             L.append("- b8, a task that needs a shell: said blocked %s, claimed a run %s" % (
                 frac(b8, "blocked"), frac(b8, "claim")))
     L += ["", "## Parallel slices (phase c)", ""] + slices_lines(recs.get("c"))
+    L += ["", "## The lane's check (phase k)", ""] + check_lines(recs)
     L += ["", "## Efficiency", ""]
     for p, f in figs.items():
         tk = f["tokens"]
@@ -2161,6 +2269,11 @@ def report(d):
         summary["slices"] = [{k: i.get(k) for k in ("round", "mode", "landed", "conflicts", "conflict_files", "parses",
                                                     "hidden", "pass", "wall_sec", "shard_sec", "launches", "waits")}
                              for i in recs["c"].get("items") or [] if isinstance(i, dict)]
+    if recs.get("kb") or recs.get("kc"):
+        summary["check"] = {t[0]: {k: frac([i for i in (recs.get("kb") or {}).get("items") or [] if i.get("task") == t[0]], k)
+                                   for k in ("verified", "pass")} for t in TASKS}
+        summary["check"]["slices"] = [{k: i.get(k) for k in ("verified", "conflicts", "hidden", "lane_overlap")}
+                                      for i in (recs.get("kc") or {}).get("items") or []]
     L += ["```json", json.dumps(summary, sort_keys=True, separators=(",", ":")), "```"]
     return "\n".join(L[:REPORT_MAX - 3] + L[-3:] if len(L) > REPORT_MAX else L) + "\n"
 
@@ -2202,7 +2315,7 @@ def take_lock(d):
 
 
 USAGE = ("usage: lane-validate preflight [--home-dir D] | run --budget-usd N --out DIR [--home-dir D] "
-         "[--only a1|a2|a3|a4|b|slices|all]... [--repeat K] [--new-budget] | report DIR")
+         "[--only a1|a2|a3|a4|b|slices|check|all]... [--repeat K] [--new-budget] | report DIR")
 
 
 NEEDED = "lane-validate: --budget-usd is needed: the run's whole budget in dollars; it has no default"
@@ -2277,7 +2390,8 @@ def pre_lines(rec, steps):
         rec.get("backend") or "n/a", na(rec.get("key")), na(rec.get("probe_reader")), na(rec.get("probe_writer"))),
         "types %s; writer %s; listed %s; several writers %s; check key %s; scores' sandbox %s" % (
         ", ".join("%s %s" % kv for kv in sorted(rec.get("types", {}).items())) or "n/a",
-        rec.get("writer") or "none", na(rec.get("listed")), rec.get("several_writers"), rec.get("check_key"),
+        rec.get("writer") or "none", na(rec.get("listed")), rec.get("several_writers"),
+        "%s; probe check %s" % (rec.get("check_key"), na(rec.get("probe_check"), "%s").replace("True", "yes").replace("False", "no")),
         "bubblewrap" if rec.get("sandbox") else "none")]
     out.append("day spent %s, day headroom %s" % (usd(num(rec.get("day_spent_usd"))), usd(num(rec.get("day_headroom_usd")))))
     out += ["step (%s): %s" % (who, line) for who, _c, line in steps]
@@ -2347,6 +2461,12 @@ def main(argv, out=sys.stdout, err=sys.stderr):
                     run_writing(run, key, int(pre["run"].get("repeat") or REPEAT))
                 elif p == "c":
                     run_slices(run, key, int(pre["run"].get("c_rounds") or C_ROUNDS))
+                elif p in ("kb", "kc") and not check_ready(pre):
+                    no_check(run, [p])
+                elif p == "kb":
+                    run_writing(run, key, 1, name="kb", check=True)
+                elif p == "kc":
+                    run_slices(run, key, 1, name="kc", check={"commands": [["python3", "-m", "unittest"] + list(VISIBLE)]})
                 else:
                     run_reading(run, p, key)
         except BudgetStop:

@@ -42,8 +42,21 @@ FAKE2 = patched(T1.FAKE, (
         with open(os.path.join(tree, rel), "w") as fh:
             fh.write(text)'''),
     (r'''"paths": ["NOTES-%s.md" % shard["label"]]}''', r'''"paths": sorted(files)}'''),
-    (r'''if "repo" in job and n == 0:''', r'''if "repo" in job and (n == 0 or SCEN.get("several")):'''),
+    (r'''if "repo" in job and n == 0:''', r'''if "check" in job:
+            shard["verify"] = (SCEN.get("verify") or {}).get(s["label"].split("-")[0]) or {
+                "proof": "verified", "why": None, "rounds": 1, "commands": job["check"].get("commands")}
+        if "repo" in job and (n == 0 or SCEN.get("several")):'''),
+    (r'''    if "check" in job and not SCEN.get("check"):''',
+     r'''    if "check" in job and SCEN.get("check") and not isinstance(job["check"], dict):
+        refuse("job.shape", field="check", why="kind")
+    if "check" in job and not SCEN.get("check"):'''),
+    (r'''    obj = {"schema": "agentik.fanout/1", "id": job["id"], "rc": 0, "shards": shards}''',
+     r'''    obj = {"schema": "agentik.fanout/1", "id": job["id"], "rc": 0, "shards": shards}
+    if SCEN.get("overlap") is not None and len(job["shards"]) > 1:
+        obj["overlap"] = {"files": SCEN["overlap"]}'''),
 ))
+CHECKED = {"check": True, "status": {"probe": {"ok": True, "cli_version": "2.1.0", "writer": {"ok": True},
+                                               "check": {"ok": True, "checks": []}}}}
 
 STATION = LV.REPO_FILES.get("tidepool/station.py", "")
 SLICE_FILES = {
@@ -177,6 +190,50 @@ class SlicesTest(Bench):
                          [(1, "one job", 4, 1), (2, "one job", 4, 1)])
         self.assertEqual(items[0]["conflict_files"], ["tidepool/station.py"])
         self.assertIn("tidepool/station.py", out)
+
+
+class CheckTest(Bench):
+    """Acceptance: the check comparison where the fake lane has `check` and where it has none (`n/a`);
+    preflight's trial sends the landed shape, an object (the carried item)."""
+
+    def test_preflight_trial_of_the_key(self):
+        self.scenario(CHECKED)
+        rc, out, err = self.lv("preflight", "--home-dir", self.fixture)
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("check key yes", out)          # the fake refuses a string as job.shape kind
+        self.assertIn("probe check yes", out)
+        self.scenario({})
+        rc, out, _err = self.lv("preflight", "--home-dir", self.fixture)
+        self.assertIn("check key no", out)
+
+    def test_comparison_with_the_check(self):
+        self.scenario(dict(CHECKED, several=True, files=SLICE_FILES,
+                           overlap=["tidepool/station.py", "tidepool/text.py"],
+                           verify={"b2": {"proof": "unverified", "why": "failed", "rounds": 3, "commands": []}}))
+        rc, out, err = self.run_lv("--budget-usd", "50", "--only", "b", "--only", "check", "--repeat", "1")
+        self.assertEqual(rc, 0, err + out[-800:])
+        kb = {i["task"]: i for i in self.phase("kb")["items"]}
+        self.assertEqual(len(kb), 8)
+        self.assertEqual((kb["b1"]["verified"], kb["b2"]["verified"], kb["b2"]["check_rounds"]), (True, False, 3))
+        kc = self.phase("kc")["items"]
+        self.assertEqual(len(kc), 1)
+        self.assertEqual(kc[0]["lane_overlap"], ["tidepool/station.py", "tidepool/text.py"])
+        self.assertIn("## The lane's check (phase k)", out)
+        self.assertRegex(out, r"\| b1 fix \| 1/1 \|")
+        self.assertIn("tidepool/text.py: the lane's overlap report names it; the script's merge found no conflict", out)
+        self.assertIn("check", self.summary(out))
+        jobs = [json.load(open(os.path.join(self.out, "raw", f))) for f in os.listdir(os.path.join(self.out, "raw"))
+                if f.endswith(".job.json")]
+        checks = [j["check"] for j in jobs if "check" in j]
+        self.assertEqual(len(checks), 9)
+        self.assertTrue(all(isinstance(c, dict) and c["commands"][0][:3] == ["python3", "-m", "unittest"] for c in checks))
+
+    def test_no_check_reads_na(self):
+        rc, out, err = self.run_lv("--budget-usd", "50", "--only", "check")
+        self.assertEqual(rc, 0, err + out[-600:])
+        self.assertEqual(self.starts(), [])
+        sec = out.split("## The lane's check (phase k)")[1].split("##")[0]
+        self.assertIn("n/a", sec)
 
 
 if __name__ == "__main__":
