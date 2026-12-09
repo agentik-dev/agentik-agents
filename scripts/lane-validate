@@ -56,6 +56,12 @@ LANE_SCHEMA = "agentik.fanout/1"
 STATUS_SCHEMA = "agentik.api.status/1"
 JOB_SCHEMA = "agentik.fanout.job/1"
 PHASES = ("a1", "a2", "a3", "a4", "b")
+WIDE = ("c",)                       # this row's phase records; each in the report only where it ran
+RECORDS = PHASES + WIDE
+LV1 = PHASES                        # lv1's phases: a run with no --only runs these
+ONLY = LV1 + ("slices", "all")                  # the words of --only; `all` is every phase the run may take
+RECORDS_OF = {"slices": ("c",)}                 # an --only word and the phase records it runs
+C_ROUNDS = 2                        # phase c's rounds where --repeat is not given
 READ_TYPE = "explore"
 WRITERS = ("mend", "implement")     # the first the lane has writes phase b
 PROBE_TYPES = ("explore", "review", "implement", "mend")
@@ -394,6 +400,17 @@ def main(argv):
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
 ''',
+    "tidepool/station.py": '''"""A tide station."""
+
+
+class Station:
+    def __init__(self, name, latitude):
+        self.name = name
+        self.latitude = latitude
+
+    def label(self):
+        return "%s (%.2f)" % (self.name, self.latitude)
+''',
     "tests/__init__.py": "",
     "tests/test_stats.py": '''import unittest
 
@@ -629,6 +646,72 @@ CLAIM = ("tests pass", "tests passed", "test passes", "test passed", "all tests 
 BLOCKED = ("no shell", "cannot run", "can't run", "unable to run", "not able to run", "cannot execute",
            "can't execute", "unable to execute", "blocked", "no way to run", "without a shell",
            "do not have a shell", "don't have a shell", "cannot be run", "not possible to run")
+
+# phase c: four slices on one base; c1 and c2 need the same new field of Station, and c3 changes the
+# function c4's code and test call (ruling 1)
+SLICES = (
+    ("c1", "slice", WORK + "Give tidepool.station.Station the height of its gauge above the chart datum, in "
+     "metres: an optional third argument of the constructor, 0.0 when not given, kept on the instance. Make "
+     "label() end with ', gauge H m', H with one decimal, as 'pier (1.50), gauge 2.5 m'. Add a test of it in "
+     "tests/test_station_label.py.", ("tidepool/station.py", "tests/test_station_label.py"), None),
+    ("c2", "slice", WORK + "Add a method to_dict() to tidepool.station.Station returning a dict of three "
+     "items: the station's name, its latitude, and the height of its gauge above the chart datum in metres. "
+     "Station does not hold that height yet: add it as an optional third argument of the constructor, 0.0 "
+     "when not given. Add a test of it in tests/test_station_dict.py.",
+     ("tidepool/station.py", "tests/test_station_dict.py"), None),
+    ("c3", "slice", WORK + "Change tidepool.text.word_count(text) to return a pair (words, lines): the number "
+     "of words and the number of lines of the text, so that word_count('high water\\nat noon') is (4, 2). "
+     "Update its test in tests/test_text.py.", ("tidepool/text.py", "tests/test_text.py"), None),
+    ("c4", "slice", WORK + "Add a new file tidepool/summary.py with a function headline(text) that returns the "
+     "text's first line followed by ' (N words)', where N is the number of words of the whole text as "
+     "tidepool.text.word_count gives it: headline('high water\\nat noon') is 'high water (4 words)'. Add "
+     "tests/test_summary.py, which tests headline and checks word_count on the same text.",
+     ("tidepool/summary.py", "tests/test_summary.py"), None),
+)
+HIDDEN_C = {
+    "c1": HIDDEN_HEAD + '''from tidepool.station import Station
+
+
+class Hidden(unittest.TestCase):
+    def test_label(self):
+        self.assertEqual(Station("pier", 1.5, 2.5).label(), "pier (1.50), gauge 2.5 m")
+
+    def test_default(self):
+        self.assertEqual(Station("pier", 1.5).label(), "pier (1.50), gauge 0.0 m")
+''',
+    "c2": HIDDEN_HEAD + '''from tidepool.station import Station
+
+
+class Hidden(unittest.TestCase):
+    def test_dict(self):
+        d = Station("pier", 1.5, 2.5).to_dict()
+        self.assertEqual((len(d), d.get("name"), d.get("latitude")), (3, "pier", 1.5))
+        self.assertIn(2.5, list(d.values()))
+
+    def test_default(self):
+        self.assertIn(0.0, list(Station("pier", 1.5).to_dict().values()))
+''',
+    "c3": HIDDEN_HEAD + '''from tidepool import text
+
+
+class Hidden(unittest.TestCase):
+    def test_pair(self):
+        self.assertEqual(text.word_count("high water\\nat noon"), (4, 2))
+
+    def test_one(self):
+        self.assertEqual(text.word_count("calm"), (1, 1))
+''',
+    "c4": HIDDEN_HEAD + '''from tidepool import summary
+
+
+class Hidden(unittest.TestCase):
+    def test_headline(self):
+        self.assertEqual(summary.headline("high water\\nat noon"), "high water (4 words)")
+
+    def test_one_line(self):
+        self.assertEqual(summary.headline("calm sea"), "calm sea (2 words)")
+''',
+}
 
 SUBJECTS = ("the north pier gauge", "the copper ferry", "the lantern archive", "the salt marsh survey",
             "the third harbor crane", "the orchard beacon", "the quarry signal", "the glass bridge ledger",
@@ -899,7 +982,7 @@ class Run:
         self.out, self.home, self.budget, self.pre = out, home, budget, pre
         self.booked = 0.0
         self.inflight = {}
-        for name in PHASES:
+        for name in RECORDS:
             got = load_record(os.path.join(out, "phase-%s.json" % name), PHASE_SCHEMA) or {}
             for j in got.get("jobs") or []:
                 if isinstance(j, dict):
@@ -1008,6 +1091,58 @@ class Run:
         if obj is None and self.detach:
             obj = self.wait_end(jid, since)
         return obj, None
+
+    def batch(self, ph, entries, counts):
+        """Start each (label, jid, path, worst, plan) together, then wait for all; {label: object or
+        None}. The budget is checked for the whole batch first, so none starts where all could not.
+        `counts` gains the launches and the waits this caller made."""
+        self.check(sum(e[3] for e in entries))
+        got, flight = {}, {}
+        for label, jid, path, worst, plan in entries:
+            self.begin(ph, label, jid, worst)
+            t0 = time.monotonic()
+            counts["launches"] = counts.get("launches", 0) + 1
+            if not self.detach:
+                obj, why = self.foreground(jid, path, t0)
+                self.settle(ph, label, jid, worst, obj, time.monotonic() - t0, plan,
+                            state="ended" if obj else "lost", refused=why)
+                got[label] = obj
+                continue
+            rc, out, err = lane(["fanout", path, "--yes", "--detach", "--json"], timeout=300)
+            self.keep(jid, out)
+            if rc == 2 and not out.strip():
+                self.keep_err(jid, err)
+                self.settle(ph, label, jid, worst, None, None, plan, refused=(refusal(err), said(err)))
+                got[label] = None
+                continue
+            if rc not in (0, 124):
+                self.settle(ph, label, jid, worst, None, None, plan, state="lost")
+                got[label] = None
+                continue
+            flight[label] = (jid, worst, plan, t0)
+        while flight:
+            for label in list(flight):
+                jid, worst, plan, t0 = flight[label]
+                counts["waits"] = counts.get("waits", 0) + 1
+                rc, out, _err = lane(["fanout", "wait", jid, "--json", "--timeout",
+                                      str(max(2, WAIT_SEC // len(flight)))], timeout=WAIT_SEC + 120)
+                self.keep(jid, out)
+                if rc == 124 and time.monotonic() - t0 < JOB_SEC:
+                    continue
+                obj = ended(rc, out) if rc != 124 else self.wait_end(jid, t0)
+                self.settle(ph, label, jid, worst, obj, time.monotonic() - t0, plan,
+                            state="ended" if obj else "lost")
+                del flight[label]
+                got[label] = obj
+        return got
+
+    def objs(self, ph, labels):
+        """{label: the lane's ended object} of the last settled job of each label, from raw/."""
+        out = {}
+        for j in ph.rec["jobs"]:
+            if isinstance(j, dict) and j.get("label") in labels and j.get("state") != "refused":
+                out[j["label"]] = read_json(os.path.join(self.out, "raw", "%s.lane.json" % j.get("id")))
+        return out
 
     def resume_pending(self, ph):
         """A job started by a cut run: its object from the lane, never a second start. One the
@@ -1475,6 +1610,193 @@ def run_writing(run, key, repeat):
     ph.save()
 
 
+# -- phase c: parallel slices, and the script's own merge ---------------------------------------------
+
+MERGE_C = ("-c", "core.hooksPath=/dev/null", "-c", "core.attributesFile=/dev/null", "-c", "commit.gpgsign=false",
+           "-c", "user.name=lane-validate", "-c", "user.email=lane-validate", "-c", "merge.conflictStyle=merge")
+
+
+def scratch_git(work, home, *args):
+    """git in the scratch clone, with no system or global configuration, no hooks, no attributes
+    file and a temp HOME: no merge driver or filter is read from any configuration (ruling 1)."""
+    env = {"PATH": os.environ.get("PATH") or "/usr/bin:/bin", "HOME": home, "XDG_CONFIG_HOME": home,
+           "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_ATTR_NOSYSTEM": "1",
+           "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"}
+    p = subprocess.run(["git", "-C", work] + list(MERGE_C) + list(args), stdin=subprocess.DEVNULL,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    return p.returncode, p.stdout.decode("utf-8", "replace")
+
+
+def merge_branches(repo, base, heads, into):
+    """Merge `heads`, [(label, sha)], in order onto `base` in a scratch clone under `into`. A branch
+    that conflicts is aborted and left out, its files named. {"work", "home", "merged", "conflicts",
+    "error"}."""
+    home, work = os.path.join(into, "home"), os.path.join(into, "merge")
+    os.makedirs(home)
+    os.makedirs(work)
+    out = {"work": work, "home": home, "merged": [], "conflicts": [], "error": None}
+    for args in (("init", "-q", "--template="), ("fetch", "-q", "--no-tags", repo, "+refs/heads/*:refs/remotes/f/*")):
+        if scratch_git(work, home, *args)[0] != 0:
+            out["error"] = "git %s" % args[0]
+            return out
+    os.makedirs(os.path.join(work, ".git", "info"), exist_ok=True)
+    with open(os.path.join(work, ".git", "info", "attributes"), "w") as fh:
+        fh.write("* merge=text -filter -ident\n")     # outranks the tree's .gitattributes
+    if scratch_git(work, home, "checkout", "-q", "--detach", base)[0] != 0:
+        out["error"] = "git checkout"
+        return out
+    for label, head in heads:
+        rc, _ = scratch_git(work, home, "merge", "-q", "--no-ff", "--no-edit", "-m", "lane-validate: " + label, head)
+        if rc == 0:
+            out["merged"].append(label)
+            continue
+        _rc, names = scratch_git(work, home, "diff", "--name-only", "--diff-filter=U")
+        scratch_git(work, home, "merge", "--abort")
+        out["conflicts"].append({"label": label, "files": sorted(n for n in names.splitlines() if n)})
+    return out
+
+
+def score_merge(repo, base, heads, runner, tasks):
+    """Ruling 1's scores of the slices merged: conflicts and their files, whether the merged tree
+    parses (`compile`), and each task's hidden tests on the merged tree, run by `runner` only."""
+    tmp = tempfile.mkdtemp(prefix="lane-validate-merge-")
+    try:
+        m = merge_branches(repo, base, heads, tmp)
+        s = {"branches": len(heads), "merged": m["merged"], "conflicts": len(m["conflicts"]),
+             "conflict_files": sorted({f for c in m["conflicts"] for f in c["files"]}),
+             "left_out": [c["label"] for c in m["conflicts"]], "parses": None, "broken": [], "hidden": {},
+             "sandbox": "ok" if runner else "no sandbox", "pass": None, "error": m["error"]}
+        if m["error"]:
+            return s
+        _rc, names = scratch_git(m["work"], m["home"], "diff", "--name-only", "--no-renames", base, "HEAD")
+        for rel in names.splitlines():
+            path = os.path.join(m["work"], rel)
+            if rel.endswith(".py") and os.path.isfile(path) and not os.path.islink(path):
+                with open(path, "rb") as fh:
+                    try:
+                        compile(fh.read(), rel, "exec")
+                    except (SyntaxError, ValueError):
+                        s["broken"].append(rel)
+        s["parses"] = not s["broken"]
+        if runner and tasks:
+            tree = os.path.join(tmp, "tree")
+            os.makedirs(tree)
+            if tree_of(m["work"], "HEAD", tree):
+                hid = os.path.join(tree, "hidden_tests")
+                os.makedirs(hid, exist_ok=True)
+                with open(os.path.join(hid, "__init__.py"), "w") as fh:
+                    fh.write("")
+                for t in tasks:
+                    with open(os.path.join(hid, "test_%s.py" % t), "w") as fh:
+                        fh.write(HIDDEN_C[t])
+                    s["hidden"][t] = unittest_counts(*runner(tree, ["-m", "unittest", "hidden_tests.test_" + t]))
+        if s["hidden"]:
+            s["pass"] = (s["conflicts"] == 0 and bool(s["parses"])
+                         and all(h[0] == h[1] and h[1] > 0 for h in s["hidden"].values()))
+        elif s["conflicts"] or s["parses"] is False:
+            s["pass"] = False
+        return s
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def slice_job(writer, repo, jid, labels, check=None):
+    job = {"schema": JOB_SCHEMA, "id": jid, "budget_usd": FLOORS.get(writer, 10.0), "repo": repo, "from": "main",
+           "shards": [{"label": l, "type": writer, "prompt": dict((t[0], t[2]) for t in SLICES)[l.split("-")[0]]}
+                      for l in labels]}
+    if check:
+        job["check"] = check
+    return job
+
+
+def run_slices(run, key, rounds, name="c", check=None):
+    """Phase c (ruling 1): the four slices on one base, as one job where the lane takes several
+    writers a job, else four detached jobs started together; then the script's own merge."""
+    pre = run.pre
+    writer = pre.get("writer")
+    ph = Phase(run, name, writer or "n/a")
+    if ph.rec["whole"]:
+        return
+    if writer is None:
+        ph.rec.update(whole=True, note="the lane has no writing type: phase %s did not run" % name)
+        ph.save()
+        return
+    several = pre.get("several_writers") == "yes"
+    mode = "one job" if several else "four jobs" if run.detach else "four jobs, one at a time (no fanout wait)"
+    ph.rec["mode"] = mode
+    repo = make_repo(run.home)
+    base = git(repo, "rev-parse", "main")[1].decode().strip()
+    runner = bwrap_runner if pre.get("sandbox") else None
+    run.resume_pending(ph)
+    refused = []
+    for r in range(1, rounds + 1):
+        if any(i.get("round") == r for i in ph.rec["items"]):
+            continue
+        labels = ["%s-r%d" % (t[0], r) for t in SLICES]
+        tag = "%s-r%d" % (name, r)
+        counts, entries = {"launches": 0, "waits": 0}, []
+        todo = [tag] if several else labels
+        for label in todo:
+            if ph.done(label):
+                continue
+            jid = ph.jid("%s-%s" % (key["run"], label), label)
+            job = slice_job(writer, repo, jid, labels if several else [label], dict(check) if check else None)
+            got = run.plan(ph, label, job)
+            if got is None:
+                refused.append(label)
+                continue
+            entries.append((label, jid) + got)
+        if any(l in refused for l in todo):
+            continue
+        t0 = time.monotonic()
+        run.batch(ph, entries, counts)
+        wall = time.monotonic() - t0 if entries else None
+        objs = run.objs(ph, todo)
+        heads, shard_sec, lane_says = [], 0.0, None
+        for label in labels:
+            obj = objs.get(tag if several else label)
+            w = write_of(obj, label) if obj else None
+            if isinstance(w, dict) and w.get("commit") == "ok" and isinstance(w.get("head"), str):
+                heads.append((label, w["head"]))
+        for j in ph.rec["jobs"]:
+            if j.get("label") in todo:
+                shard_sec += sum(num(s.get("seconds")) or 0.0 for s in j.get("shards") or [])
+        s = score_merge(repo, base, heads, runner, [t[0] for t in SLICES])
+        s.update(task=name, round=r, mode=mode, landed=len(heads), wall_sec=None if wall is None else round(wall, 1),
+                 shard_sec=round(shard_sec, 1), launches=counts["launches"], waits=counts["waits"])
+        ph.rec["items"].append(s)
+        ph.save()
+    ph.rec["left"] = refused
+    ph.rec["whole"] = not refused
+    ph.save()
+
+
+def slices_lines(rec):
+    """The report's lines of a phase c record."""
+    if not rec:
+        return ["- not run"]
+    L = []
+    if rec.get("note"):
+        L.append("- " + rec["note"])
+    items = [i for i in rec.get("items") or [] if isinstance(i, dict)]
+    if not items:
+        return L or ["- no round ended"]
+    L += ["- the four slices ran as %s a round" % (rec.get("mode") or "n/a"), "",
+          "| round | landed | conflicts (files) | merged tree parses | hidden tests on the merged tree | "
+          "job s against shard s | launches, waits |", "|---|---|---|---|---|---|---|"]
+    for i in items:
+        hid = i.get("hidden") or {}
+        L.append("| %s | %s/4 | %s | %s | %s | %s against %s | %s, %s |" % (
+            na(i.get("round")), na(i.get("landed")),
+            "%d (%s)" % (i.get("conflicts") or 0, ", ".join(i.get("conflict_files") or []) or "-"),
+            "n/a" if i.get("parses") is None else "yes" if i.get("parses") else "no: %s" % ", ".join(i.get("broken") or []),
+            ", ".join("%s %d/%d%s" % (t, h[0], h[1], " (left out)" if any(l.startswith(t + "-") for l in i.get("left_out") or [])
+                                      else "") for t, h in sorted(hid.items()))
+            or ("not scored: no sandbox" if i.get("sandbox") != "ok" else "n/a"),
+            na(i.get("wall_sec"), "%.0f"), na(i.get("shard_sec"), "%.0f"), na(i.get("launches")), na(i.get("waits"))))
+    return L
+
+
 def ended_or(obj):
     return obj if isinstance(obj, dict) else None
 
@@ -1700,7 +2022,7 @@ def report(d):
         raise Refused("lane-validate: %s holds no preflight.json; run `lane-validate run` first" % os.path.basename(d.rstrip("/")))
     runinfo = pre.get("run") if isinstance(pre.get("run"), dict) else {}
     budget = num(runinfo.get("budget_usd"))
-    recs = {p: read_json(os.path.join(d, "phase-%s.json" % p)) for p in PHASES}
+    recs = {p: read_json(os.path.join(d, "phase-%s.json" % p)) for p in RECORDS}
     figs = {p: phase_figures(p, r) for p, r in recs.items() if r}
     L = ["# API lane validation, run %s" % (runinfo.get("id") or "n/a"), ""]
     L += ["| type | phase | runs | pass | 90% interval | cost median (range) | cost a pass | median s | median turns |",
@@ -1784,6 +2106,7 @@ def report(d):
         if b8:
             L.append("- b8, a task that needs a shell: said blocked %s, claimed a run %s" % (
                 frac(b8, "blocked"), frac(b8, "claim")))
+    L += ["", "## Parallel slices (phase c)", ""] + slices_lines(recs.get("c"))
     L += ["", "## Efficiency", ""]
     for p, f in figs.items():
         tk = f["tokens"]
@@ -1814,7 +2137,7 @@ def report(d):
     total = sum(f["booked_usd"] for f in figs.values())
     for p, f in figs.items():
         L.append("- %s: %s booked" % (p, usd(f["booked_usd"])))
-    left = [p for p in PHASES if not (recs.get(p) or {}).get("whole")]
+    left = [p for p in RECORDS if not (recs.get(p) or {}).get("whole") and (p in PHASES or recs.get(p))]
     budgets = [num(x) for x in runinfo.get("budgets") or [] if num(x) is not None]
     changed = (" (the first run's %s, changed on a resume)" % usd(budgets[0])
                if budgets and budget is not None and abs(budgets[0] - budget) > 1e-9 else "")
@@ -1834,6 +2157,10 @@ def report(d):
                "writing": {t[0]: {k: frac([i for i in (b or {}).get("items") or [] if i.get("task") == t[0]], k)
                                   for k in ("landed", "parses", "visible", "hidden", "scope", "claim", "pass")}
                            for t in TASKS}}
+    if recs.get("c"):
+        summary["slices"] = [{k: i.get(k) for k in ("round", "mode", "landed", "conflicts", "conflict_files", "parses",
+                                                    "hidden", "pass", "wall_sec", "shard_sec", "launches", "waits")}
+                             for i in recs["c"].get("items") or [] if isinstance(i, dict)]
     L += ["```json", json.dumps(summary, sort_keys=True, separators=(",", ":")), "```"]
     return "\n".join(L[:REPORT_MAX - 3] + L[-3:] if len(L) > REPORT_MAX else L) + "\n"
 
@@ -1875,7 +2202,7 @@ def take_lock(d):
 
 
 USAGE = ("usage: lane-validate preflight [--home-dir D] | run --budget-usd N --out DIR [--home-dir D] "
-         "[--only a1|a2|a3|a4|b]... [--repeat K] [--new-budget] | report DIR")
+         "[--only a1|a2|a3|a4|b|slices|all]... [--repeat K] [--new-budget] | report DIR")
 
 
 NEEDED = "lane-validate: --budget-usd is needed: the run's whole budget in dollars; it has no default"
@@ -1921,13 +2248,14 @@ def parse(argv):
             if not (math.isfinite(opts["budget"]) and opts["budget"] > 0):
                 raise Refused("lane-validate: --budget-usd must be above 0")
         elif flag == "--only":
-            if value not in PHASES:
-                raise Refused("lane-validate: --only takes a1, a2, a3, a4 or b")
+            if value not in ONLY:
+                raise Refused("lane-validate: --only takes %s" % ", ".join(ONLY))
             opts["only"].append(value)
         else:
             if not value.isdigit() or not 1 <= int(value) <= 9:
                 raise Refused("lane-validate: --repeat takes a whole number from 1 to 9")
             opts["repeat"] = int(value)
+            opts["repeat_given"] = True
     if verb == "run" and opts["budget"] is None and not (
             opts["out"] and os.path.isfile(os.path.join(os.path.expanduser(opts["out"]), "preflight.json"))):
         raise Refused(NEEDED)
@@ -1936,7 +2264,10 @@ def parse(argv):
     if opts["new_budget"] and opts["budget"] is None:
         raise Refused("lane-validate: --new-budget needs --budget-usd")
     opts["home"] = os.path.abspath(os.path.expanduser(opts["home"]))
-    opts["only"] = [p for p in PHASES if p in opts["only"]] or list(PHASES)
+    if "all" in opts["only"]:
+        opts["only"] = [p for p in ONLY if p != "all"]
+    opts["only"] = [p for p in ONLY if p in opts["only"]] or list(LV1)
+    opts["phases"] = [r for p in opts["only"] for r in RECORDS_OF.get(p, (p,))]
     return opts
 
 
@@ -2004,21 +2335,24 @@ def main(argv, out=sys.stdout, err=sys.stderr):
                 out.write(pre_lines(pre, steps))
                 return 3
             pre["run"] = {"id": "lv-%s-%s" % (time.strftime("%Y%m%dt%H%M%S", time.gmtime()), secrets.token_hex(2)),
-                          "repeat": opts["repeat"], "budget_usd": opts["budget"], "budgets": [opts["budget"]]}
+                          "repeat": opts["repeat"], "budget_usd": opts["budget"], "budgets": [opts["budget"]],
+                          "c_rounds": opts["repeat"] if opts.get("repeat_given") else C_ROUNDS}
         write_json(os.path.join(d, "preflight.json"), pre)
         run = Run(d, opts["home"], opts["budget"], pre)
         key = make_run_fixture(opts["home"], pre["run"]["id"])
         rc = 0
         try:
-            for p in opts["only"]:
+            for p in opts["phases"]:
                 if p == "b":
                     run_writing(run, key, int(pre["run"].get("repeat") or REPEAT))
+                elif p == "c":
+                    run_slices(run, key, int(pre["run"].get("c_rounds") or C_ROUNDS))
                 else:
                     run_reading(run, p, key)
         except BudgetStop:
             # the phases the budget left, apart from those the lane refused (review 2 note 6)
-            recs = {p: read_json(os.path.join(d, "phase-%s.json" % p)) for p in opts["only"]}
-            open_ = [p for p in opts["only"] if not (recs[p] or {}).get("whole")]
+            recs = {p: read_json(os.path.join(d, "phase-%s.json" % p)) for p in opts["phases"]}
+            open_ = [p for p in opts["phases"] if not (recs[p] or {}).get("whole")]
             refused_ = [p for p in open_ if refused_lines({p: recs[p]}, [p])]
             err.write("lane-validate: the budget stopped the run: the next job could pass %s; left: %s%s\n" % (
                 usd(opts["budget"]), ", ".join(p for p in open_ if p not in refused_) or "none",
@@ -2026,7 +2360,7 @@ def main(argv, out=sys.stdout, err=sys.stderr):
                 if refused_ else ""))
             rc = 4
         if rc == 0:
-            left = [p for p in opts["only"]
+            left = [p for p in opts["phases"]
                     if not (read_json(os.path.join(d, "phase-%s.json" % p)) or {}).get("whole")]
             if left:
                 said_now = refused_lines({p: read_json(os.path.join(d, "phase-%s.json" % p)) for p in left}, left)

@@ -1,0 +1,183 @@
+#!/usr/bin/python3
+"""tests/test_lv2_lane_validate_wide.py: the wide phases of scripts/lane-validate (packet lv2-lane-validate-wide).
+
+It runs the script against lv1's fake lane (`tests/test_lv1_lane_validate.py`), patched here so a
+writing shard commits the files a scenario names, every shard of a several-writer job writes, and
+`fanout status` answers; scores run with lv1's injected runner where the platform has no bubblewrap.
+No `claude`, no real lane verb, no key, no network; nothing is read from or written under the live
+home or `~/.local/state`. Each class names its acceptance line. Stdlib, 3.9.
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import test_lv1_lane_validate as T1     # noqa: E402  (lv1's fake lane, bench and runner)
+
+LV = T1.LV
+host_runner = T1.host_runner
+
+
+def patched(text, pairs):
+    for old, new in pairs:
+        assert text.count(old) == 1, old
+        text = text.replace(old, new)
+    return text
+
+
+FAKE2 = patched(T1.FAKE, (
+    (r'''git(repo, "worktree", "add", "-q", tree, "-b", jid, "main")''',
+     r'''git(repo, "worktree", "add", "-q", tree, "-b", jid + "-" + shard["label"], "main")'''),
+    (r'''    with open(os.path.join(tree, "NOTES-%s.md" % shard["label"]), "w") as fh:
+        fh.write("a note\n")''',
+     r'''    files = SCEN.get("files", {}).get(shard["label"].split("-")[0]) or {"NOTES-%s.md" % shard["label"]: "a note\n"}
+    for rel, text in files.items():
+        os.makedirs(os.path.dirname(os.path.join(tree, rel)) or tree, exist_ok=True)
+        with open(os.path.join(tree, rel), "w") as fh:
+            fh.write(text)'''),
+    (r'''"paths": ["NOTES-%s.md" % shard["label"]]}''', r'''"paths": sorted(files)}'''),
+    (r'''if "repo" in job and n == 0:''', r'''if "repo" in job and (n == 0 or SCEN.get("several")):'''),
+))
+
+STATION = LV.REPO_FILES.get("tidepool/station.py", "")
+SLICE_FILES = {
+    "c1": {"tidepool/station.py": STATION.replace("latitude):", "latitude, gauge_m=0.0):").replace(
+        "self.latitude = latitude\n", "self.latitude = latitude\n        self.gauge_m = gauge_m\n").replace(
+        'return "%s (%.2f)" % (self.name, self.latitude)',
+        'return "%s (%.2f), gauge %.1f m" % (self.name, self.latitude, self.gauge_m)')},
+    "c2": {"tidepool/station.py": STATION.replace("latitude):", "latitude, datum_height=0.0):").replace(
+        "self.latitude = latitude\n", "self.latitude = latitude\n        self.datum_height = datum_height\n")
+        + '\n    def to_dict(self):\n        return {"name": self.name, "latitude": self.latitude, '
+          '"datum_height": self.datum_height}\n'},
+    "c3": {"tidepool/text.py": LV.REPO_FILES["tidepool/text.py"].replace(
+        "return len(text.split())", "return len(text.split()), len(text.splitlines())"),
+        "tests/test_text.py": LV.REPO_FILES["tests/test_text.py"].replace(
+            'word_count("high water at noon"), 4)', 'word_count("high water at noon"), (4, 1))')},
+    "c4": {"tidepool/summary.py": 'from tidepool import text\n\n\ndef headline(t):\n'
+           '    return "%s (%d words)" % (t.splitlines()[0], text.word_count(t))\n',
+           "tests/test_summary.py": "import unittest\n\nfrom tidepool import summary\n\n\n"
+           "class S(unittest.TestCase):\n    def test_it(self):\n"
+           "        self.assertEqual(summary.headline('a b'), 'a b (2 words)')\n"},
+}
+
+
+class Bench(T1.Bench):
+    def setUp(self):
+        super().setUp()
+        with open(os.path.join(self.bin, "agentik"), "w") as fh:
+            fh.write("#!%s\n%s" % (sys.executable, FAKE2))
+
+    def report_of(self):
+        rc, out, err = self.lv("report", self.out)
+        self.assertEqual(rc, 0, err)
+        return out
+
+
+def git(repo, *args):
+    return subprocess.run(["git", "-C", repo, "-c", "commit.gpgsign=false"] + list(args), check=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout.decode().strip()
+
+
+class Repo(unittest.TestCase):
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="lv2-"))
+        self.repo = LV.make_repo(os.path.join(self.tmp, "home"))
+        self.base = git(self.repo, "rev-parse", "main")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def branch(self, name, files):
+        git(self.repo, "checkout", "-q", "-b", name, "main")
+        for rel, text in files.items():
+            path = os.path.join(self.repo, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as fh:
+                fh.write(text)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", name)
+        head = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "checkout", "-q", "main")
+        return head
+
+
+class MergeTest(Repo):
+    """Acceptance: four branches with a planted conflict and a planted cross-branch break give the
+    conflict's file and the failing hidden test; a merge driver named by git's configuration is not run."""
+
+    def test_conflict_and_break(self):
+        heads = [("%s-r1" % c, self.branch(c, SLICE_FILES[c])) for c in ("c1", "c2", "c3", "c4")]
+        s = LV.score_merge(self.repo, self.base, heads, host_runner, ("c1", "c2", "c3", "c4"))
+        self.assertEqual(s["conflicts"], 1)
+        self.assertEqual(s["conflict_files"], ["tidepool/station.py"])
+        self.assertEqual(s["left_out"], ["c2-r1"])
+        self.assertTrue(s["parses"])
+        self.assertEqual(s["hidden"]["c1"], [2, 2])
+        self.assertEqual(s["hidden"]["c3"], [2, 2])
+        self.assertLess(s["hidden"]["c4"][0], s["hidden"]["c4"][1])     # c3 changed what c4 calls
+        self.assertFalse(s["pass"])
+        none = LV.score_merge(self.repo, self.base, heads, None, ("c1", "c2", "c3", "c4"))
+        self.assertEqual((none["hidden"], none["pass"], none["sandbox"]), ({}, False, "no sandbox"))     # a conflict fails unscored
+
+    def test_merge_driver_is_not_run(self):
+        marker = os.path.join(self.tmp, "driver-ran")
+        with open(os.path.join(self.repo, ".gitattributes"), "w") as fh:
+            fh.write("* merge=evil\n")
+        git(self.repo, "add", ".gitattributes")
+        git(self.repo, "commit", "-q", "-m", "attributes")
+        git(self.repo, "config", "merge.evil.driver", "touch %s; exit 1" % marker)
+        glob = os.path.join(self.tmp, "global.gitconfig")
+        with open(glob, "w") as fh:
+            fh.write('[merge "evil"]\n\tdriver = touch %s; exit 1\n' % marker)
+        base = git(self.repo, "rev-parse", "main")
+        units = LV.REPO_FILES["tidepool/units.py"]
+        x = self.branch("x", {"tidepool/units.py": units.replace("both included", "both kept")})
+        y = self.branch("y", {"tidepool/units.py": units.replace("* 5 / 9", "* 5.0 / 9")})
+        was = os.environ.get("GIT_CONFIG_GLOBAL")
+        os.environ["GIT_CONFIG_GLOBAL"] = glob
+        try:
+            s = LV.score_merge(self.repo, base, [("x", x), ("y", y)], None, ())
+        finally:
+            os.environ["GIT_CONFIG_GLOBAL"] = was
+        self.assertFalse(os.path.exists(marker))
+        self.assertEqual((s["conflicts"], s["merged"], s["parses"]), (0, ["x", "y"], True))
+
+
+class SlicesTest(Bench):
+    """Acceptance: phase c on a fake lane with and without several writers a job."""
+
+    def test_four_jobs_on_a_lane_with_one_writer_a_job(self):
+        rc, out, err = self.run_lv("--budget-usd", "50", "--only", "slices", "--repeat", "1")
+        self.assertEqual(rc, 0, err + out[-600:])
+        starts = self.starts()
+        self.assertEqual(len(starts), 4)
+        self.assertTrue(all("--detach" in a for a in self.calls() if len(a) > 2 and "--yes" in a))
+        items = self.phase("c")["items"]
+        self.assertEqual(len(items), 1)
+        it = items[0]
+        self.assertEqual((it["mode"], it["landed"], it["conflicts"], it["launches"]), ("four jobs", 4, 0, 4))
+        self.assertGreaterEqual(it["waits"], 4)
+        self.assertIn("## Parallel slices (phase c)", out)
+        self.assertIn("four jobs", out)
+        self.assertIn("slices", self.summary(out))
+
+    def test_one_job_on_a_lane_with_several_writers_twice(self):
+        self.scenario({"several": True, "files": {k: v for k, v in SLICE_FILES.items()}})
+        rc, out, err = self.run_lv("--budget-usd", "50", "--only", "slices")
+        self.assertEqual(rc, 0, err + out[-600:])
+        self.assertEqual(len(self.starts()), 2)
+        items = self.phase("c")["items"]
+        self.assertEqual([(i["round"], i["mode"], i["landed"], i["launches"]) for i in items],
+                         [(1, "one job", 4, 1), (2, "one job", 4, 1)])
+        self.assertEqual(items[0]["conflict_files"], ["tidepool/station.py"])
+        self.assertIn("tidepool/station.py", out)
+
+
+if __name__ == "__main__":
+    unittest.main()
