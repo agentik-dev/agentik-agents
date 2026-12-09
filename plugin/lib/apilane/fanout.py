@@ -353,6 +353,8 @@ class _Run(object):
         self.prepare = None     # a writing job's worktree step: None when made, else a reason
         self.settle_one = None  # a writing shard's screen and commit, on its own thread (al20 R5)
         self.events = None      # the job's events file (al24 R6)
+        self.job_view = None    # the job's own phase while the trial runs (al24, phase 2)
+        self.job_t0 = None      # when the trial's check command started
         self.slots = []
         folder = os.path.join(roots.state, "live", session)
         self.live = os.path.join(folder, job.id + ".json")
@@ -373,7 +375,26 @@ class _Run(object):
                 "failed": sum(1 for s in slots if s.state == "done"
                               and s.result.state != "ok"),
                 "beat": ledger.stamp(ledger.utcnow()), "ended": ended,
-                "shards": [self._view(s) for s in slots]}
+                "shards": [self._view(s) for s in slots], **self._job_view()}
+
+    def _job_view(self):
+        """The job-level phase, only while the trial merge runs: `phase` `trial`, the trial's
+        check command running (`check`) and its seconds (`check_sec`), else no key."""
+        if not self.job_view:
+            return {}
+        v = dict(self.job_view)
+        if self.job_t0 is not None:
+            v["check_sec"] = round(time.monotonic() - self.job_t0, 1)
+        return v
+
+    def trial_phase(self, phase, check=None):
+        """al24, phase 2: the job's own phase, `trial` while al23's trial merge and its check
+        run (`check` the command running), None once it ended; the live record rewritten."""
+        with self.cond:
+            self.job_view = ({"phase": phase, "check": check, "check_sec": None}
+                             if phase else None)
+            self.job_t0 = time.monotonic() if phase and check else None
+            self.write_live()
 
     def _view(self, slot):
         v = dict(slot.view)
@@ -993,8 +1014,14 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
                 done = [(s, r) for s, r in zip(slots, wrecs) if r.get("commit") == "ok"]
                 if len(done) >= 2:
                     over = _overlap_of(ws[0], done)
-                    tried = _trial_of(job, ws[0], done, ctx, lock, roots, value, state,
-                                      p.get("check") is not None)
+                    _progress.overlap(events, over)     # al24 R6, phase 2: each its event
+                    state.trial_phase("trial")
+                    try:
+                        tried = _trial_of(job, ws[0], done, ctx, lock, roots, value, state,
+                                          p.get("check") is not None)
+                    finally:
+                        state.trial_phase(None)
+                    _progress.trial(events, tried)
             spent = round(state.pool.settled, 6)
             booked[0] = None     # the settle below is the one; a raise in it is not settled twice
             ledger.settle(roots, fanout=job.id, spent_usd=spent, now=now,

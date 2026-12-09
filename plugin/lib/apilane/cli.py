@@ -735,6 +735,8 @@ def run_verbs(picked, roots, parts, stdout, err):
                     if word is not None and r["state"] != "ended":
                         for h in r.get("helpers") or []:
                             stdout.write("  " + helper_line(h) + "\n")
+                        if r.get("phase") == "trial":
+                            stdout.write("  " + trial_line(r) + "\n")
                     if word is not None:
                         run_rec = runs.read(roots, r["id"])
                         for s in (runs.failed_shards(roots, run_rec) if run_rec else []):
@@ -768,6 +770,13 @@ def helper_line(h):
     if h.get("head"):
         bits.append("head %s" % str(h["head"])[:12])
     return ", ".join(bits)
+
+
+def trial_line(row):
+    """`fanout status <id>`'s line of the job's trial merge while it runs (al24, phase 2)."""
+    if row.get("check"):
+        return "trial merge: check %s, %ss" % (row["check"], row.get("check_sec"))
+    return "trial merge: running"
 
 
 def watch(roots, word, since, session, as_json, parts, stdout, err):

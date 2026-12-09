@@ -409,6 +409,9 @@ def row(roots, run, alive):
             "running": [dict({"run": r, "type": t}, **_phase(live, r)) for r, t, _j in shards],
             "shards_ok": ok, "shards_failed": failed,
             "shards_done": None if total is None else ok + failed, "shards_total": total}
+    if st == "running" and live.get("phase") == "trial":
+        # al24, phase 2: the job's own phase while al23's trial merge runs, and its check's
+        out.update(phase="trial", check=live.get("check"), check_sec=live.get("check_sec"))
     if st == "lost":
         from apilane import write as _write
         found = [f for f in (_write.lost(rec, home=roots.home)

@@ -635,6 +635,48 @@ class EventsTest(Job):
         self.assertIsNone(PROG.overlap(None, {}))
 
 
+class JoinTest(Job):
+    """Phase 2: al23's overlap report and trial merge are events, and the trial a job-level
+    phase of the live record while it runs."""
+
+    def test_a_job_of_two_writers_holds_one_overlap_then_one_trial_before_done(self):
+        from apilane import trial as TRIAL
+        real, seen = TRIAL.run, []
+
+        def run(**kw):
+            seen.append(self.live())
+            rec = {"id": "c1", "folder": RUNS.folder(self.roots, "c1"), "end": None,
+                   "start": {"pid": os.getpid(), "session": "sess-1"}}
+            seen.append(RUNS.row(self.roots, rec, lambda *a: True))
+            return real(**kw)
+        with mock.patch.object(TRIAL, "run", run):
+            res = self.go()
+        ev = self.job_events()
+        self.assertEqual([e["n"] for e in ev], list(range(1, len(ev) + 1)))
+        names = [e["event"] for e in ev]
+        self.assertEqual((names.count("overlap"), names.count("trial")), (1, 1), names)
+        last_end = max(i for i, n in enumerate(names) if n == "shard.end")
+        self.assertLess(last_end, names.index("overlap"))
+        self.assertLess(names.index("overlap"), names.index("trial"))
+        self.assertEqual(names[-1], "done")
+        as_read = lambda obj: json.loads(json.dumps(PROG.clean(obj)))   # noqa: E731
+        self.assertEqual(ev[names.index("overlap")]["overlap"], as_read(res.overlap))
+        self.assertEqual(ev[names.index("trial")]["trial"], as_read(res.trial))
+        self.assertTrue(res.trial and res.trial.get("branch") == "c1-trial", res.trial)
+        self.assertEqual(seen[0]["phase"], "trial")
+        self.assertEqual(seen[1]["phase"], "trial")         # `fanout status`'s row
+        from apilane import cli as CLI
+        self.assertEqual(CLI.trial_line(seen[1]), "trial merge: running")
+        self.assertNotIn("phase", self.live())      # the trial ended: no job-level phase
+
+    def test_a_job_of_one_writer_holds_neither(self):
+        self.go(shards=1)
+        names = [e["event"] for e in self.job_events()]
+        self.assertNotIn("overlap", names)
+        self.assertNotIn("trial", names)
+        self.assertEqual(names[-1], "done")
+
+
 class WatchTest(Job):
     def watch(self, since=0, alive=True, as_json=True):
         out, err = io.StringIO(), []
