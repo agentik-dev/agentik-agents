@@ -722,11 +722,12 @@ def end_groups(roots, fid, alive, *, killpg=os.killpg, sleep=time.sleep, clock=t
     return len(found)
 
 
-def stop(roots, word, *, session, alive=None, kill=os.kill, killpg=os.killpg, wait_sec=STOP_SEC,
+def stop(roots, word, *, session, alive=None, kill=os.kill, killpg=os.killpg, wait_sec=None,
          clock=time.monotonic, sleep=time.sleep):
-    """{kind, run, ...}: SIGTERM then SIGCONT to a live run, then as `wait` for 10 s; `deaf` when
-    it still runs then, its shards' groups ended; `orphans` when its process was gone. It
-    appends nothing to the day's log."""
+    """{kind, run, ...}: SIGTERM then SIGCONT to a live run, then as `wait` for `STOP_SEC`, and
+    for a run with a writing shard as long again as the lane's commit waits on git's held lock
+    (al21b R10); `deaf` when it still runs then, its shards' groups ended, `waited` the seconds
+    it waited; `orphans` when its process was gone. It appends nothing to the day's log."""
     alive = _alive(alive)
     run = resolve(roots, word, session, alive, "stop")
     fid = run["id"]
@@ -744,9 +745,14 @@ def stop(roots, word, *, session, alive=None, kill=os.kill, killpg=os.killpg, wa
                 kill(pid, sig)
             except OSError:
                 pass
+        if wait_sec is None:
+            from apilane import write as _write
+            wait_sec = STOP_SEC + (_write.LOCK_RETRY_SEC if _write_shards(roots, run) else 0)
+        t0 = clock()
         out = wait(roots, fid, session=session, timeout=wait_sec, alive=alive, clock=clock,
                    sleep=sleep)
         out["sent"] = pid
+        out["waited"] = max(0.0, clock() - t0)
         if out["kind"] == "running":
             out["kind"] = "deaf"
             out["groups"] = end_groups(roots, fid, alive, killpg=killpg, sleep=sleep, clock=clock)

@@ -203,14 +203,44 @@ def check_plan(job, lane, roots):
                               setting="api." + setting)
     rounds, wall, memory, cjobs = _runs.check_caps(job, lane)
     entries = _check.lane_path()
+    # al21b review 1 B2: what `check.run` would refuse from the job's own words is refused here,
+    # before anything is reserved: each variable (`check.env`), each command (`check.command`),
+    # and a command whose argv and variables alone pass the system's limit
+    extra = _check.pairs(c.get("env") or {})
+    env_bytes = sum(len(os.fsencode(k)) + len(os.fsencode(v)) + 2 * (1 + 8) for k, v in extra)
     shards = []
     for s in job.shards:
         cmds = _job.shard_check(job, s)
-        shards.append([_check.resolve(list(a), entries, roots.home)[0] for a in cmds]
-                      if cmds else None)
+        got = []
+        for a in cmds or ():
+            argv = _check.resolve(list(a), entries, roots.home)[0]
+            size = env_bytes + sum(len(os.fsencode(w)) + 1 + 8 for w in argv)
+            if size > _check.ARG_ROOM:
+                raise _check.CheckError(
+                    "check.command", command=_check._shown(list(a))[:200],
+                    why="%d bytes of argv and variables, past the system's limit of %d"
+                    % (size, _check.ARG_ROOM))
+            got.append(argv)
+        shards.append(got if cmds else None)
     n, sec = _runs.check_bound(job, lane)
     return {"wall_sec": wall, "memory_mb": memory, "rounds": rounds, "jobs": cjobs,
             "env": sorted((c.get("env") or {}).keys()), "bound_sec": sec, "shards": shards}
+
+
+def check_on_file(roots):
+    """What the probe record says of the check pass, running nothing (al21b review 1 N4, N5):
+    None where it holds no pass of this platform, backend and plugin version (the run makes it
+    first), else the names that failed, empty where it is proved."""
+    import sys
+    from apilane import probe, wall
+    rec = probe.read(roots) or {}
+    c = rec.get("check")
+    if not (isinstance(c, dict) and c.get("platform") == sys.platform
+            and c.get("backend") == wall.backend() and c.get("version") == probe.plugin_version()):
+        return None
+    if probe.check_verdict(rec):
+        return []
+    return list(probe.check_failed(rec) or []) or ["the pass"]
 
 
 def check_probe(roots, wrap):

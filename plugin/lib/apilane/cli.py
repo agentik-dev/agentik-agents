@@ -269,6 +269,15 @@ def fanout(rest, roots, lane, parts, stdin, stdout, err, child=None, t=None):
     job = parts.parse(args, stdin=stdin)
     plan = parts.plan(job, lane=lane, roots=roots)
     from apilane import fanout as _fanout
+    # al21b review 1 N4, N5: the probe record's verdict on the check pass, read and never run, is
+    # judged here, so the dry run and a detached job's parent refuse as the run would; where the
+    # record holds no pass, the run makes it first
+    owed = False
+    if plan.get("check") is not None:
+        failed = _fanout.check_on_file(roots)
+        if failed:
+            raise _fanout.FanoutError("check.unproved", failed=", ".join(failed))
+        owed = failed is None
     # the job as asked runs and is handed to a detached child: its plan raises it to its floors and
     # judges the hard bounds on what it asked (al17 B1, review 1 F1)
     ends = None
@@ -294,6 +303,8 @@ def fanout(rest, roots, lane, parts, stdin, stdout, err, child=None, t=None):
         else:
             stdout.write(ends + "\n")
     stdout.flush()
+    if dry and owed:
+        err(messages.say("check.owed"))
     if dry:
         from apilane import key as _key
         if _key.missing(roots):
@@ -785,7 +796,8 @@ def show(verb, res, as_json, timeout, stdout, err):
                              log_text="; its log: %s" % run["log"] if run["log"] else ""))
             rc = 1
         elif kind == "deaf":
-            err(messages.say("run.deaf", id=fid, after=runs.secs(runs.STOP_SEC), groups=groups,
+            err(messages.say("run.deaf", id=fid, after=runs.secs(round(res.get("waited", runs.STOP_SEC))),
+                             groups=groups,
                              s="" if groups == 1 else "s"))
             rc = 124
         else:

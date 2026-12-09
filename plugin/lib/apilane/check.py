@@ -646,7 +646,15 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
                          why="commands that are no list of commands")
     if not commands:
         raise CheckError("check.command", command="[]", why="no command")
-    plan = [resolve(argv, entries, home) for argv in commands]
+    plan = []
+    for n, argv in enumerate(commands, 1):
+        try:
+            plan.append(resolve(argv, entries, home))
+        except CheckError as e:
+            # al21b review 1 B3: a resolver's refusal names its command by number, before any ran
+            e.fields.update(number=n, ran=0)
+            e.records = []
+            raise
     extra = pairs(env)
     given = worktree
     # each folder is read by `lstat` as given before its real path is taken (review 1's B1)
@@ -700,7 +708,14 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
                              % (size, ARG_ROOM))
         return cmd
 
-    cmds = [build(argv, folder, n) for n, (argv, folder) in enumerate(plan, 1)]
+    cmds = []
+    for n, (argv, folder) in enumerate(plan, 1):
+        try:
+            cmds.append(build(argv, folder, n))
+        except CheckError as e:
+            e.fields.update(number=n, command=_shown(argv)[:200], ran=0)
+            e.records = []
+            raise
     # every refusal is above, but a swapped folder's; the lane makes folders only from here
     if int(round_no) == 1:
         _make_folders(check_dir)

@@ -360,7 +360,7 @@ def nested(tree, changed, ignored):
         p = os.path.join(tree, name)
         if _gitpart(rel) or rel.endswith("/"):
             bad.append(name)
-        if os.path.isdir(p) and not os.path.islink(p):
+        if _real_parts(tree, name) and os.path.isdir(p) and not os.path.islink(p):
             bad.append(name)
             bad += [r for r in _walk(tree, name) if _gitpart(r)]
     return sorted(set(bad))
@@ -383,6 +383,10 @@ def _gate_lines(path, follow=True):
             raw = fh.read(LIST_CAP)
     except OSError:
         return []
+    return _lines(raw)
+
+
+def _lines(raw):
     out = []
     for line in raw.decode("utf-8", "replace").splitlines():
         line = line.strip()
@@ -480,13 +484,75 @@ def user_lines(home):
     return out
 
 
-def gated(tree, repo, home, changed):
+def _real_parts(tree, rel):
+    """True where every part of `rel` but the last is a real folder under `tree` by `lstat`,
+    with no link on the way (al21b review 1 B4): a path is never opened through a link."""
+    parts = [x for x in rel.rstrip("/").split("/") if x]
+    at = tree
+    for part in parts[:-1]:
+        at = os.path.join(at, part)
+        try:
+            if not stat.S_ISDIR(os.lstat(at).st_mode):
+                return False
+        except OSError:
+            return False
+    return True
+
+
+def own_gates(tree):
+    """(lines, odd): the worktree's own `.claude/edit-gates`, read only where `lstat` says
+    `.claude` is a real folder and `edit-gates` a regular file, opened with `O_NOFOLLOW` from
+    the folder's own descriptor; `odd` names the path where either is a link or another kind,
+    which the screen refuses as it refuses a link (al21b review 1 B4)."""
+    folder = os.path.join(tree, ".claude")
+    try:
+        mode = os.lstat(folder).st_mode
+    except FileNotFoundError:
+        return [], []
+    except OSError:
+        return [], [".claude"]
+    if not stat.S_ISDIR(mode):
+        return [], [".claude"]
+    try:
+        mode = os.lstat(os.path.join(folder, "edit-gates")).st_mode
+    except FileNotFoundError:
+        return [], []
+    except OSError:
+        return [], [".claude/edit-gates"]
+    if not stat.S_ISREG(mode):
+        return [], [".claude/edit-gates"]
+    try:
+        dfd = os.open(folder, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0))
+    except OSError:
+        return [], [".claude"]
+    try:
+        if os.open in os.supports_dir_fd:
+            fd = os.open("edit-gates", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+        else:
+            fd = os.open(os.path.join(folder, "edit-gates"),
+                         os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return [], [".claude/edit-gates"]
+    finally:
+        os.close(dfd)
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                return [], [".claude/edit-gates"]
+            raw = fh.read(LIST_CAP)
+    except OSError:
+        return [], [".claude/edit-gates"]
+    return _lines(raw), []
+
+
+def gated(tree, repo, home, changed, mine=None):
     """R10 c: each changed path the lane's fixed names hold, or that the session plugin's
     matcher would gate as the file `<repo>/<rel>`, the worktree's own list read as the repo's:
     the repo's list matches `rel`, a folder's list the path from that folder, and the user's
     list the absolute path. Written here; nothing is imported from another plugin."""
     fold = _folds(tree)
-    mine = _gate_lines(os.path.join(tree, ".claude", "edit-gates"), follow=False)
+    if mine is None:
+        mine = own_gates(tree)[0]
     above = gate_lists(repo, home)
     user = user_lines(home)
     bad = []
@@ -539,6 +605,9 @@ def kinds(tree, changed, key):
     needles = [KEY_PREFIX] + ([key.encode()] if key else [])
     for rel in changed:
         p = os.path.join(tree, rel)
+        if not _real_parts(tree, rel):  # B4: a folder on the way became a link or another kind
+            kind.append(rel)
+            continue
         try:
             mode = os.lstat(p).st_mode
         except FileNotFoundError:
@@ -643,8 +712,8 @@ def ignored_gits(tree, ignored):
         if _gitpart(name):
             bad.append(name)
         p = os.path.join(tree, name)
-        try:
-            folder = stat.S_ISDIR(os.lstat(p).st_mode)
+        try:        # B4: walked only where no folder on the way is a link
+            folder = _real_parts(tree, name) and stat.S_ISDIR(os.lstat(p).st_mode)
         except OSError:
             folder = False
         if folder:
@@ -692,7 +761,11 @@ def _settle(w, *, state, label, run, key, home, commit_step, shard_type="impleme
     if bad:
         rec.update(commit="refused:nested", refused=bad)
         return rec
-    bad = gated(tree, w["repo"], home, changed)
+    mine, bad = own_gates(tree)
+    if bad:         # al21b review 1 B4: refused as a link a helper made is refused
+        rec.update(commit="refused:kind", refused=bad)
+        return rec
+    bad = gated(tree, w["repo"], home, changed, mine=mine)
     if bad:
         rec.update(commit="refused:gated", refused=bad)
         return rec

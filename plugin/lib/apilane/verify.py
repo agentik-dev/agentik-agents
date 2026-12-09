@@ -18,11 +18,12 @@ tree is committed and run once more on the committed tree. It returns the write 
 
 import json
 import os
+import stat
 import threading
 import types as _pytypes
 
 WHYS = ("no-check", "empty", "refused", "failed", "cut:wall", "cut:memory", "rounds", "budget",
-        "no-progress", "unstable", "stopped", "bound")
+        "no-progress", "unstable", "stopped", "bound", "git")
 FLOOR_PART = 0.1        # a mend turn starts only where a tenth of the type's floor is left (N9)
 WAIT_SEC = 0.2
 
@@ -82,7 +83,7 @@ def mend_prompt(prompt, *, turn, left, paths, rec):
     if rec.get("cut") in ("wall", "memory"):
         how = "was cut at the check's %s cap" % ("wall-clock" if rec["cut"] == "wall" else "memory")
     elif rec.get("refused"):
-        how = "was refused by the lane: %s" % rec["refused"]
+        how = "was refused by the lane: %s" % str(rec["refused"]).rstrip(".")
     else:
         how = "exited %s" % rec.get("exit")
     tail = messages.control_text(rec.get("tail") or "")
@@ -137,8 +138,51 @@ def _refusal_rec(e, argv):
             "log": None, "refused": _check.refusal_text(e)}
 
 
+def _gone(w):
+    """True where the shard's worktree or its branch is gone (R10), told by `lstat` of the
+    worktree and git's answer for the branch, asked after git refused a commit (review 1 B5)."""
+    from apilane import write as _write
+    try:
+        if not stat.S_ISDIR(os.lstat(w["worktree"]).st_mode):
+            return True
+    except OSError:
+        return True
+    rc, _o, _e = _write.git(w.get("repo") or w["worktree"], "rev-parse", "--verify", "--quiet",
+                            "refs/heads/%s" % w.get("branch"))
+    return rc != 0
+
+
 def steps(ctx, slot, state):
-    """The shard's steps after its first turn (R4); its write record with `verify`."""
+    """The shard's steps after its first turn (R4); its write record with `verify`. A raise in
+    them that is no `CheckError` still leaves a record of what the branch holds (review 1 N1)."""
+    from apilane import write as _write
+    box = {"rec": None, "end": None}
+    try:
+        return _steps(ctx, slot, state, box)
+    except Exception as e:   # noqa: BLE001 -- the record says it; the others go on
+        w = slot.w
+        tree = w["worktree"]
+        rec = dict(box["rec"] or dict(w, head=w.get("from_sha"), paths=[], ignored=[],
+                                      commit="none", refused=[], state=state))
+        rec.update(state="failed", error="error:%s" % type(e).__name__)
+        got = _write.head(tree)
+        if got:
+            rec["head"] = got
+        try:
+            paths = _write.branch_paths(tree, w.get("from_sha"))
+        except Exception:   # noqa: BLE001
+            paths = None
+        if paths is not None:
+            rec["paths"] = sorted(_write.shown(p) for p in paths)
+            if rec.get("commit") == "none" and paths:
+                rec["commit"] = "ok"
+        end = box["end"] or {"made": 0, "last": []}
+        rec["verify"] = {"proof": "unverified", "why": "state:failed", "rounds": end["made"],
+                         "commands": end["last"]}
+        return rec
+
+
+def _steps(ctx, slot, state, box):
     from apilane import types as _types, write as _write
     w = slot.w
     tree = w["worktree"]
@@ -146,7 +190,9 @@ def steps(ctx, slot, state):
     commands = [list(a) for a in slot.cmds]
     raw, error = slot.turn if slot.turn is not None else (None, None)
     spent, est = _cost(raw, slot.grant) if slot.turn is not None else (float(slot.grant), True)
-    end = {"state": state, "raw": raw, "turns": 1, "made": 0, "last": [], "fails": 0}
+    end = {"state": state, "raw": raw, "turns": 1, "made": 0, "last": [], "fails": 0,
+           "keep": None}
+    box["end"] = end
 
     def settle(st, label=None):
         rec = ctx.settle(w, state=st, label=label or slot.shard.label, run=slot.run, key=ctx.key,
@@ -155,12 +201,19 @@ def steps(ctx, slot, state):
             got = _write.head(tree)
             if got:
                 rec["head"] = got
+        box["rec"] = rec
         return rec
 
     def done(rec, why, final=None):
         st = final or end["state"]
-        if rec.get("commit") == "refused:git":      # R10: the worktree or branch went away
-            st, why = "failed", why or "state:failed"
+        if rec.get("commit") == "refused:git":
+            if _gone(w):            # R10: the worktree or branch went away
+                st, why = "failed", why or "state:failed"
+            else:                   # B5: git's lock held past the retry; the turn's state stands
+                why = "stopped" if ctx.stop.is_set() else "git"
+                got = _write.head(tree)
+                if got:
+                    rec["head"] = got
         rec["state"] = st
         try:
             paths = _write.branch_paths(tree, w.get("from_sha"))
@@ -184,7 +237,7 @@ def steps(ctx, slot, state):
             reason=getattr(last, "reason", None) if st == getattr(last, "state", None) else None,
             result_path=getattr(last, "result_path", None),
             model=getattr(last, "model", None)), error if end["turns"] == 1 else None)
-        _note_run(ctx, slot, spent, est, end["turns"])
+        _note_run(ctx, slot, spent, est, end["turns"], end["keep"])
         return rec
 
     def stopped():
@@ -203,10 +256,16 @@ def steps(ctx, slot, state):
         return done(rec, "state:%s" % state)
     if rec.get("state") == "empty":
         return done(rec, "empty", final="ok")
-    rerun = False
+    rerun = True        # R4 f: one re-run a shard, spent by the first passing check that changes
     while True:
         if stopped():
             return done(settle("ok"), "stopped")
+        try:
+            have = _write.branch_paths(tree, w.get("from_sha"))
+        except Exception:   # noqa: BLE001 -- git cannot say; the check runs
+            have = None
+        if have is not None and not have:   # B6: the branch holds no change; nothing to check
+            return done(rec, "empty")
         try:
             before = set(_write.listing(tree)[0])
         except _write.WriteError:
@@ -214,7 +273,7 @@ def steps(ctx, slot, state):
         if not _acquire(ctx):
             return done(settle("ok"), "stopped")
         try:
-            results = _check_once(ctx, slot, commands, tree, run_dir, end["made"] + 1)
+            results, code = _check_once(ctx, slot, commands, tree, run_dir, end["made"] + 1)
         finally:
             _release(ctx)
         end["made"] += 1
@@ -234,17 +293,18 @@ def steps(ctx, slot, state):
         changed = crec.get("commit") == "ok"
         if stopped() or any(r.get("cut") == "stopped" for r in results):
             return done(crec, "stopped")
+        if code is not None:    # B2: the lane refused the check; no turn can mend the lane
+            return done(crec, "check-refused:%s" % code)
         passed = len(results) == len(commands) and all(
             r.get("exit") == 0 and not r.get("cut") and not r.get("refused") for r in results)
         if passed:
             if not changed:
                 return done(crec, None)
-            if rerun:
+            if not rerun:       # B1: the re-run is spent; a second change is unstable
                 return done(crec, "unstable")
-            rerun = True        # R4 f: the commands once more, on the committed tree
+            rerun = False
             continue
-        rerun = False
-        end["fails"] += 1
+        end["fails"] += 1       # a failing re-run is a failed round, as any other
         bad = results[-1] if results else {}
         if end["fails"] >= ctx.rounds:
             if ctx.rounds > 1:
@@ -257,19 +317,23 @@ def steps(ctx, slot, state):
             return done(crec, "budget")
         if stopped():
             return done(crec, "stopped")
+        if end["keep"] is None:     # N6: run.json keeps round 1's start and grant
+            end["keep"] = _first_run(ctx, slot)
         end["turns"] += 1
         try:
             paths = _write.branch_paths(tree, w.get("from_sha")) or []
         except Exception:   # noqa: BLE001
             paths = []
-        prompt = mend_prompt(getattr(slot, "prompt0", None) or slot.shard.prompt, turn=end["turns"], left=ctx.rounds - end["fails"],
+        prompt = mend_prompt(getattr(slot, "prompt0", None) or slot.shard.prompt,
+                             turn=end["turns"], left=ctx.rounds - end["fails"],
                              paths=[_write.shown(p) for p in paths], rec=bad)
         kwargs = dict(ctx.kwargs, write=w)
         ctx.emit("shard.mend", run=slot.run, turn=end["turns"])
         try:
+            # N8: the turn reads the stop once its process is recorded, and ends its group
             raw2 = ctx.run_shard(slot.shard._replace(prompt=prompt), grant_usd=left,
                                  fanout=ctx.job.id, number=slot.number, turn=end["turns"],
-                                 **kwargs)
+                                 stop=ctx.stop, keep=end["keep"], **kwargs)
         except Exception:   # noqa: BLE001 -- a turn that raises is a failed turn
             raw2 = _pytypes.SimpleNamespace(state="failed", cost_usd=None, estimated=True)
         c2, e2 = _cost(raw2, left)
@@ -316,28 +380,49 @@ def _release(ctx):
 
 
 def _check_once(ctx, slot, commands, tree, run_dir, round_no):
-    """One run of the commands; a refusal after a command ran keeps the records of the ones
-    that did (N4) and is the round's last record."""
+    """(records, code): one run of the commands, and the code of the lane's refusal where the
+    runner refused (B2), else None. A refusal keeps the records of the commands that ran (N4)
+    and is the round's last record, under the refused command's own argv (B3)."""
     from apilane import check as _check
     try:
         return ctx.check_run(commands, worktree=os.path.realpath(tree), run_dir=run_dir,
                              dirs=list(getattr(ctx.job, "dirs", ()) or ()), env=ctx.env,
                              wall_sec=ctx.wall_sec, memory_mb=ctx.memory_mb, round_no=round_no,
-                             key=ctx.key, wrap=ctx.wrap, stop=ctx.stop, home=ctx.roots.home)
+                             key=ctx.key, wrap=ctx.wrap, stop=ctx.stop,
+                             home=ctx.roots.home), None
     except _check.CheckError as e:
-        n = e.fields.get("number") or 1
-        argv = commands[n - 1] if 0 < n <= len(commands) else commands[0]
-        return list(getattr(e, "records", None) or []) + [_refusal_rec(e, argv)]
+        n = e.fields.get("number")
+        if isinstance(n, int) and 0 < n <= len(commands):
+            argv = commands[n - 1]
+        else:       # raised before any command was named: the whole list was refused
+            argv = commands[0] if len(commands) == 1 else []
+        return list(getattr(e, "records", None) or []) + [_refusal_rec(e, argv)], e.code
 
 
-def _note_run(ctx, slot, spent, est, turns):
-    """run.json's cost is every turn's, and it counts the turns."""
+RUN_KEPT = ("started", "grant_usd")
+
+
+def _first_run(ctx, slot):
+    """run.json's `started` and `grant_usd` of round 1, kept through every mend turn (N6)."""
+    path = os.path.join(ctx.roots.state, "runs", slot.run, "run.json")
+    try:
+        with open(path) as fh:
+            rec = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    return {k: rec[k] for k in RUN_KEPT if isinstance(rec, dict) and k in rec}
+
+
+def _note_run(ctx, slot, spent, est, turns, keep=None):
+    """run.json's cost is every turn's, it counts the turns, and it keeps round 1's start and
+    grant; its `pid` and `pid_started` are the live turn's."""
     from apilane import run as _run
     path = os.path.join(ctx.roots.state, "runs", slot.run, "run.json")
     try:
         with open(path) as fh:
             rec = json.load(fh)
         rec.update(cost_usd=round(spent, 6), turns=turns, **({"estimated": True} if est else {}))
+        rec.update(keep or {})
         _run._write_json(path, rec)
     except (OSError, ValueError):
         pass

@@ -275,6 +275,8 @@ TEXTS = {
     "check.unproved": "%s: the job names a check, and the check step is not proved here ({failed} "
                       "failed); a check runs only where the probe proved the sandbox. Nothing ran; "
                       '"agentik agents api probe" says why.' % DOOR,
+    "check.owed": "check: the probe's check pass is owed here; the run makes it first and refuses "
+                  "the job where it fails.",
     "check.env": "%s: the check's variable {name} is refused: {why}. Nothing ran." % DOOR,
     "check.folder": "%s: the check's folder {path} is refused: {why}. Nothing ran." % DOOR,
     # the first run, and api status
@@ -407,7 +409,7 @@ def proof_text(w):
         return "verified, %d command%s, round %d" % (len(cmds), "" if len(cmds) == 1 else "s",
                                                      v.get("rounds") or 0)
     out = "edited, not verified (%s)" % control_text(str(v.get("why")))
-    bad = verify.failing(v)
+    bad = verify.failing(v) if v.get("why") != "empty" else None   # B6: nothing to name
     if bad:
         how = ("refused" if bad.get("refused") else "cut %s" % bad["cut"] if bad.get("cut")
                else "exit %s" % bad.get("exit"))
