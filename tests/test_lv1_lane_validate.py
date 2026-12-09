@@ -225,8 +225,14 @@ if a[:1] == ["fanout"] and len(a) >= 2:
             refuse("write.repo", repo=job["repo"], why="not listed")
         if len(job["shards"]) > 1 and not SCEN.get("several"):
             refuse("write.shape", shards=2)
+    HOMES = dict(home=os.environ["HOME"], account=os.environ["HOME"], path=os.environ["HOME"] + "/.config/x.yaml",
+                 line=3, why="a reason")
     for code in ends(job["id"], "refuse"):
-        refuse(code, budget_usd=5.0, day_sum_usd=70.0, hard_usd=75.0, max_day_usd=50.0, config="/nowhere/config.yaml")
+        refuse(code, budget_usd=5.0, day_sum_usd=70.0, hard_usd=75.0, max_day_usd=50.0, config="/nowhere/config.yaml",
+               **HOMES)
+    if "--dry-run" not in flags:
+        for code in ends(job["id"], "refuse_run"):      # refused at the start, after a dry run passed
+            refuse(code, **HOMES)
     grants = [FLOORS[s["type"]] for s in job["shards"]]
     if "--dry-run" in flags:
         print(json.dumps({"schema": "agentik.fanout/1", "plan": {
@@ -913,7 +919,7 @@ class ReadingScoreTest(unittest.TestCase):
 class SourceTest(unittest.TestCase):
     """Acceptance: the script holds no network call and no `import` outside the standard library."""
 
-    STDLIB = {"fcntl", "io", "json", "math", "os", "platform", "random", "re", "secrets", "shutil", "signal",
+    STDLIB = {"fcntl", "io", "json", "math", "os", "platform", "pwd", "random", "re", "secrets", "shutil", "signal",
               "statistics", "string", "subprocess", "sys", "tarfile", "tempfile", "threading", "time"}
 
     def test_imports_and_no_network(self):
@@ -959,6 +965,31 @@ class RefusalTest(unittest.TestCase):
                                 check="writer", detail="d", platform="Linux", store="/s", **{"from": "main"})
             self.assertEqual(LV.refusal(text), c, text)
         self.assertEqual(LV.refusal("a sentence the lane never says"), "other")
+
+    def test_every_lane_sentence_reads_as_its_own_code_or_other(self):
+        """Review 2 note 9: every `agentik agents:` sentence, never another sentence's code."""
+        sys.path.insert(0, os.path.join(REPO, "plugin", "lib"))
+        from apilane import messages
+        fields = dict(budget_usd=5.0, day_sum_usd=70.0, hard_usd=75.0, max_day_usd=50.0, max_fanout_usd=20.0,
+                      type="haiku", repo="/r", why="not listed", shards=2, field="check", id="lv-x",
+                      day="2026-12-08", path="/p", config="/c.yaml", check="writer", detail="d", platform="Linux",
+                      store="/s", home="/h", account="/a", line=3, **{"from": "main"})
+        seen = 0
+        for code in sorted(messages.TEXTS):
+            for text in (messages.say(code), messages.say(code, **fields)):
+                if not text.startswith("agentik agents:"):
+                    continue
+                seen += 1
+                self.assertIn(LV.refusal(text), (code, "other"), "%s: %s" % (code, text))
+        self.assertGreater(seen, 30)
+        for code in ("home.none", "home.differs", "config.fault"):
+            self.assertEqual(LV.refusal(messages.say(code, **fields)), code)
+
+    def test_the_line_writes_the_home_as_tilde(self):
+        home = os.path.expanduser("~")
+        self.assertEqual(LV.said("\nagentik agents: HOME is %s/x, and %s.\nmore\n" % (home, home)),
+                         "agentik agents: HOME is ~/x, and ~.")
+        self.assertIsNone(LV.said(""))
 
 
 class UnscoredTest(Bench):
@@ -1008,6 +1039,30 @@ class RefusedRunTest(Bench):
         rc, out, _e = self.lv("preflight", "--home-dir", self.fixture)
         self.assertEqual(rc, 3, out)
         self.assertIn("step (session): the probe's writer pass for mend is owed", out)
+
+    def test_a_refusal_keeps_the_lanes_line(self):
+        """Review 2 B1: stderr in raw/<id>.err.txt, the first line in the record, the report and the exit-3 line."""
+        self.scenario({"refuse": {"-a1": "claude.none"}, "refuse_run": {"-a2": "home.differs", "-b1-r1": "config.fault"}})
+        rc, out, err = self.run_lv("--budget-usd", "50", "--repeat", "1", "--only", "a1", "--only", "a2", "--only", "b")
+        self.assertEqual(rc, 3, err)
+        for code in ("other", "home.differs", "config.fault"):
+            self.assertIn("- job refused %s: 1" % code, out)
+        self.assertNotIn("lane.off", out)
+        lines = {"a1": "a1 refused other: agentik agents: no claude CLI on PATH",
+                 "a2": "a2 refused home.differs: agentik agents: the API lane is off under this HOME: HOME is ~,",
+                 "b": "b1-r1 refused config.fault: agentik agents: the API lane is off: ~/.config/x.yaml line 3"}
+        for p, line in lines.items():
+            self.assertIn("- " + line, out)
+            self.assertIn("lane-validate: " + line, err)
+            job = [j for j in self.phase(p)["jobs"] if j["state"] == "refused"][0]
+            self.assertIn(line.split(": ", 1)[1], job["said"])
+            with open(os.path.join(self.out, "raw", job["id"] + ".err.txt")) as fh:
+                self.assertIn(line.split(": ", 1)[1].split(" ~")[0], fh.read())
+        for name in os.listdir(os.path.join(self.out, "raw")):
+            if name.endswith(".err.txt"):
+                with open(os.path.join(self.out, "raw", name)) as fh:
+                    self.assertNotIn(self.home, fh.read(), name)
+        self.assertNotIn(self.home, err + "".join(l for l in out.splitlines() if " refused " in l))
 
     def test_a_refused_phase_is_left_and_run_again(self):
         self.scenario({"refuse": {"-a2": "budget.day", "-b3-r1": "budget.day"}})

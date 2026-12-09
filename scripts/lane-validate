@@ -32,6 +32,7 @@ import json
 import math
 import os
 import platform
+import pwd
 import random
 import re
 import secrets
@@ -257,19 +258,42 @@ def dry(path):
 REFUSALS = (("the day's hard bound", "budget.day"), ("the fan-out's hard bound", "budget.fanout"),
             ("the writing type is off", "write.off"), ("is not a repo the writing type may write", "write.repo"),
             ("a writing job holds exactly one shard", "write.shape"), ("is not a local branch of", "write.from"),
-            ("is not a shard type", "job.type"), ("the API lane is off", "lane.off"),
+            ("is not a shard type", "job.type"), ("has no absolute home in the password database", "home.none"),
+            ("the API lane is off under this HOME", "home.differs"), ("Nothing runs until it is mended", "config.fault"),
+            ("the API lane is off", "lane.off"),
             ("no wall is proved on", "wall.platform"), ("no API key is stored", "key.none"),
             ("check failed", "probe.fail"), ("is already in the log for", "id.used"),
             ("is taken:", "id.taken"), ("is wrong:", "job.shape"))
 
 
 def refusal(err):
-    """A refusal's code, from its stderr text: the lane prints refusals as text, never JSON."""
+    """A refusal's code, from its stderr text: the lane prints refusals as text, never JSON. A
+    sentence the table does not know is `other`; its line is kept by `said` (review 2 B1)."""
     t = err or ""
     for words, c in REFUSALS:
         if words in t:
             return c
     return "other"
+
+
+def tilde(text):
+    """`text` with the home, HOME's and the account's, written as `~`."""
+    homes = {os.environ.get("HOME") or ""}
+    try:
+        homes.add(pwd.getpwuid(os.getuid()).pw_dir or "")
+    except (KeyError, OSError):
+        pass
+    for h in sorted((h.rstrip("/") for h in homes if len(h.rstrip("/")) > 1), key=len, reverse=True):
+        text = re.sub(re.escape(h) + r"(?=/|\b|\Z)", "~", text)
+    return text
+
+
+def said(err):
+    """A refusal's first line as the lane printed it, the home written as `~` (review 2 B1)."""
+    for line in (err or "").splitlines():
+        if line.strip():
+            return tilde(line.strip())[:400]
+    return None
 
 
 # -- the fixture ----------------------------------------------------------------------------------
@@ -897,6 +921,12 @@ class Run:
             with open(os.path.join(self.out, "raw", "%s.out.txt" % jid), "a") as fh:
                 fh.write(text[:OUT_CAP] + ("" if text.endswith("\n") else "\n"))
 
+    def keep_err(self, jid, err):
+        """A refusal's stderr as the lane printed it (review 2 B1)."""
+        if err:
+            with open(os.path.join(self.out, "raw", "%s.err.txt" % jid), "a") as fh:
+                fh.write(tilde(err[:OUT_CAP]) + ("" if err.endswith("\n") else "\n"))
+
     def check(self, worst):
         if self.booked + sum(self.inflight.values()) + worst > self.budget + 1e-9:
             raise BudgetStop()
@@ -906,8 +936,9 @@ class Run:
         path = self.raw(job["id"] + ".job.json", job)
         rc, plan, err = dry(path)
         if rc != 0:
+            self.keep_err(job["id"], err)
             ph.rec["jobs"].append({"label": label, "id": job["id"], "state": "refused", "refused": refusal(err),
-                                   "booked_usd": 0.0, "worst_usd": None, "wall_sec": None, "shards": []})
+                                   "said": said(err), "booked_usd": 0.0, "worst_usd": None, "wall_sec": None, "shards": []})
             ph.save()
             return None
         return path, plan_worst(plan, job), plan
@@ -919,6 +950,10 @@ class Run:
         LIVE["started"][jid] = worst
 
     def settle(self, ph, label, jid, worst, obj, wall, plan, state="ended", refused=None):
+        if isinstance(refused, tuple):          # (code, the lane's first line)
+            refused, line = refused
+        else:
+            line = None
         """Book one job. Its booked spend is the lane's `spent_usd`, else its shards' costs, else
         (a job the lane cannot return) its most; a job refused before it started books 0."""
         self.raw(jid + ".lane.json", obj if isinstance(obj, dict) else {"none": True})
@@ -932,6 +967,7 @@ class Run:
         elif not isinstance(obj, dict):
             state = "lost"
         entry = {"label": label, "id": jid, "state": state, "refused": refused, "booked_usd": booked,
+                 "said": line if refused else None,
                  "worst_usd": worst, "wall_sec": None if wall is None else round(wall, 1), "shards": shards}
         self.booked += booked
         self.inflight.pop(jid, None)
@@ -965,7 +1001,8 @@ class Run:
             lane(["fanout", "stop", jid], timeout=120)
         obj = ended(rc, out)
         if obj is None and rc == 2 and not out.strip():
-            return None, refusal(err)       # refused before it started: nothing was booked
+            self.keep_err(jid, err)
+            return None, (refusal(err), said(err))      # refused before it started: nothing was booked
         if obj is None and self.detach:
             obj = self.wait_end(jid, since)
         return obj, None
@@ -1401,7 +1438,8 @@ def run_writing(run, key, repeat):
                 rc, out, err = lane(["fanout", path, "--yes", "--detach", "--json"], timeout=300)
                 run.keep(jid, out)
                 if rc == 2 and not out.strip():         # refused before it started: nothing booked
-                    run.settle(ph, label, jid, worst, None, None, plan, refused=refusal(err))
+                    run.keep_err(jid, err)
+                    run.settle(ph, label, jid, worst, None, None, plan, refused=(refusal(err), said(err)))
                     refused.append(label)
                     continue
                 if rc not in (0, 124):                  # lost at its start: booked at its most
@@ -1506,9 +1544,9 @@ def preflight(home, budget=None):
             else:
                 # refused for another reason, such as a bound: the owner's step (review 1 B3)
                 rec["types"][t] = "n/a"
-                refusals.setdefault(c, (err.strip().splitlines() or ["no answer, exit %d" % rc])[0][:300])
-        for c, said in sorted(refusals.items()):
-            steps.append(("owner", "refused", "the lane refused a dry run (%s): %s" % (c, said)))
+                refusals.setdefault(c, tilde((err.strip().splitlines() or ["no answer, exit %d" % rc])[0][:300]))
+        for c, line in sorted(refusals.items()):
+            steps.append(("owner", "refused", "the lane refused a dry run (%s): %s" % (c, line)))
         rec["writer"] = next((w for w in WRITERS if rec["types"].get(w) == "yes"), None)
         if rec["writer"]:
             w = rec["writer"]
@@ -1636,6 +1674,19 @@ def phase_figures(name, rec):
                if j.get("state") != "ended"]}
 
 
+def refused_lines(recs, phases=None):
+    """Each refused job's line, as the lane said it (review 2 B1): `<label> refused <code>: <line>`;
+    with `phases`, only the jobs those phases still leave."""
+    out = []
+    for p, r in recs.items():
+        if r and (phases is None or p in phases):
+            for j in r.get("jobs") or []:
+                if j.get("state") == "refused" and (phases is None or j.get("label") in (r.get("left") or [])):
+                    out.append("%s refused %s: %s" % (j.get("label") or p, j.get("refused") or "other",
+                                                      j.get("said") or "no line kept"))
+    return out
+
+
 def report(d):
     pre = load_record(os.path.join(d, "preflight.json"), PRE_SCHEMA)
     if pre is None:
@@ -1748,6 +1799,8 @@ def report(d):
         if f["unscored"]:
             L.append("- %s: %d unscored: %s" % (p, f["unscored"], ", ".join(
                 "%s %d" % kv for kv in sorted(f["unscored_why"].items()))))
+    for line in refused_lines(recs):
+        L.append("- " + line)
     if not counts and not any(f["unscored"] for f in figs.values()):
         L.append("- none")
     L += ["", "## Spend", ""]
@@ -1963,8 +2016,11 @@ def main(argv, out=sys.stdout, err=sys.stderr):
             left = [p for p in opts["only"]
                     if not (read_json(os.path.join(d, "phase-%s.json" % p)) or {}).get("whole")]
             if left:
+                said_now = refused_lines({p: read_json(os.path.join(d, "phase-%s.json" % p)) for p in left}, left)
                 err.write("lane-validate: the lane refused a job, so nothing of it was booked; the report's "
                           "failures name the reason, and a resume runs it again; left: %s\n" % ", ".join(left))
+                for line in said_now:
+                    err.write("lane-validate: %s\n" % line)
                 rc = 3
         out.write(report(d))
         return rc
