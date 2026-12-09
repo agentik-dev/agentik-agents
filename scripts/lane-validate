@@ -789,18 +789,25 @@ OPUS_TASKS = ("b3", "b5")
 
 
 def score_review(text):
-    """Ruling 3's review score: each seeded defect found by a finding that names its file and a line
-    within NEAR of it, the defects missed, and the findings on the clean file."""
-    found, clean, n = set(), 0, 0
+    """Ruling 3's review score. A finding on the seeded file takes at most one seeded defect: the
+    nearest within NEAR lines that no earlier finding took, a tie to the lower line (review 1 B1).
+    Then the defects missed, the findings on the clean file, and `other`, the findings on the seeded
+    file within NEAR of no defect (review 1 note 2), which do not change the pass."""
+    found, clean, other, n = set(), 0, 0, 0
     for m in FINDING.finditer(text or ""):
         name, line = os.path.basename(m.group(1)), int(m.group(2))
         n += 1
         if name == REVIEW_FILES[0]:
             clean += 1
         elif name == REVIEW_FILES[1]:
-            found |= {d for d in REVIEW_LINES if abs(d - line) <= NEAR}
+            near = sorted((abs(d - line), d) for d in REVIEW_LINES if abs(d - line) <= NEAR)
+            if not near:
+                other += 1
+            free = [d for _far, d in near if d not in found]
+            if free:
+                found.add(free[0])
     k = len(found)
-    return {"found": k, "missed": len(REVIEW_LINES) - k, "clean_findings": clean, "findings": n,
+    return {"found": k, "missed": len(REVIEW_LINES) - k, "clean_findings": clean, "other": other, "findings": n,
             "pass": k == len(REVIEW_LINES) and clean == 0}
 
 
@@ -2019,8 +2026,10 @@ def opus_lines(recs):
                 frac(mend, "pass") if mend else "n/a", usd(med(task_costs(b, t)))))
     rv = [i for i in d.get("items") or [] if i.get("task") == "review"]
     for i in rv:
-        L.append("- review %s: found %s of %d seeded defects, missed %s; findings on the clean file %s%s" % (
+        L.append("- review %s: found %s of %d seeded defects, missed %s; findings on the clean file %s; other "
+                 "findings on the seeded file %s%s" % (
             i.get("label"), na(i.get("found")), len(REVIEW_LINES), na(i.get("missed")), na(i.get("clean_findings")),
+            na(i.get("other")),
             " (unscored: %s)" % i["unscored"] if i.get("unscored") else ""))
     spent = sum(num(j.get("booked_usd")) or 0.0 for j in d.get("jobs") or [])
     L.append("- the cap: %s booked of %s" % (usd(spent), usd(num(d.get("cap_usd")))))
@@ -2702,7 +2711,7 @@ def report(d):
     if recs.get("d"):
         summary["opus"] = {"cap_usd": num(recs["d"].get("cap_usd")), "left": recs["d"].get("left"),
                            "items": [{k: i.get(k) for k in ("label", "task", "pass", "hidden", "found", "missed",
-                                                            "clean_findings", "unscored")}
+                                                            "clean_findings", "other", "unscored")}
                                      for i in recs["d"].get("items") or []]}
     if recs.get("kb") or recs.get("kc"):
         summary["check"] = {t[0]: {k: frac([i for i in (recs.get("kb") or {}).get("items") or [] if i.get("task") == t[0]], k)

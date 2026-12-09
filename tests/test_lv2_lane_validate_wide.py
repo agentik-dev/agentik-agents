@@ -310,6 +310,28 @@ class OpusTest(Bench):
         self.assertEqual((s["found"], s["missed"], s["clean_findings"]), (0, 5, 0))
 
 
+class ReviewScoreTest(unittest.TestCase):
+    """Review 1 B1: a finding takes at most one seeded defect, the nearest within three lines that no
+    earlier finding took; note 2: `other` counts the findings on the seeded file near no defect."""
+
+    def test_three_findings_do_not_score_five(self):
+        self.assertEqual(LV.REVIEW_LINES, [7, 14, 19, 24, 29])
+        s = LV.score_review("tally.py:10: x\ntally.py:16: x\ntally.py:26: x")
+        self.assertEqual((s["found"], s["missed"], s["pass"]), (3, 2, False))
+
+    def test_one_finding_between_two_defects(self):
+        s = LV.score_review("tally.py:17: one finding")       # 14 and 19 are within three: the nearer, 19
+        self.assertEqual((s["found"], s["missed"], s["other"]), (1, 4, 0))
+        s = LV.score_review("tally.py:17: a\ntally.py:17: b")  # the second takes the one left, 14
+        self.assertEqual(s["found"], 2)
+
+    def test_five_exact_findings_and_other(self):
+        s = LV.score_review("\n".join("tally.py:%d: x" % n for n in LV.REVIEW_LINES))
+        self.assertEqual((s["found"], s["missed"], s["other"], s["pass"]), (5, 0, 0, True))
+        s = LV.score_review("\n".join("tally.py:%d: x" % n for n in LV.REVIEW_LINES + [1, 2, 4]))
+        self.assertEqual((s["found"], s["other"], s["pass"]), (5, 2, True))     # 1 and 2 near no defect; 4 is near 7
+
+
 class OperationsTest(Bench):
     """Acceptance: each line of phase e against a scripted lane; a stop that leaves a process is a failure."""
 
