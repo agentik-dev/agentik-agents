@@ -199,7 +199,9 @@ TEXTS = {
                "really complex work.",
     "hook.write": "A writing type, implement on Opus or mend on Sonnet, edits a listed repo, one new "
                   "worktree a shard, and the lane commits each on its own branch; it has no shell "
-                  "and never pushes.",
+                  "and never pushes. A writing job may name a check, commands the lane runs in "
+                  "the worktree after each turn, with a mend turn on a failure; it runs only where "
+                  "the probe proved the sandbox.",
     "hook.platform": "api lane: it cannot turn on here, on {platform}, which has no proved wall; "
                      "while the switch is off, \"agentik agents fanout\" still hands the call to "
                      "the old tool on PATH.",
@@ -222,6 +224,11 @@ TEXTS = {
         "and mend on Sonnet, which edit a repo api.write_repos lists, one new worktree a shard, each committed on its own\n"
         "branch (the job names \"repo\" and \"from\"; its shards are all of a writing type). A shard of any type but explore\n"
         "and mend may carry \"fable\": true, for work that is really complex: it then runs on Fable.\n"
+        # al21b R11: a writing job's check
+        "A writing job may name a check: \"check\": {{\"commands\": [[argv], ...], \"env\", \"wall_sec\", \"memory_mb\",\n"
+        "\"rounds\" (1 to 5, 3), \"jobs\" (1)}}; a shard's own \"check\": {{\"commands\"}} replaces the list. After each turn\n"
+        "the lane runs the commands in the worktree, no network, capped, and on a failure gives the helper a mend turn;\n"
+        "the shard reads verified or edited, not verified (why). It runs only where the probe proved the sandbox.\n"
         # al17 B5: the floors, the soft ceilings and the month, with their figures
         "A job under its floors is raised to them before it runs, with a line saying so: a raise warns and is never refused,\n"
         "past any bound. The floors: mend $3; explore $5; review, analyze, design and implement $10;\n"
