@@ -192,6 +192,19 @@ class MergeTest(Repo):
         self.assertEqual((s["conflicts"], s["merged"], s["parses"]), (0, ["x", "y"], True))
 
 
+    def test_a_name_git_would_quote(self):
+        """Review 1 B5: git's names are read with -z, so `a<newline>b.py` holding `y = (` is compiled,
+        and named with its control character as \\xNN."""
+        units = LV.REPO_FILES["tidepool/units.py"]
+        x = self.branch("x", {"tidepool/units.py": units.replace("both included", "both kept")})
+        y = self.branch("y", {"a\nb.py": "y = (\n", "tidepool/caf\u00e9.py": "z = 1\n"})
+        s = LV.score_merge(self.repo, self.base, [("x", x), ("y", y)], None, ())
+        self.assertEqual((s["merged"], s["parses"], s["broken"]), (["x", "y"], False, ["a\\x0ab.py"]))
+        rec = LV.score_write(self.repo, self.base, LV.TASKS[0], {"commit": "ok", "head": y, "from_sha": self.base},
+                             "", None)
+        self.assertEqual((rec["files"], rec["parses"]), (2, False))
+
+
 class SlicesTest(Bench):
     """Acceptance: phase c on a fake lane with and without several writers a job."""
 

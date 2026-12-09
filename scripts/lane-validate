@@ -1530,8 +1530,8 @@ def score_write(repo, base, task, write, last_text, runner, state="ok"):
          "sandbox": "ok" if runner else "no sandbox", "pass": None}
     gated = False
     if s["landed"] and isinstance(head, str):
-        rc, out = git(repo, "diff", "--no-renames", "--numstat", frm, head)
-        rows = [l.split("\t") for l in out.decode("utf-8", "replace").splitlines() if l.count("\t") >= 2]
+        rc, out = git(repo, "diff", "-z", "--no-renames", "--numstat", frm, head)
+        rows = [l.split("\t", 2) for l in nul_names(out.decode("utf-8", "surrogateescape")) if l.count("\t") >= 2]
         paths = [r[2] for r in rows]
         s["files"] = len(paths)
         s["lines"] = sum(int(r[0]) + int(r[1]) for r in rows if r[0].isdigit() and r[1].isdigit())
@@ -1797,7 +1797,23 @@ def scratch_git(work, home, *args):
            "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"}
     p = subprocess.run(["git", "-C", work] + list(MERGE_C) + list(args), stdin=subprocess.DEVNULL,
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
-    return p.returncode, p.stdout.decode("utf-8", "replace")
+    return p.returncode, p.stdout.decode("utf-8", "surrogateescape")
+
+
+def shown(name):
+    """A file name as a record holds it: each control character, and each byte that is not UTF-8, as
+    `\\xNN` (review 1 B5)."""
+    out = []
+    for c in name:
+        o = ord(c)
+        out.append("\\x%02x" % (o - 0xDC00) if 0xDC80 <= o <= 0xDCFF else
+                   "\\x%02x" % o if o < 32 or 127 <= o < 160 else c)
+    return "".join(out)
+
+
+def nul_names(text):
+    """Names git printed with `-z`, split on NUL, never on a new line (review 1 B5)."""
+    return [n for n in text.split("\0") if n]
 
 
 def merge_branches(repo, base, heads, into):
@@ -1823,9 +1839,9 @@ def merge_branches(repo, base, heads, into):
         if rc == 0:
             out["merged"].append(label)
             continue
-        _rc, names = scratch_git(work, home, "diff", "--name-only", "--diff-filter=U")
+        _rc, names = scratch_git(work, home, "diff", "-z", "--name-only", "--diff-filter=U")
         scratch_git(work, home, "merge", "--abort")
-        out["conflicts"].append({"label": label, "files": sorted(n for n in names.splitlines() if n)})
+        out["conflicts"].append({"label": label, "files": sorted(shown(n) for n in nul_names(names))})
     return out
 
 
@@ -1841,15 +1857,15 @@ def score_merge(repo, base, heads, runner, tasks):
              "sandbox": "ok" if runner else "no sandbox", "pass": None, "error": m["error"]}
         if m["error"]:
             return s
-        _rc, names = scratch_git(m["work"], m["home"], "diff", "--name-only", "--no-renames", base, "HEAD")
-        for rel in names.splitlines():
+        _rc, names = scratch_git(m["work"], m["home"], "diff", "-z", "--name-only", "--no-renames", base, "HEAD")
+        for rel in nul_names(names):
             path = os.path.join(m["work"], rel)
             if rel.endswith(".py") and os.path.isfile(path) and not os.path.islink(path):
                 with open(path, "rb") as fh:
                     try:
-                        compile(fh.read(), rel, "exec")
+                        compile(fh.read(), shown(rel), "exec")
                     except (SyntaxError, ValueError):
-                        s["broken"].append(rel)
+                        s["broken"].append(shown(rel))
         s["parses"] = not s["broken"]
         if runner and tasks:
             tree = os.path.join(tmp, "tree")
