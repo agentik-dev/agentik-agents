@@ -339,13 +339,13 @@ def _steps(ctx, slot, state, box):
             from apilane import check as _check
             now = time.monotonic()
             if n > 1 and told["start"] == n - 1 and told["end"] == n - 2:
-                ctx.event("check.end", run=slot.run, round=round_no, argv=told["argv"], exit=0,
-                          cut=None, seconds=round(now - told["t0"], 3),
+                ctx.event("check.end", run=slot.run, round=round_no, command=n - 1,
+                          argv=told["argv"], exit=0, cut=None, seconds=round(now - told["t0"], 3),
                           log=os.path.join(os.path.realpath(run_dir), _check.LOG,
                                            "round-%d-%d.log" % (run_round, n - 1)))
                 told["end"] = n - 1
             ctx.progress(slot, phase="check", check=_shown(argv)[:200])
-            ctx.event("check.start", run=slot.run, round=round_no, argv=list(argv))
+            ctx.event("check.start", run=slot.run, round=round_no, command=n, argv=list(argv))
             told.update(start=n, t0=now, argv=list(argv))
         try:
             results, code = _check_once(ctx, slot, commands, tree, run_dir, run_round,
@@ -354,11 +354,12 @@ def _steps(ctx, slot, state, box):
             _release(ctx)
         for i, r in enumerate(results, 1):     # what the callback did not say, from the records
             if i > told["start"]:
-                ctx.event("check.start", run=slot.run, round=round_no, argv=r.get("argv"))
+                ctx.event("check.start", run=slot.run, round=round_no, command=i,
+                          argv=r.get("argv"))
                 told["start"] = i
             if i > told["end"]:
-                ctx.event("check.end", run=slot.run, round=round_no, argv=r.get("argv"),
-                          exit=r.get("exit"), cut=r.get("cut"), seconds=r.get("seconds"),
+                ctx.event("check.end", run=slot.run, round=round_no, command=i,
+                          argv=r.get("argv"), exit=r.get("exit"), cut=r.get("cut"), seconds=r.get("seconds"),
                           log=r.get("log"))
                 told["end"] = i
         end["made"] += 1

@@ -122,7 +122,7 @@ def brief(obj):
     """The plain form's one short line of an event."""
     bits = ["%s" % obj.get("n"), str(obj.get("event"))]
     for k in ("run", "label", "phase", "state", "exit", "cut", "seconds", "head", "ok",
-              "failed", "spent_usd", "cost_usd", "turns", "round"):
+              "failed", "spent_usd", "cost_usd", "turns", "round", "command"):
         v = obj.get(k)
         if v is not None and not isinstance(v, (dict, list)):
             bits.append("%s=%s" % (k, v))

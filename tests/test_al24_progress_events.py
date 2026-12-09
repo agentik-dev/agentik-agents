@@ -542,7 +542,7 @@ class Job(al21b.Checks):
         os.makedirs(RUNS.folder(self.roots, "c1"), mode=0o700)
         self.lives = []
 
-    def go(self, shards=2, fail_first=False):
+    def go(self, shards=2, fail_first=False, commands=None):
         def run_shard(shard, **k):
             n, turn = k["number"], k.get("turn") or 1
             run = "%s-%02d" % (k["fanout"], n)
@@ -558,8 +558,8 @@ class Job(al21b.Checks):
                 al21b.put(k["write"]["worktree"], "ok.txt")
             return al1.pytypes.SimpleNamespace(state="ok", cost_usd=0.01, estimated=False,
                                                result_path=None, reason=None, model="m")
-        return self.fan(self.cjob({"commands": [al21b.sh("test -f ok.txt")]}, shards=shards),
-                        run_shard=run_shard)
+        return self.fan(self.cjob({"commands": commands or [al21b.sh("test -f ok.txt")]},
+                                  shards=shards), run_shard=run_shard)
 
     def live(self):
         with open(os.path.join(self.roots.state, "live", "sess-1", "c1.json")) as fh:
@@ -658,6 +658,20 @@ class EventsTest(Job):
         self.assertEqual([(e["n"], e["event"]) for e in got], [(1, "overlap"), (2, "trial")])
         self.assertEqual(got[1]["trial"]["branch"], "c1-trial")
         self.assertIsNone(PROG.overlap(None, {}))
+
+
+class CommandNumberTest(Job):
+    def test_the_plain_watch_line_of_a_check_event_names_its_command(self):
+        # review 2 note 6: two commands' lines differ
+        self.go(shards=1, commands=[al21b.sh("true"), al21b.sh("test -f ok.txt")])
+        ev = [e for e in self.job_events() if e["event"] in ("check.start", "check.end")]
+        self.assertEqual([(e["event"], e["command"]) for e in ev],
+                         [("check.start", 1), ("check.end", 1), ("check.start", 2),
+                          ("check.end", 2)])
+        lines = [PROG.brief(e) for e in ev]
+        self.assertTrue(lines[0].endswith(" round=1 command=1"), lines[0])
+        self.assertTrue(lines[2].endswith(" round=1 command=2"), lines[2])
+        self.assertNotEqual(lines[0].split(" ", 1)[1], lines[2].split(" ", 1)[1])
 
 
 class JoinTest(Job):
