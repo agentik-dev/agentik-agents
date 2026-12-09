@@ -702,7 +702,7 @@ def run_verbs(picked, roots, parts, stdout, err):
                 value, i = args[i], i + 1
             else:
                 value = a.split("=", 1)[1]
-            if not value.isdigit():
+            if not (value.isascii() and value.isdigit()):   # review 1 B5
                 raise Usage()
             since = int(value)
         elif a.startswith("--") or word is not None:

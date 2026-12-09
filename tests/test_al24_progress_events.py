@@ -645,6 +645,16 @@ class JsonTest(Job):
         self.assertEqual((rc, len(lines), json.loads(lines[0])["schema"]),
                          (2, 1, "agentik.fanout.error/1"))
 
+    def test_since_takes_ascii_digits_alone(self):
+        # review 1 B5: a non-ASCII digit is the usage refusal, never a traceback
+        x_rc, x_lines, x_err = self.main("watch", "c1", "--since", "x")
+        for argv in (["--since", "\u00b2"], ["--since=\u00b2"]):
+            rc, lines, err = self.main("watch", "c1", *argv, "--json")
+            self.assertEqual((rc, len(lines)), (2, 1), argv)
+            self.assertEqual(json.loads(lines[0])["code"], "lane.usage", argv)
+            rc, lines, err = self.main("watch", "c1", *argv)
+            self.assertEqual((rc, lines, err), (x_rc, x_lines, x_err), argv)
+
     def test_wait_json_gives_each_helper_as_a_harness_reads_it(self):
         res = self.go(shards=1)
         obj = CLI.result_obj(res, "sess-1")
