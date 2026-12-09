@@ -576,7 +576,11 @@ class JsonTest(Resume):
             got = json.load(fh)
         self.assertEqual((got["id"], got["resume"]["from"], got["resume"]["kept"]),
                          ("c1-r2", "c1", ["c1-01"]), err)
-        self.assertEqual(RUNS.read(self.roots, "c1")["start"]["resumed_as"], "c1-r2")
+        # review 1 B2 (`probe_detach.py`): a child that ends before its start.json marks nothing
+        self.assertEqual(rc, 2, err)
+        self.assertTrue(self.unmarked())
+        self.assertFalse(os.path.isdir(RUNS.folder(self.roots, "c1-r2")))
+        self.assertEqual(self.plan()[0]["id"], "c1-r2")
 
     def test_done_live_and_usage_each_answer_one_object(self):
         self.first()
@@ -706,6 +710,60 @@ class OwnRecordsTest(Resume):
         with self.assertRaises(RUNS.RunError) as e:
             self.plan()
         self.assertEqual(e.exception.code, "run.path")
+
+
+class MarkTest(Resume):
+    """Review 1 B2 and note 9 (`probe_resume.py mark`, `race`): the old record is marked at the
+    new job's reservation, never before, and a folder `<first>-rN` starting blocks a second."""
+    unmarked = JsonTest.unmarked
+
+    def main(self, *argv, run=None, **parts_kw):
+        out, err = io.StringIO(), io.StringIO()
+        parts = CLI.Parts()
+        parts.alive, parts.wall_backend = (lambda pid, started: False), (lambda: "test")
+        parts.find_claude = lambda: "/bin/false"
+        parts.probe_ensure = lambda **k: {"ok": True, "restricted": None}
+        if run is not None:
+            parts.run = run
+        with mock.patch.object(CLI, "agents_cli", None), \
+                mock.patch("apilane.config.lane", lambda *a, **k: self.lane()):
+            rc = CLI.main(["fanout", "resume"] + list(argv), roots=self.roots, parts=parts,
+                          stdout=out, stderr=err)
+        return rc, out.getvalue().splitlines(), err.getvalue()
+
+    def test_a_refusal_after_the_new_folder_leaves_the_old_record_unmarked(self):
+        self.first()
+        os.unlink(self.roots.store) if os.path.exists(self.roots.store) else None
+        rc, lines, err = self.main("c1", "--yes", "--json")
+        self.assertEqual(rc, 2, err)
+        self.assertIn(json.loads(lines[0])["code"], ("key.none", "check.unproved"))
+        self.assertTrue(self.unmarked())
+        self.assertFalse(os.path.isdir(RUNS.folder(self.roots, "c1-r2")))
+        self.assertEqual(Resume.plan(self)[0]["id"], "c1-r2")
+
+    def test_the_reservation_marks_the_old_record_where_start_json_is_written(self):
+        self.first()
+        seen = []
+
+        def run(job, emit=None, **k):
+            seen.append(self.unmarked())
+            emit("plan", plan={})
+            emit("reserved", fanout=job.id, budget_usd=job.budget_usd, day_sum_usd=0.0)
+            seen.append(RUNS.read(self.roots, "c1")["start"].get("resumed_as"))
+            seen.append(RUNS.read(self.roots, job.id)["start"]["resumed_from"])
+            raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.main("c1", "--yes", "--json", run=run)
+        self.assertEqual(seen, [True, "c1-r2", "c1"])
+
+    def test_a_second_resume_while_the_first_holds_its_folder_is_live(self):
+        self.first()
+        RUNS.make(self.roots, "c1-r2")      # made, not reserved, not marked
+        with self.assertRaises(RES.ResumeError) as e:
+            Resume.plan(self)
+        self.assertEqual((e.exception.code, e.exception.fields["running"]), ("resume.live", "c1-r2"))
+        rc, lines, _e = self.main("c1", "--dry-run", "--json")
+        self.assertEqual((rc, json.loads(lines[0])["code"]), (2, "resume.live"))
 
 
 class TellTest(Resume):

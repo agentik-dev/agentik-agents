@@ -427,15 +427,9 @@ def _run_job(job, roots, lane, parts, stdin, stdout, err, child, dry, yes, as_js
         if stdin.readline().strip().lower() not in ("y", "yes"):
             err(messages.say("no.answer"))
             return 1
-    def marked():
-        """al25 R7, build 2: the old job's record names this one once this one holds its folder,
-        so a refusal before it (the plan's, the folder's) leaves the old record as it was."""
-        if resumed is not None:
-            from apilane import resume as _resume
-            _resume.mark(roots, resumed["from"], job.id)
     if detach:
         return detach_run(job, roots, stdout, err, as_json, child, parts.started,
-                          notes=_fanout.notices(plan), made=marked)
+                          notes=_fanout.notices(plan))
     runs.sweep(roots, alive=parts.alive)
     # the run's folder by one exclusive mkdir, as --detach takes it, unless this is the detached
     # child of the folder's maker (its stdout is the folder's log.txt): one run a folder (R1-F2, F3)
@@ -443,7 +437,6 @@ def _run_job(job, roots, lane, parts, stdin, stdout, err, child, dry, yes, as_js
     if not runs.adopted(roots, job.id, stdout):
         made = runs.make(roots, job.id, alive=parts.alive)[1]
     try:
-        marked()
         runs.claim(roots, job.id, os.getpid(), parts.started)   # seen before it spends (R2-F1)
         return _foreground(job, roots, lane, parts, stdout, err, as_json)
     finally:
@@ -472,6 +465,20 @@ def _prompt_file(path):
         return None
     finally:
         os.close(fd)
+
+
+def _mark(roots, job):
+    """al25 R7, review 1 B2: a resumed job's reservation, where its start.json is written (a
+    detached child's own), gives the old job's record `resumed_as`; a refusal or an end before
+    it leaves the old record as it was. Where the mark cannot be written the job runs on, and
+    `resume.live` still reads this job's folder as running (note 9)."""
+    res = getattr(job, "resume", None)
+    if res:
+        from apilane import resume as _resume, runs
+        try:
+            _resume.mark(roots, res["from"], job.id)
+        except (runs.RunError, OSError):
+            pass
 
 
 def _resumed(job):
@@ -511,6 +518,7 @@ def _foreground(job, roots, lane, parts, stdout, err, as_json):
                 "cwd": runs.cwd_for(repo, dirs), "writing": _write.writing(job),
                 **_resumed(job),
                 **({"warn": fields["warn"]} if fields.get("warn") else {})})
+            _mark(roots, job)
             for w in fields.get("late") or []:     # review 1 F3: the day's warning at the reserve
                 err(messages.say(w["code"], **{k: v for k, v in w.items() if k != "code"}))
             err(messages.say("reserved", **fields))
@@ -608,7 +616,7 @@ def _text(path):
         return ""
 
 
-def detach_run(job, roots, stdout, err, as_json, child=None, started=None, notes=None, made=None):
+def detach_run(job, roots, stdout, err, as_json, child=None, started=None, notes=None):
     """--detach: start `fanout - --yes` in a session of its own, then poll, never signal, until
     its start.json holds its pid (0), it is gone (1 reserved, else its own exit), or 120 s (124).
     It records its child's pid and start time in child.json, and removes only the folder it made
@@ -617,10 +625,7 @@ def detach_run(job, roots, stdout, err, as_json, child=None, started=None, notes
     carries `start_path` too, the absolute path of the run's start.json (al19 S1, n64)."""
     from apilane import messages, proc, runs
     budget = _raised_usd(job)
-    held = made
     path, made = runs.make(roots, job.id)
-    if held is not None:    # al25 R7: a resume's old record names this job once it holds its folder
-        held()
     err(messages.say("detach.starting", id=job.id))
     log = os.path.join(path, "log.txt")
     try:

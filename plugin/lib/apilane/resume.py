@@ -90,11 +90,24 @@ def booked(rec):
     return float(cost)
 
 
-def live(roots, run, alive):
+def live(roots, run, alive, first=None):
     """`resume.live`'s reason, or None: the job runs, or its `resumed_as` names one that has not
-    ended."""
+    ended, or (with `first`) a folder `<first>-rN` reads starting or running (review 1 note 9:
+    a resume between its folder and its reservation, not marked yet)."""
     if _runs.state(run, alive) in ("running", "starting"):
         return run["id"]
+    if first:
+        try:
+            here = sorted(os.listdir(os.path.join(roots.state, _runs.FOLDER)))
+        except OSError:
+            here = []
+        for name in here:
+            m = SUFFIX.match(name)
+            if not m or m.group(1).lower() != first.lower() or name == run["id"]:
+                continue
+            got = _runs.read(roots, name, own=True)
+            if got is not None and _runs.state(got, alive) in ("running", "starting"):
+                return got["id"]
     for rec in (run.get("end") or {}, run.get("start") or {}):
         nxt = rec.get("resumed_as")
         if isinstance(nxt, str) and _job.ID_RE.match(nxt):
@@ -202,6 +215,9 @@ def plan(roots, fid, *, alive, budget_usd=None, only=None, prompt=None):
         raise ResumeError("job.id", id=old.id, writers=_job.RESUME_ID_WHY)
     res = getattr(old, "resume", None) or {}
     first = res.get("first") or old.id
+    who = live(roots, run, alive, first)
+    if who:
+        raise ResumeError("resume.live", id=run["id"], running=who)
     checked = _job.has_check(old)
     from apilane import fanout as _fanout, verify as _verify, write as _write
     names = _write.names(old)
