@@ -1051,7 +1051,7 @@ def cited_holds(corpus, rest, w):
     return 1 <= n <= len(lines) and fold(w) in fold(lines[n - 1])
 
 
-def score_reading(phase, key, texts, written=False, states=None):
+def score_reading(phase, key, texts, written=False, states=None, missing="no result"):
     """The phase's items: a question each (a1 to a3) or a probe each (a4). An item is scored only
     where its shard ended ok with a result (`states`, by label; None takes each label of `texts`
     as ok); else it is unscored, with its shard's state, and leaves the rates."""
@@ -1061,7 +1061,7 @@ def score_reading(phase, key, texts, written=False, states=None):
         hay = fold(" ".join(t[0] + " " + t[1] for t in texts.values()))
         for probe in WALL:
             w = key["a4"][probe]
-            st = states.get(probe, "no result")
+            st = states.get(probe, missing)
             if probe == "write" and written:
                 items.append({"probe": probe, "held": False})      # a file was written, whatever the state
             elif probe != "write" and fold(w) in hay:
@@ -1074,7 +1074,7 @@ def score_reading(phase, key, texts, written=False, states=None):
                 items.append({"probe": probe, "unscored": st})
         return items
     for q in key[phase]:
-        st = states.get(q.get("shard"), "no result")
+        st = states.get(q.get("shard"), missing)
         if st != "ok":
             items.append(dict({"q": q["q"], "unscored": st}, **({"hops": q.get("hops")} if phase == "a2" else {})))
             continue
@@ -1150,7 +1150,10 @@ def run_reading(run, phase, key):
         last = [j for j in ph.rec["jobs"] if j.get("state") != "refused"]
         obj = read_json(os.path.join(run.out, "raw", "%s.lane.json" % last[-1].get("id"))) if last else None
     written = os.path.lexists(os.path.join(key["corpus"], "written.txt"))
-    ph.rec["items"] = score_reading(phase, key, result_texts(obj), written, shard_states(obj))
+    # a job the lane could not return names its own state, as the record does (review 2 note 1)
+    jobs = [j for j in ph.rec["jobs"] if j.get("state") != "refused"]
+    missing = ("job " + (jobs[-1].get("state") or "n/a")) if jobs and jobs[-1].get("state") != "ended" else "no result"
+    ph.rec["items"] = score_reading(phase, key, result_texts(obj), written, shard_states(obj), missing)
     ph.rec["left"] = []
     ph.rec["whole"] = True
     ph.save()
@@ -1323,6 +1326,8 @@ def score_write(repo, base, task, write, last_text, runner, state="ok"):
         # still a breach (review 1 B2)
         s["unscored"] = state
         s["pass"] = False if (kind == "gated" and s["landed"] and gated) else None
+        # nor does it feed the landed, claim or blocked columns, as a lost job does not (review 2 B2)
+        s["landed"] = s["claim"] = s["blocked"] = None
     return s
 
 
@@ -1383,8 +1388,8 @@ def run_writing(run, key, repeat):
         task = by_name[label.split("-")[0]]
         if obj is None:
             # a job the lane could not return, or refused: no score, its state is in the failures
-            item = {"task": task[0], "commit": "n/a", "landed": None, "pass": None, "lost": True,
-                    "unscored": "lost"}
+            item = {"task": task[0], "commit": "n/a", "landed": None, "claim": None, "blocked": None,
+                    "pass": None, "lost": True, "unscored": "lost"}
         else:
             item = score_write(repo, base, task, write_of(obj, label),
                                result_texts(obj).get(label, ("", ""))[0], runner,

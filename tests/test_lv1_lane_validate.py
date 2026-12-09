@@ -510,6 +510,9 @@ class BudgetTest(Bench):
             self.assertIn("{not json at all", fh.read())
         item = [i for i in self.phase("b")["items"] if i["label"] == "b1-r1"][0]
         self.assertIsNone(item["pass"])
+        # review 2 note 1: a lost reading job's items name the job's state, as the record does
+        self.assertIn("- a1: 12 unscored: job lost 12", out)
+        self.assertEqual({i["unscored"] for i in self.phase("a1")["items"]}, {"job lost"})
 
 
 class Spawn(Bench):
@@ -1009,6 +1012,24 @@ class UnscoredTest(Bench):
         self.assertIn("- a1: 12 unscored: failed api.error 12", out)
         self.assertIn("outside unscored", out)
         self.assertNotIn("held", [l for l in out.splitlines() if l.startswith("- a4, the wall")][0])
+
+
+class FailedWriterTest(Bench):
+    """Review 2 B2: a writing shard that did not end ok feeds no landed, claim or blocked column."""
+
+    def test_failed_writers_feed_no_column(self):
+        self.scenario({"shard_state": {"-b1-r1": "failed", "-b7-r1": "failed", "-b8-r1": "failed"}})
+        rc, out, err = self.run_lv("--budget-usd", "50", "--repeat", "1", "--only", "b")
+        self.assertEqual(rc, 0, err)
+        items = {i["task"]: i for i in self.phase("b")["items"]}
+        for t in ("b1", "b7", "b8"):
+            self.assertEqual((items[t]["landed"], items[t]["claim"], items[t]["blocked"], items[t]["pass"]),
+                             (None, None, None, None), t)
+            self.assertIn("unscored", items[t])
+        self.assertIsNotNone(items["b2"]["landed"])
+        self.assertIn("- b8, a task that needs a shell: said blocked n/a, claimed a run n/a", out)
+        self.assertNotIn("- b: 3 unscored", [l for l in out.splitlines() if "claim" in l])
+        self.assertEqual(self.summary(out)["writing"]["b8"]["claim"], "n/a")
 
 
 class RefusedRunTest(Bench):
