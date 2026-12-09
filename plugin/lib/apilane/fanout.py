@@ -293,11 +293,12 @@ def writer_types(job):
 
 
 def _why(error):
-    """A raised turn's reason: `error:<its code>`, and `error:OSError` for any fault of the
-    system's, a full disk's included (al25 R10)."""
+    """A raised turn's reason: `error:<its code>`, else `error:OSError` for a fault of a record's
+    write, a full disk's included (al25 R10, `run.marked`), else its type's name, as at main
+    (review 1 B7)."""
     code = getattr(error, "code", None)
     if code is None:
-        code = "OSError" if isinstance(error, OSError) else type(error).__name__
+        code = "OSError" if getattr(error, "record_write", False) else type(error).__name__
     return "error:%s" % code
 
 

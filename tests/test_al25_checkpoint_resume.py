@@ -450,11 +450,34 @@ class DiskTest(World):
         self.check_helper_one(self.go(fault))
 
     def test_a_fault_of_the_events_write_fails_it(self):
-        def fault(run_dir):
-            os.mkdir(os.path.join(run_dir, "events-1.jsonl"))
-            with open(os.path.join(run_dir, "events-1.jsonl"), "ab") as fh:
-                fh.write(b"{}\n")
+        def fault(run_dir):     # the turn's own events write (`run._append`) on a descriptor
+            fd = os.open(os.path.join(run_dir, "events-1.jsonl"), os.O_RDONLY | os.O_CREAT,
+                         0o600)    # that takes no write
+            try:
+                al21b.RUN._append(fd, b"{}\n")
+            finally:
+                os.close(fd)
         self.check_helper_one(self.go(fault, {"commands": [sh("true")], "rounds": 1}))
+
+    def test_any_other_fault_of_a_turn_keeps_its_types_name_as_at_main(self):
+        """Review 1 B7: `error:OSError` is a record's write alone."""
+        def fault(run_dir):
+            open(os.path.join(run_dir, "nowhere", "claude"))
+        res = self.go(fault)
+        self.assertEqual((res.shards[0].state, res.shards[0].reason),
+                         ("failed", "error:FileNotFoundError"))
+        self.assertEqual(res.shards[1].state, "ok")
+
+    def test_a_reader_whose_turn_raises_keeps_the_faults_name(self):
+        """probe_main's fifth case: a reading job whose turn raises FileNotFoundError."""
+        o = obj(None, kind="review")
+        o.pop("repo")
+
+        def run_shard(shard, **k):
+            raise FileNotFoundError(2, "no such file", "/nowhere/claude")
+        res = self.fan(J.from_obj(o), run_shard=run_shard)
+        self.assertEqual([(r.state, r.reason) for r in res.shards],
+                         [("failed", "error:FileNotFoundError")])
 
     def test_a_settle_that_cannot_run_leaves_the_day_counting_the_job_whole(self):
         from apilane import ledger

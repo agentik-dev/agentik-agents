@@ -75,18 +75,43 @@ def _mkdir(path):
     os.chmod(path, 0o700)
 
 
-def _write(path, data):
-    """Write `data` to `path` by one rename, mode 0600."""
-    tmp = "%s.tmp.%d" % (path, os.getpid())
-    if os.path.lexists(tmp):
-        os.unlink(tmp)
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+def marked(error):
+    """Review 1 B7: a fault of a record's write (`_write`, the events' `_append`) is marked, so
+    the turn's reason reads `error:OSError` (al25 R10); any other fault keeps its type's name."""
     try:
-        os.write(fd, data)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.replace(tmp, path)
+        error.record_write = True
+    except AttributeError:
+        pass
+    return error
+
+
+def _write(path, data):
+    """Write `data` to `path` by one rename, mode 0600; a fault is `marked`."""
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    try:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.write(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+    except OSError as e:
+        raise marked(e)
+
+
+def _append(fd, data, truncate=None):
+    """The turn's events write: `data` appended, or the file cut back to `truncate`; a fault is
+    `marked`."""
+    try:
+        if truncate is None:
+            os.write(fd, data)
+        else:
+            os.ftruncate(fd, truncate)
+    except OSError as e:
+        raise marked(e)
 
 
 def _write_json(path, obj):
@@ -517,13 +542,13 @@ def _read_turn(child, prompt, secret, timeout_sec, fd, *, tree=None, tick=None,
                 # review 1 B4: a line's fate is decided once; a line one of whose pieces does
                 # not fit is counted once, and its pieces written before are taken back
                 if not cut and size + len(data) <= STREAM_CAP:
-                    os.write(fd, data)
+                    _append(fd, data)
                     size += len(data)
                 elif not cut:
                     cut = True
                     box["dropped"] += 1
                     if size > start:
-                        os.ftruncate(fd, start)
+                        _append(fd, None, truncate=start)
                         size = start
                 if whole:
                     cut, start = False, size
