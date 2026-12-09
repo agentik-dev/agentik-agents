@@ -716,14 +716,25 @@ class EndToEndTest(Lane):
         first, second = self.hook(), self.hook()
         self.assertEqual(first.count("fan-out e2e-1 ended: 3 ok, 0 failed"), 1, first)
         self.assertEqual(second, "")
-        # eight planted secrets: in no file under the temp home, in no recorded argv
+        # eight planted secrets: in no recorded argv, and in no file under the temp home but the
+        # prompt's in the job's own `job.json` (al25 R3: each prompt whole), 0600 in a 0700 folder
         self.assertEqual(len(set(self.secrets)), 8)
+        own = os.path.realpath(os.path.join(self.roots.state, "fanouts", "e2e-1", "job.json"))
+        seen = []
+        self.assertEqual(os.stat(own).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(os.path.dirname(own)).st_mode & 0o777, 0o700)
         for root, _dirs, files in os.walk(self.roots.home):
             for name in files:
-                with open(os.path.join(root, name), "rb") as fh:
+                path = os.path.join(root, name)
+                with open(path, "rb") as fh:
                     body = fh.read()
                 for secret in self.secrets:
-                    self.assertNotIn(secret.encode(), body, os.path.join(root, name))
+                    if secret == self.prompt_secret and os.path.realpath(path) == own:
+                        self.assertIn(secret.encode(), body, path)
+                        seen.append(path)
+                    else:
+                        self.assertNotIn(secret.encode(), body, path)
+        self.assertEqual(len(seen), 1, own)
         for name in os.listdir(self.records):
             if name.endswith(".json"):
                 for a in self.record(name)["argv"]:
