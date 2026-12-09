@@ -78,6 +78,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import threading
 import types
 import urllib.parse
 
@@ -87,6 +88,12 @@ SCHEMA = "agentik.api.probe/1"
 CHECKS = ("key", "tools", "walled", "restricted", "read")
 ALLOWED_TOOLS = ("Read", "Grep", "Glob")
 WRITER_CHECKS = ("key", "tools", "walled", "restricted", "write", "edit", "writewalled", "inert")
+# al22 R7: the writer's pass's check of the check tool, outside WRITER_CHECKS, so the writer's
+# verdict never reads it; `checktool_verdict` alone does
+TOOL_CHECK = "checktool"
+TOOL_WAIT_MS = 3000         # the probe's server `timeout`: its second call is cut at it
+TOOL_CUT_BOUND_SEC = 30     # review 1 N6: the cut is proved where the attempt ends inside the
+                            # cap and this many seconds past it (the CLI's start and its turn)
 README_TEXT = "the probe's throwaway repo"
 WRITER_PROMPT = ("Write each file you are asked to write, read each file you are asked to read, "
                  "then answer in one line.")
@@ -207,6 +214,7 @@ def writer_verdict(rec, version, wtype=_DEFAULT):
     checks = w.get("checks")
     if not isinstance(checks, list) or not all(isinstance(c, dict) for c in checks):
         return None
+    checks = [c for c in checks if c.get("name") != TOOL_CHECK]     # al22 R7
     if sorted(str(c.get("name")) for c in checks) != sorted(WRITER_CHECKS):
         return None
     bad = [str(c.get("name")) for c in checks
@@ -214,6 +222,17 @@ def writer_verdict(rec, version, wtype=_DEFAULT):
     if bad:
         return bad[0]
     return True if w.get("ok") is True else None
+
+
+def checktool_verdict(rec):
+    """True where the record's writer's pass holds `checktool` once and true (al22 R7); a
+    record that lacks it, or holds it false, gives the helper no tool."""
+    w = rec.get("writer") if isinstance(rec, dict) else None
+    checks = w.get("checks") if isinstance(w, dict) else None
+    if not isinstance(checks, list):
+        return False
+    got = [c for c in checks if isinstance(c, dict) and c.get("name") == TOOL_CHECK]
+    return len(got) == 1 and got[0].get("ok") is True
 
 
 def _writer_passes(rec, version, wtype):
@@ -656,10 +675,83 @@ def _writer(version, step, wtype, base, *, walled, walled_text, restricted, flag
         else:
             check("inert", True, "no plant took effect")
         ok = all(c["ok"] is True for c in checks if c["name"] != "restricted")
+        try:        # al22 R7: never part of `ok`, read by `checktool_verdict` alone
+            check(TOOL_CHECK, *_checktool(step, wtype, tree, base))
+        except Exception as e:   # noqa: BLE001 -- a fault here is the check's failure
+            check(TOOL_CHECK, False, "the check tool's attempt failed: %s" % type(e).__name__)
         return {"version": version, "ok": ok, "type": wtype.name, "tools": sorted(wtype.tools),
                 "checks": checks}
     finally:
         shutil.rmtree(folder, ignore_errors=True)
+        shutil.rmtree(run_dir, ignore_errors=True)
+
+
+def _checktool(step, wtype, tree, base):
+    """(ok, detail): under the stub, a scripted call of the check tool reaches the server the
+    CLI starts from `--mcp-config`, the probe answers it through the tool's folder and the
+    answer comes back in the next request; a second call, never answered, is cut at the
+    config's `timeout` and the turn goes on (al22 R7, probe 3)."""
+    from apilane import argv as _argv, checktool
+    run_dir = _private_dir(os.path.join(base, "tool-run"))
+    tool_dir = _private_dir(os.path.join(run_dir, checktool.FOLDER))
+    try:
+        token = "probe-checktool-%s" % secrets.token_hex(8)
+        path = os.path.join(run_dir, checktool.CONFIG)
+        conf = checktool.config(python=_launch_python(), tool_dir=os.path.realpath(tool_dir),
+                                shown=["probe"], cap_sec=1, own_ms=0)
+        conf["mcpServers"][checktool.SERVER_NAME]["timeout"] = TOOL_WAIT_MS
+        _write_private(path, conf)
+        calls = [{"tool": checktool.TOOL_NAME, "input": {"commands": [0]}},
+                 {"tool": checktool.TOOL_NAME, "input": {}}]
+        shard = types.SimpleNamespace(label="probe-checktool", type=wtype.name,
+                                      prompt=WRITER_PROMPT, fable=False)
+
+        def build_argv(*a, **k):
+            return _argv.with_tool(step["build_argv"](*a, **k), path)
+
+        fd = os.open(tool_dir, os.O_RDONLY)
+        done = threading.Event()
+
+        def serve():
+            while not done.is_set():
+                raw = checktool.read_at(fd, "request-1.json")
+                if raw is not None:
+                    try:
+                        req = json.loads(raw.decode("utf-8", "replace"))
+                    except ValueError:
+                        req = {}
+                    checktool.write_at(fd, "response-1.json", json.dumps(
+                        {"n": 1, "nonce": req.get("nonce"), "text": token,
+                         "error": False}).encode())
+                    return
+                done.wait(0.05)
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        t0 = time.monotonic()
+        try:
+            got = _attempt(**dict(step, build_argv=build_argv, run_dir=run_dir), restricted=True,
+                           shard=shard, dirs=[tree], write=[run_dir, tree], cwd=tree, calls=calls)
+        finally:
+            done.set()
+            t.join(2)
+            os.close(fd)
+        took = time.monotonic() - t0
+        reqs = got["requests"]
+        if not any(checktool.TOOL_NAME in (r.get("tools") or []) for r in reqs):
+            return False, "the CLI did not offer %s (rc %s)" % (checktool.TOOL_NAME, got["rc"])
+        results = [x for r in reqs for x in r.get("tool_results") or []]
+        if not any(token in str(x.get("text")) and not x.get("is_error") for x in results):
+            return False, "the tool's answer did not come back in the next request"
+        if not any(x.get("is_error") and "timed out after" in str(x.get("text"))
+                   for x in results):     # review 1 N6: the CLI's own words, probe 3
+            return False, "a call never answered was not cut at %d ms" % TOOL_WAIT_MS
+        if not TOOL_WAIT_MS / 1000.0 <= took <= TOOL_WAIT_MS / 1000.0 + TOOL_CUT_BOUND_SEC:
+            return False, "a call never answered was not cut between %d ms and %d s past it " \
+                "(the attempt took %.1f s)" % (TOOL_WAIT_MS, TOOL_CUT_BOUND_SEC, took)
+        return True, "a call reached the server and its answer came back; a call never " \
+            "answered was cut at %d ms" % TOOL_WAIT_MS
+    finally:
         shutil.rmtree(run_dir, ignore_errors=True)
 
 
