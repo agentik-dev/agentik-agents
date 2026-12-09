@@ -819,10 +819,10 @@ class ProbeCheckTest(al2.ProbeCase):
         from apilane import types as T
         impl = T.TYPES["implement"]
         rec = {"schema": al2.SCHEMA, "cli_version": al2.VERSION, "at": "2026-12-08T00:00:00Z",
-               "ok": True, "restricted": True,
+               "ok": True, "restricted": True, "format": "stream-json",
                "checks": [{"name": n, "ok": True, "detail": "d"} for n in al2.CHECKS],
                "writer": {"version": al2.VERSION, "ok": True, "type": impl.name,
-                          "tools": sorted(impl.tools),
+                          "tools": sorted(impl.tools), "format": "stream-json",
                           "checks": [{"name": n, "ok": True, "detail": "d"}
                                      for n in probe.WRITER_CHECKS]}}
         os.makedirs(self.roots.state, exist_ok=True)
