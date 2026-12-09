@@ -341,7 +341,31 @@ class IdTest(World):
         self.assertFalse(os.path.exists(state))
 
 
-# -- ruling 2: fanout example [TYPE]-------------------------------------------------------------
+class ProbesTest(World):
+    """Review 1 B3: the reader's pass reads `failed`, `held` or `owed` as the record says."""
+
+    def reader(self, rec):
+        from apilane import probe as P
+        path = os.path.join(self.roots.state, "probe.json")
+        if os.path.exists(path):
+            os.unlink(path)
+        if rec is not None:
+            os.makedirs(self.roots.state, exist_ok=True)
+            with open(path, "w") as fh:
+                json.dump(dict(dict(schema=P.SCHEMA, format=P.FORMAT, cli_version="9.9.9"), **rec),
+                          fh)
+        self.assertEqual(P.read(self.roots) is None, rec is None)
+        return F.probes_on_file(self.roots, J.from_obj(READER), False)["reader"]
+
+    def test_the_readers_pass_failed_held_or_owed(self):
+        self.assertEqual(self.reader({"ok": False}), "failed")
+        self.assertEqual(self.reader({"ok": True}), "held")
+        self.assertEqual(self.reader(None), "owed")
+        # a record of another format says nothing of this one: owed
+        self.assertEqual(self.reader({"ok": False, "format": "old"}), "owed")
+
+
+# -- ruling 2: fanout example [TYPE] -------------------------------------------------------------
 
 class ExampleTest(unittest.TestCase):
     def main(self, *argv, roots=None):

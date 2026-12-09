@@ -279,8 +279,12 @@ def probes_on_file(roots, job, check):
     from apilane import probe, types as _types
     rec = probe.read(roots) or {}
     version = rec.get("cli_version") if isinstance(rec.get("cli_version"), str) else None
+    # review 1 B3: a record of this schema, format and version whose pass failed reads `failed`
+    ours = (rec.get("schema") == probe.SCHEMA and rec.get("format") == probe.FORMAT
+            and version is not None)
     out = {"cli_version": version,
-           "reader": "held" if probe._passes(rec, version) else "owed"}
+           "reader": "held" if probe._passes(rec, version)
+           else "failed" if ours and rec.get("ok") is False else "owed"}
     names = writer_types(job) if getattr(job, "repo", None) else []
     got = [probe.writer_verdict(rec, version, _types.TYPES[n]) for n in names]
     out["writer"] = ("unneeded" if not names else "held" if all(g is True for g in got)
