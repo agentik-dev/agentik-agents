@@ -48,6 +48,9 @@ HELP = (
     "       agentik agents fanout resume ID [--budget-usd N] [--only LABEL --prompt-file FILE] "
     "[--yes] [--json]\n"
     "                                    [--detach] [--dry-run]\n"
+    # al26 R2: the plan and example verbs
+    "       agentik agents fanout plan JOB [--json]     what the job would run and every refusal, spending nothing\n"
+    "       agentik agents fanout example [TYPE]        a whole job of the type (review by default), with a note a key\n"
     'JOB is a JSON file, or - for stdin: {"schema": "agentik.fanout.job/1", "id", "tag", '
     '"budget_usd", "dirs": [],\n'
     '"shards": [{"label", "type", "prompt", "fable"}], "max_shard_usd", "jobs", "timeout_sec"}.\n'
