@@ -292,6 +292,16 @@ def writer_types(job):
     return out
 
 
+def _why(error):
+    """A raised turn's reason: `error:<its code>`, else `error:OSError` for a fault of a record's
+    write, a full disk's included (al25 R10, `run.marked`), else its type's name, as at main
+    (review 1 B7)."""
+    code = getattr(error, "code", None)
+    if code is None:
+        code = "OSError" if getattr(error, "record_write", False) else type(error).__name__
+    return "error:%s" % code
+
+
 def _state(raw, error):
     return "failed" if error is not None else (getattr(raw, "state", None) or "failed")
 
@@ -421,6 +431,54 @@ class _Run(object):
             slot.view.update(fields)
             slot.view["changed"] = ledger.stamp(ledger.utcnow())
             self.write_live()
+            if "phase" in fields:
+                self.checkpoint(slot)
+
+    def checkpoint(self, slot):
+        """al25 R2: a writer's `run.json` names its phase, its round, the head the lane last
+        committed and the money spent so far, rewritten by one rename at each phase change where
+        the turn has written it. A fault here leaves the record as it was."""
+        if getattr(slot, "w", None) is None or not getattr(slot, "cmds", None):
+            return      # R12: a writer with no check makes one round, and its record is main's
+        v = slot.view
+        slot.checkpoint = {"phase": v.get("phase"), "round": v.get("round") or 0,
+                           "head": v.get("head"), "cost_usd": v.get("cost_usd") or 0.0,
+                           "at": v.get("changed")}
+        path = os.path.join(self.roots.state, "runs", slot.run, "run.json")
+        try:
+            from apilane import run as _run
+            with open(path) as fh:
+                rec = json.load(fh)
+            if isinstance(rec, dict):
+                rec["checkpoint"] = slot.checkpoint
+                _run._write_json(path, rec)
+        except (OSError, ValueError):
+            pass
+
+    def unrun(self, slot, error):
+        """al25 R10: a turn that raised (a full disk at one of its records, a fault of its events'
+        write) leaves no `run.json` reading `running`: it reads `failed`, reason `error:<type>`,
+        written by one rename through a name of its own, so a folder at the turn's `.tmp.<pid>`
+        name does not stop it. Where nothing can be written the record stays as it was."""
+        path = os.path.join(self.roots.state, "runs", slot.run, "run.json")
+        tmp = "%s.end.%d" % (path, os.getpid())
+        try:
+            with open(path) as fh:
+                rec = json.load(fh)
+            if not isinstance(rec, dict) or rec.get("state") != "running":
+                return
+            rec.update(state="failed", reason=_why(error), ended=ledger.stamp(ledger.utcnow()))
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, (json.dumps(rec, sort_keys=True) + "\n").encode())
+            finally:
+                os.close(fd)
+            os.replace(tmp, path)
+        except (OSError, ValueError):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
     def event(self, name, **fields):
         _progress.add(self.events, name, **fields)
@@ -506,7 +564,7 @@ class _Run(object):
         state = getattr(raw, "state", None) or "failed"
         reason = getattr(raw, "reason", None)
         if error is not None:
-            state, reason = "failed", "error:%s" % getattr(error, "code", type(error).__name__)
+            state, reason = "failed", _why(error)
         result = ShardResult(slot.shard.label, slot.shard.type, state, cost, estimated,
                              getattr(raw, "result_path", None), reason,
                              getattr(raw, "model", None) or slot.model)
@@ -725,6 +783,9 @@ class _Run(object):
         kwargs = dict(kwargs, note=slot.note)
         if slot.w is not None:
             kwargs = dict(kwargs, write=slot.w)
+            if slot.cmds and getattr(getattr(self, "ctx", None), "resume", False):
+                # al25 R8: a writer with a check keeps its session for a mend turn's resume
+                kwargs["keep_session"] = True
         serve = getattr(slot, "serve", None)
         if serve is not None:   # al22: the first turn's check tool
             from apilane import verify as _verify
@@ -742,6 +803,8 @@ class _Run(object):
         finally:
             if serve is not None:   # a call still running when the turn ended is ended
                 serve.close()
+        if error is not None:
+            self.unrun(slot, error)
         self.turn_end(slot, raw)
         with self.cond:
             stopped = slot.booked           # a stop booked it failed, as a single stop does
@@ -844,6 +907,13 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
             _progress.add(events, event, **fields)
         told(event, **fields)
     p = plan(job, lane=lane, roots=roots, models=models, check_dirs=check_dirs, now=now)
+    if events is not None:
+        # al25 R3: the job as it was read, before its floors and the reservation, kept for a
+        # resume; where it cannot be written the job runs, and `resume` reads `run.path`
+        try:
+            _runs.write(roots, job.id, "job.json", _job.to_obj(job))
+        except _runs.RunError:
+            pass
     job = floored(job)[0]       # the plan's job, raised to its floors (al17 B1)
     emit("plan", plan=p)
     if wrap is None:
@@ -935,6 +1005,7 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
             state.ctx = ctx
             from apilane import probe as _probe
             ctx.tool = _probe.checktool_verdict(record) is True     # al22 R7
+            ctx.resume = _probe.resume_verdict(record) is True      # al25 R8
             for slot, w in zip(slots, ws):
                 slot.w, slot.roots_state = w, roots.state
                 slot.view.update(branch=w.get("branch"), head=w.get("from_sha"))
@@ -1022,8 +1093,9 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
                 # al23 R1: a job of two or more committed helpers, once the last has settled, on
                 # this thread: the overlap report, then the trial merge, each one call
                 done = [(s, r) for s, r in zip(slots, wrecs) if r.get("commit") == "ok"]
-                if len(done) >= 2:
-                    over = _overlap_of(ws[0], done)
+                # al25 R6: a resumed job's kept helpers count toward its trial
+                if len(done) + len(_kept(job)) >= 2:
+                    over = _overlap_of(ws[0], done, _base(job, ws[0]))
                     _progress.overlap(events, over)     # al24 R6, phase 2: each its event
                     state.trial_phase("trial")
                     try:
@@ -1072,12 +1144,41 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
     return FanoutResult(job.id, rc, spent, job.budget_usd, shards, wrecs, over, tried)
 
 
-def _overlap_of(w, done):
+def _base(job, w):
+    """The commit a job's overlap and trial are taken against: a resumed job's first base (al25
+    R6), else the job's `from_sha`."""
+    res = getattr(job, "resume", None)
+    return (w.get("base_sha") or res["base"]) if res else w["from_sha"]
+
+
+def _kept(job):
+    """[(label, branch)] of a resumed job's kept helpers (al25 R6), else []."""
+    res = getattr(job, "resume", None) or {}
+    kept = list(res.get("kept") or [])
+    labels = list(res.get("labels") or [])
+    if len(labels) != len(kept):
+        labels = [None] * len(kept)
+    return list(zip(labels, kept))
+
+
+def _merges(job, done):
+    """The trial's helpers, each `{branch}`: the kept and the committed, in the first job's shard
+    order where the job's `resume` names it, the kept first where it does not (al25 R6)."""
+    got = [(lab, b) for lab, b in _kept(job)] + [(s.shard.label, r["branch"]) for s, r in done]
+    order = list((getattr(job, "resume", None) or {}).get("order") or [])
+    if order:
+        place = {lab: i for i, lab in enumerate(order)}
+        got = sorted(got, key=lambda g: place.get(g[0], len(order)))    # stable: the rest last
+    return [{"branch": b} for _lab, b in got]
+
+
+def _overlap_of(w, done, base=None):
     """The record's `overlap` (al23 R2) of the committed helpers `done`, (slot, record) pairs in
-    shard order; a raise in it reads as its `error`, and the job goes on."""
+    shard order, against `base` (al25 R6) or `from_sha`; a raise in it reads as its `error`, and
+    the job goes on."""
     from apilane import trial as _trial
     try:
-        return _trial.overlap(w["repo"], w["from_sha"], [
+        return _trial.overlap(w["repo"], base or w["from_sha"], [
             {"branch": r["branch"], "head": r.get("head"), "paths": r.get("paths")}
             for _s, r in done])
     except Exception as e:  # noqa: BLE001 -- the record says it
@@ -1090,10 +1191,11 @@ def _trial_of(job, w, done, ctx, lock, roots, key, state, proved):
     order; the job-level check run on the result where the probe proved the check (R5)."""
     from apilane import trial as _trial
     c = getattr(job, "check", None) or {}
+    base, helpers = _base(job, w), _merges(job, done)
     try:
         return _trial.run(
-            job=job, repo=w["repo"], from_sha=w["from_sha"],
-            helpers=[{"branch": r["branch"]} for _s, r in done], lock=lock, home=roots.home,
+            job=job, repo=w["repo"], from_sha=base,
+            helpers=helpers, lock=lock, home=roots.home,
             key=key, ctx=ctx, check=c.get("commands") if proved else None,
             stopped=state.stop.is_set,
             bounded=lambda: state.bound_hit or (state.bound_sec is not None and
@@ -1102,7 +1204,7 @@ def _trial_of(job, w, done, ctx, lock, roots, key, state, proved):
     except Exception as e:  # noqa: BLE001 -- the record says it; the exit code reads no trial
         why = "error:%s" % type(e).__name__     # review 1 B2: `trial.run` keeps its own record
         return {"worktree": os.path.join(w["repo"], ".claude", "worktrees", job.id + _trial.SUFFIX),
-                "branch": job.id + _trial.SUFFIX, "from_sha": w["from_sha"], "head": None,
-                "merged": [], "conflicts": [], "untried": [r["branch"] for _s, r in done],
+                "branch": job.id + _trial.SUFFIX, "from_sha": base, "head": None,
+                "merged": [], "conflicts": [], "untried": [h["branch"] for h in helpers],
                 "error": why, "verify": {"proof": "unverified", "why": why, "rounds": 0,
                                          "commands": []}}

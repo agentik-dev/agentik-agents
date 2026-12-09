@@ -94,6 +94,9 @@ WRITER_CHECKS = ("key", "tools", "walled", "restricted", "write", "edit", "write
 # al22 R7: the writer's pass's check of the check tool, outside WRITER_CHECKS, so the writer's
 # verdict never reads it; `checktool_verdict` alone does
 TOOL_CHECK = "checktool"
+# al25 R8: the writer's pass's check of `--resume`, outside WRITER_CHECKS as `checktool` is;
+# `resume_verdict` alone reads it, so a record made without it still passes the writer's pass
+RESUME_CHECK = "resume"
 TOOL_WAIT_MS = 3000         # the probe's server `timeout`: its second call is cut at it
 TOOL_CUT_BOUND_SEC = 30     # review 1 N6: the cut is proved where the attempt ends inside the
                             # cap and this many seconds past it (the CLI's start and its turn)
@@ -217,7 +220,7 @@ def writer_verdict(rec, version, wtype=_DEFAULT):
     checks = w.get("checks")
     if not isinstance(checks, list) or not all(isinstance(c, dict) for c in checks):
         return None
-    checks = [c for c in checks if c.get("name") != TOOL_CHECK]     # al22 R7
+    checks = [c for c in checks if c.get("name") not in (TOOL_CHECK, RESUME_CHECK)]  # al22, al25
     if sorted(str(c.get("name")) for c in checks) != sorted(WRITER_CHECKS):
         return None
     bad = [str(c.get("name")) for c in checks
@@ -230,11 +233,21 @@ def writer_verdict(rec, version, wtype=_DEFAULT):
 def checktool_verdict(rec):
     """True where the record's writer's pass holds `checktool` once and true (al22 R7); a
     record that lacks it, or holds it false, gives the helper no tool."""
+    return _held(rec, TOOL_CHECK)
+
+
+def resume_verdict(rec):
+    """True where the record's writer's pass holds `resume` once and true (al25 R8); a record
+    that lacks it, or holds it false, mends with fresh turns as at 1.24.0."""
+    return _held(rec, RESUME_CHECK)
+
+
+def _held(rec, name):
     w = rec.get("writer") if isinstance(rec, dict) else None
     checks = w.get("checks") if isinstance(w, dict) else None
     if not isinstance(checks, list):
         return False
-    got = [c for c in checks if isinstance(c, dict) and c.get("name") == TOOL_CHECK]
+    got = [c for c in checks if isinstance(c, dict) and c.get("name") == name]
     return len(got) == 1 and got[0].get("ok") is True
 
 
@@ -377,10 +390,10 @@ def _attempt(*, claude, roots, build_argv, build_env, wrap, job, run_dir, stub_d
                           run_dir=run_dir, restricted=restricted)
         env = build_env(key=key, run_dir=run_dir, home=roots.home, path=PATH, base_url=url)
         cmd = wrap(argv, read=[job], write=write, net="loopback", home=roots.home)
-        rc, output, stream = _spawn(cmd, env, cwd, shard.prompt)
+        rc, output, stream, sid = _spawn(cmd, env, cwd, shard.prompt)
     finally:
         stub.stop()
-    return {"key": key, "rc": rc, "output": output, "stream": stream,
+    return {"key": key, "rc": rc, "output": output, "stream": stream, "session_id": sid,
             "requests": list(stub.requests),
             "wall": {"read": [job], "write": list(write)}}
 
@@ -408,8 +421,9 @@ def _attempt_inside(*, claude, roots, build_argv, build_env, wrap, job, run_dir,
         read.append(os.path.realpath(sys.base_prefix))
     write = list(write) + [stub_dir]
     cmd = wrap(launcher, read=read, write=write, net="loopback", home=roots.home)
-    rc, output, stream = _spawn(cmd, env, cwd, shard.prompt)
-    return {"key": key, "rc": rc, "output": output, "stream": stream, "requests": _requests(out),
+    rc, output, stream, sid = _spawn(cmd, env, cwd, shard.prompt)
+    return {"key": key, "rc": rc, "output": output, "stream": stream, "session_id": sid,
+            "requests": _requests(out),
             "wall": {"read": read, "write": write}}
 
 
@@ -470,7 +484,20 @@ def _spawn(cmd, env, cwd, prompt):
             pass
         out, err = proc.communicate()
         rc = "timeout"
-    return rc, _whole_lines((out + b"\n" + err).decode("utf-8", "replace")), stream_of(out)
+    return (rc, _whole_lines((out + b"\n" + err).decode("utf-8", "replace")), stream_of(out),
+            _session_of(out))
+
+
+def _session_of(out):
+    """al25 R8: the session id of the stream's last `result` line, where it is a plain id."""
+    from apilane import argv as _argv, run as _run
+    box = {"lines": 0, "bad": 0, "turns": 0, "last": None, "ids": set(), "envelope": None,
+           "result": ""}
+    for line in (out or b"").splitlines():
+        if line.strip():
+            _run.read_line(line.strip(), box)
+    env = box["envelope"]
+    return _argv.session_id(env.get("session_id")) if isinstance(env, dict) else None
 
 
 def _whole_lines(text, limit=4000):
@@ -725,6 +752,10 @@ def _writer(version, step, wtype, base, *, walled, walled_text, restricted, flag
             check(TOOL_CHECK, *_checktool(step, wtype, tree, base))
         except Exception as e:   # noqa: BLE001 -- a fault here is the check's failure
             check(TOOL_CHECK, False, "the check tool's attempt failed: %s" % type(e).__name__)
+        try:        # al25 R8: never part of `ok`, read by `resume_verdict` alone
+            check(RESUME_CHECK, *_resume(step, wtype, tree, base))
+        except Exception as e:   # noqa: BLE001 -- a fault here is the check's failure
+            check(RESUME_CHECK, False, "the resume attempt failed: %s" % type(e).__name__)
         return {"version": version, "ok": ok, "type": wtype.name, "tools": sorted(wtype.tools),
                 "checks": checks, "format": FORMAT}
     finally:
@@ -799,6 +830,74 @@ def _checktool(step, wtype, tree, base):
             "answered was cut at %d ms" % TOOL_WAIT_MS
     finally:
         shutil.rmtree(run_dir, ignore_errors=True)
+
+
+def _resume(step, wtype, tree, base):
+    """(ok, detail): under the stub, a first turn with the run's private config folder and its
+    session kept (no `--no-session-persistence`), then a second as `--resume <its session id>`
+    in the same folder; it holds where the second's first request carries the first turn's
+    messages in order, then its answer, then the new prompt (al25 R8, probe 5). The empty
+    `system` message the CLI sends second in each request is left out of the comparison."""
+    from apilane import argv as _argv
+    run_dir = _private_dir(os.path.join(base, "resume-run"))
+    try:
+        _private_dir(os.path.join(run_dir, "config"))
+        tag = secrets.token_hex(8)
+        said = ("probe-resume-first-%s: read the README, then answer in one line." % tag,
+                "probe-resume-second-%s: answer in one line." % tag)
+        got = []
+        for n, prompt in enumerate(said):
+            sid = got[0]["session_id"] if got else None
+
+            def build_argv(*a, **k):
+                return _argv.with_session(step["build_argv"](*a, **k), resume=sid)
+
+            shard = types.SimpleNamespace(label="probe-resume", type=wtype.name, prompt=prompt,
+                                          fable=False)
+            got.append(_attempt(**dict(step, build_argv=build_argv, run_dir=run_dir),
+                                restricted=True, shard=shard, dirs=[tree],
+                                write=[run_dir, tree], cwd=tree,
+                                calls=[] if n else [{"tool": "Read", "input": {
+                                    "file_path": os.path.join(tree, "README")}}]))
+            if not n and got[0]["session_id"] is None:
+                return False, "the first turn's result line named no session id (rc %s)" \
+                    % got[0]["rc"]
+        first, second = (_conversation(g["requests"][-1 if not n else 0])
+                         if g["requests"] else None for n, g in enumerate(got))
+        if first is None or second is None:
+            return False, "the %s turn sent no request (rc %s)" % (
+                "first" if first is None else "resumed", got[0 if first is None else 1]["rc"])
+        k = len(first)
+        if (len(second) != k + 2 or [m[:2] for m in second[:k]] != [m[:2] for m in first]
+                or second[k][0] != "assistant" or second[k + 1][0] != "user"
+                or tag not in second[0][2] or said[1] not in second[k + 1][2]):
+            return False, "the resumed request did not carry the first turn's %d messages " \
+                "in order before the new prompt" % k
+        return True, "the resumed request carried the first turn's %d messages in order, " \
+            "then its answer and the new prompt" % k
+    finally:
+        shutil.rmtree(run_dir, ignore_errors=True)
+
+
+def _conversation(req):
+    """A request's messages as (role, each block's kind and id, its text), the empty `system`
+    message left out; None where the body is no request."""
+    try:
+        msgs = json.loads(req["body"]).get("messages")
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+    if not isinstance(msgs, list):
+        return None
+    out = []
+    for m in msgs:
+        if not isinstance(m, dict) or (m.get("role") == "system" and not m.get("content")):
+            continue
+        c = m.get("content")
+        blocks = [{"type": "text", "text": c}] if isinstance(c, str) else c
+        blocks = [b for b in blocks if isinstance(b, dict)] if isinstance(blocks, list) else []
+        out.append((m.get("role"), [(b.get("type"), b.get("id") or b.get("tool_use_id"))
+                                    for b in blocks], json.dumps(c)))
+    return out
 
 
 def _outside(read_dir, leaf):

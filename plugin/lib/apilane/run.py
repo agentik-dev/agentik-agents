@@ -27,8 +27,11 @@ from . import proc as _proc
 from . import runs as _runs
 from . import types as _types
 
+# al25 R8: `session_id`, the turn's own where its session was kept; `resumed`, for a turn run
+# as `--resume`, whether it read a result line of a turn that started
 ShardResult = collections.namedtuple(
-    "ShardResult", "label type state cost_usd estimated result_path reason model")
+    "ShardResult", "label type state cost_usd estimated result_path reason model session_id "
+    "resumed", defaults=(None, None))
 
 SCHEMA = "agentik.api.run/1"
 
@@ -72,18 +75,43 @@ def _mkdir(path):
     os.chmod(path, 0o700)
 
 
-def _write(path, data):
-    """Write `data` to `path` by one rename, mode 0600."""
-    tmp = "%s.tmp.%d" % (path, os.getpid())
-    if os.path.lexists(tmp):
-        os.unlink(tmp)
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+def marked(error):
+    """Review 1 B7: a fault of a record's write (`_write`, the events' `_append`) is marked, so
+    the turn's reason reads `error:OSError` (al25 R10); any other fault keeps its type's name."""
     try:
-        os.write(fd, data)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.replace(tmp, path)
+        error.record_write = True
+    except AttributeError:
+        pass
+    return error
+
+
+def _write(path, data):
+    """Write `data` to `path` by one rename, mode 0600; a fault is `marked`."""
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    try:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.write(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+    except OSError as e:
+        raise marked(e)
+
+
+def _append(fd, data, truncate=None):
+    """The turn's events write: `data` appended, or the file cut back to `truncate`; a fault is
+    `marked`."""
+    try:
+        if truncate is None:
+            os.write(fd, data)
+        else:
+            os.ftruncate(fd, truncate)
+    except OSError as e:
+        raise marked(e)
 
 
 def _write_json(path, obj):
@@ -135,9 +163,15 @@ def _seconds(n):
     return "%g" % n
 
 
+# The record's keys a mend turn keeps: round 1's start and grant (al21b N6) and the helper's
+# checkpoint (al25 R2)
+KEEP = ("started", "grant_usd", "checkpoint")
+
+
 def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude, dirs,
               timeout_sec, restricted=True, wrap=None, key=None, write=None, turn=None,
-              stop=None, keep=None, tick=None, mcp=None, note=None):
+              stop=None, keep=None, tick=None, mcp=None, note=None, keep_session=False,
+              resume=None):
     """Run one shard to its end and return its ShardResult (seams §4). `turn`, 2 on, is a mend
     turn of a writing shard (al21b R6): its result and stderr files take the turn's number;
     `keep`, the record's keys of round 1 it keeps (`started`, `grant_usd`, review 1 N6); and
@@ -145,7 +179,9 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
     The turn is read as a stream (`_read_turn`, al24). `tick` (al22), called at least every
     WAKE_SEC while the turn's process runs, returns the seconds to add to the turn's deadline;
     `mcp` (al22), the check tool's config file, is spliced by `argv.with_tool`; `note(turns=,
-    last=)` (al24) is told each tool call as its line arrives."""
+    last=)` (al24) is told each tool call as its line arrives. `keep_session` (al25 R8) keeps
+    the turn's session in `<run>/config`, and `resume`, a plain session id, runs the turn as
+    `--resume` of it (`argv.with_session`); with neither the argv is main's."""
     suffix = "-%d" % turn if isinstance(turn, int) and turn > 1 else ""
     if wrap is None:
         from apilane import wall
@@ -171,6 +207,8 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
                       run_dir=run_dir, restricted=restricted)
     if mcp is not None:     # al22: the check tool's server and name, spliced as given
         cmd = _argv.with_tool(cmd, mcp)
+    if keep_session or resume is not None:
+        cmd = _argv.with_session(cmd, resume=resume)
     tree = (write or {}).get("worktree")
     # a writing shard writes its run folder and its worktree, and starts in the worktree (B8)
     walled = wrap(cmd, read=dirs, write=[run_dir] + ([tree] if tree else []), net="all",
@@ -180,12 +218,12 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
               "type": t.name, "model": model, "label": shard.label, "session": session,
               "fanout": fanout, "cwd": cwd, "grant_usd": grant_usd, "started": _now(),
               "state": "running"}
-    record.update({k: v for k, v in (keep or {}).items() if k in ("started", "grant_usd")})
+    record.update({k: v for k, v in (keep or {}).items() if k in KEEP})
     if tree:
         record.update({k: write.get(k) for k in ("repo", "worktree", "branch", "from", "from_sha")})
     run_json = os.path.join(run_dir, "run.json")
 
-    def finish(state, reason, rc, cost_usd, estimated, result_path):
+    def finish(state, reason, rc, cost_usd, estimated, result_path, envelope=None):
         ended = _now()
         record.update(state=state, rc=rc, ended=ended, cost_usd=cost_usd)
         if isinstance(reason, str) and reason:
@@ -201,8 +239,14 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
                 })
             except OSError:
                 pass
+        sid = resumed = None
+        if keep_session or resume is not None:     # al25 R8: the lane's own envelope of the turn
+            env = envelope if isinstance(envelope, dict) else {}
+            sid = _argv.session_id(env.get("session_id"))
+            if resume is not None:
+                resumed = bool(env) and "startup_failure_reason" not in env
         return ShardResult(shard.label, t.name, state, cost_usd, estimated, result_path,
-                           reason, model)
+                           reason, model, sid, resumed)
 
     secret = key()
     child_env = _env.build(key=secret, run_dir=run_dir, home=roots.home,
@@ -290,7 +334,7 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
         if state != "ceiling" and text:
             result_path = os.path.join(run_dir, "result%s.json" % suffix)
             _write(result_path, text.encode())
-    return finish(state, reason, rc, cost_usd, estimated, result_path)
+    return finish(state, reason, rc, cost_usd, estimated, result_path, envelope)
 
 
 def _unlink(path):
@@ -498,13 +542,13 @@ def _read_turn(child, prompt, secret, timeout_sec, fd, *, tree=None, tick=None,
                 # review 1 B4: a line's fate is decided once; a line one of whose pieces does
                 # not fit is counted once, and its pieces written before are taken back
                 if not cut and size + len(data) <= STREAM_CAP:
-                    os.write(fd, data)
+                    _append(fd, data)
                     size += len(data)
                 elif not cut:
                     cut = True
                     box["dropped"] += 1
                     if size > start:
-                        os.ftruncate(fd, start)
+                        _append(fd, None, truncate=start)
                         size = start
                 if whole:
                     cut, start = False, size

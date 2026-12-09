@@ -20,14 +20,14 @@ DEFAULT_PROFILE = "review"
 LABEL_MAX = 80
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,63}\Z")
 KEYS = ("schema", "id", "budget_usd", "dirs", "shards", "max_shard_usd", "jobs",
-        "timeout_sec", "tag", "repo", "from", "check")
+        "timeout_sec", "tag", "repo", "from", "check", "resume")
 # The keys only a writing job holds (design/32 A4); `from` is `from_branch` on the Job.
 WRITE_KEYS = ("repo", "from")
 WRITERS_ID_MAX = 55     # al20 R3: a job of several writers names `<id>-NN` branches
 WRITERS_ID_WHY = (" is too long for a job of several writers, which names its branches <id>-NN: "
                   "its id is at most %d characters in all" % WRITERS_ID_MAX)
 DEFAULT_FROM = "main"
-SHARD_KEYS = ("label", "type", "prompt", "fable", "check")
+SHARD_KEYS = ("label", "type", "prompt", "fable", "check", "from")
 # al21b R1: a writing job's `check`; a shard's `check` holds `commands` alone
 CHECK_KEYS = ("commands", "env", "wall_sec", "memory_mb", "rounds", "jobs")
 CHECK_ROUNDS = (1, 5)
@@ -39,10 +39,18 @@ REFUSED = ("--model", "--out", "--claude-arg", "--phase", "--stagger-sec")
 VALUED = ("--budget-usd", "--profile", "--tasks", "--add-dir", "-j", "--jobs",
           "--max-shard-usd", "--timeout-sec", "--id", "--tag")
 
-Shard = collections.namedtuple("Shard", "label type prompt fable check", defaults=(False, None))
+# al25 R5: a writing shard's own `from`, a branch or a commit of the job's repo; None is the job's
+Shard = collections.namedtuple("Shard", "label type prompt fable check from_ref",
+                               defaults=(False, None, None))
 Job = collections.namedtuple(
-    "Job", "id budget_usd dirs shards max_shard_usd jobs timeout_sec tag repo from_branch check",
-    defaults=(None, None, None, None))
+    "Job", "id budget_usd dirs shards max_shard_usd jobs timeout_sec tag repo from_branch check "
+    "resume", defaults=(None, None, None, None, None))
+# al25 R4, R6: a resumed job's `resume`, {from, first, base, kept}: the job it came from, the first
+# job's id, the first job's `from_sha` and the kept helpers' branches
+RESUME_KEYS = ("from", "first", "base", "kept", "labels", "order")
+RESUME_ID_WHY = (" is too long to resume, which names the new job <id>-rN: "
+                 "at most %d characters" % 55)
+SHA_RE = re.compile(r"^[0-9a-f]{40}\Z")
 
 
 class JobError(Exception):
@@ -246,7 +254,10 @@ def from_obj(obj, *, types=None):
             if "commands" not in c:
                 raise _shape(where + ".check.commands", "missing")
             own = _commands(c["commands"], where + ".check.commands")
-        shards.append(Shard(label, kind, prompt, fable, own))
+        ref = item.get("from")
+        if "from" in item and (not isinstance(ref, str) or not ref):
+            raise _shape(where + ".from", "kind")
+        shards.append(Shard(label, kind, prompt, fable, own, ref))
     repo = from_branch = None
     if any(writes(s.type) for s in shards):
         # al20 R2, R3: one or more shards, every one of a writing type; several writers name
@@ -254,7 +265,7 @@ def from_obj(obj, *, types=None):
         readers = [s.type for s in shards if not writes(s.type)]
         if readers:
             raise JobError("write.shape", shards=len(shards), type=readers[0])
-        if len(shards) > 1 and len(jid) > WRITERS_ID_MAX:
+        if len(shards) > 1 and len(named(jid, obj.get("resume"))) > WRITERS_ID_MAX:
             raise JobError("job.id", id=jid, writers=WRITERS_ID_WHY)
         repo = obj.get("repo")
         if not isinstance(repo, str) or not repo:
@@ -272,6 +283,8 @@ def from_obj(obj, *, types=None):
         for n, s in enumerate(shards):
             if s.check is not None:
                 raise _shape("shards[%d].check" % n, "unknown")
+            if s.from_ref is not None:     # al25 R5: a reader starts at no commit
+                raise _shape("shards[%d].from" % n, "unknown")
     max_shard = _positive(obj, "max_shard_usd", None)
     jobs = obj.get("jobs", DEFAULT_JOBS)
     if not isinstance(jobs, int) or isinstance(jobs, bool):
@@ -282,9 +295,67 @@ def from_obj(obj, *, types=None):
     if isinstance(timeout, float) and timeout.is_integer():
         timeout = int(timeout)
     check = _check(obj["check"], jobs) if "check" in obj else None
+    resume = _resume(obj["resume"], repo) if obj.get("resume") is not None else None
     return Job(jid, budget, tuple(dirs), tuple(shards),
                None if max_shard is None else float(max_shard), jobs, timeout, tag, repo,
-               from_branch, check)
+               from_branch, check, resume)
+
+
+def named(jid, resume):
+    """The id a job's length rule reads: a resumed job's first id (al25 R9), else its own."""
+    first = resume.get("first") if isinstance(resume, dict) else None
+    return first if isinstance(first, str) and jid.startswith(first + "-r") else jid
+
+
+def _resume(value, repo):
+    """A resumed job's `resume` (al25 R4): two job ids, a commit's 40 hex digits and a list of
+    branch names; a reading job holds none."""
+    if repo is None:
+        raise _shape("resume", "unknown")
+    if not isinstance(value, dict):
+        raise _shape("resume", "kind")
+    for key in value:
+        if key not in RESUME_KEYS:
+            raise _shape("resume.%s" % key, "unknown")
+    for key in ("from", "first"):
+        if not isinstance(value.get(key), str) or not ID_RE.match(value[key]):
+            raise _shape("resume.%s" % key, "kind")
+    if not isinstance(value.get("base"), str) or not SHA_RE.match(value["base"]):
+        raise _shape("resume.base", "kind")
+    kept = value.get("kept", [])
+    if not isinstance(kept, list) or not all(isinstance(k, str) and k for k in kept):
+        raise _shape("resume.kept", "kind")
+    out = {"from": value["from"], "first": value["first"], "base": value["base"],
+           "kept": list(kept)}
+    # al25 R6, build 2: `labels` names each kept branch's helper, `order` the first job's labels in
+    # its shard order, so the trial merges kept and new helpers in that order
+    for key in ("labels", "order"):
+        if key in value:
+            got = value[key]
+            if not isinstance(got, list) or not all(isinstance(k, str) and k for k in got):
+                raise _shape("resume.%s" % key, "kind")
+            out[key] = list(got)
+    if "labels" in out and len(out["labels"]) != len(out["kept"]):
+        raise _shape("resume.labels", "kind")
+    return out
+
+
+def to_obj(job):
+    """The job as its JSON form, the object `from_obj` takes, each prompt whole, its id and tag
+    fixed: a detached run's stdin and every run's `job.json` (al25 R3). A job's and a shard's
+    `check` and a shard's `from` ride with it."""
+    return {"schema": SCHEMA, "id": job.id, "tag": getattr(job, "tag", None),
+            "budget_usd": job.budget_usd, "dirs": list(job.dirs),
+            "shards": [dict({"label": s.label, "type": s.type, "prompt": s.prompt},
+                            **({"fable": True} if getattr(s, "fable", False) is True else {}),
+                            **({"check": {"commands": [list(a) for a in s.check]}}
+                               if getattr(s, "check", None) else {}),
+                            **({"from": s.from_ref} if getattr(s, "from_ref", None) else {}))
+                       for s in job.shards],
+            "max_shard_usd": job.max_shard_usd, "jobs": job.jobs, "timeout_sec": job.timeout_sec,
+            **({"repo": job.repo, "from": job.from_branch} if getattr(job, "repo", None) else {}),
+            **({"check": check_obj(job.check)} if getattr(job, "check", None) else {}),
+            **({"resume": dict(job.resume)} if getattr(job, "resume", None) else {})}
 
 
 def _decode(text):

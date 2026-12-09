@@ -361,7 +361,7 @@ class LaneTest(Tool):
         v = ws[0]["verify"]
         self.assertEqual((v["tool_calls"], v["rounds"], v["why"]), (1, 1, "failed"), v)
         self.assertIn(CT.TOOL_NAME, self.prompts[(1, 1)])
-        self.assertEqual(self.log(), ["c1: s1"])        # B2: a call commits nothing
+        self.assertEqual(self.log(), ["c1: s1, round 1"])   # B2; al25 R2
 
     def test_a_call_then_an_ok_turn_one_commit_after_the_turn_and_verified(self):
         heads = []
@@ -374,7 +374,7 @@ class LaneTest(Tool):
         ws, res = self.tool({"commands": [sh("test -f a.txt")], "rounds": 1}, script)
         self.assertEqual(heads, [self.git("rev-parse", "main").strip()])
         self.assertEqual((self.log(), ws[0]["paths"], ws[0]["verify"]["proof"]),
-                         (["c1: s1"], ["a.txt", "b.txt"], "verified"), ws[0])
+                         (["c1: s1, round 1"], ["a.txt", "b.txt"], "verified"), ws[0])
 
     def test_a_leak_or_wall_end_leaves_the_branch_as_with_no_tool(self):
         def script(h, n, turn):

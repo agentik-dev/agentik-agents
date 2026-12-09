@@ -39,8 +39,9 @@ STAND_IN = apitypes.Type("al9a-writer", "made-up-model", ("Read", "Edit", "Write
 WRITER_CHECKS = ["key", "tools", "walled", "restricted", "write", "edit", "writewalled", "inert",
                  "stream"]     # al24 R4
 PIN_WRITER_CHECKS = [n for n in WRITER_CHECKS if n != "edit"]   # al9c W2: the pin's seven
-# al22 R7: the writer's pass records `checktool` last, outside the writer's verdict
-RECORDED = WRITER_CHECKS + ["checktool"]
+# al22 R7: the writer's pass records `checktool` last, outside the writer's verdict; al25 R1:
+# then `resume`, outside it too
+RECORDED = WRITER_CHECKS + ["checktool", "resume"]
 
 
 def writer_stub(stubs):
@@ -1107,7 +1108,7 @@ class Al9cEditTest(Al9cCase):
         rec = self.run_implement("good")
         rec["writer"]["checks"] = [c for c in rec["writer"]["checks"] if c["name"] != "edit"]
         self.assertEqual([c["name"] for c in rec["writer"]["checks"]],
-                         PIN_WRITER_CHECKS + ["checktool"])
+                         PIN_WRITER_CHECKS + ["checktool", "resume"])
         with open(os.path.join(self.roots.state, "probe.json"), "w", encoding="utf-8") as fh:
             json.dump(rec, fh)
         self.assertTrue(self.probe.passed(self.roots, al2.VERSION))

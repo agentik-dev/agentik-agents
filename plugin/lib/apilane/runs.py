@@ -18,6 +18,7 @@ import io
 import json
 import math
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -260,22 +261,24 @@ def _own_name(roots, fid):
     return same[0] if len(same) == 1 else fid
 
 
-def read(roots, fid):
+def read(roots, fid, own=False):
     """{id, folder, start, end, child, log} of a run, or None where it has no folder. An end older
-    than the start is an earlier run's and no end of this one (R1-F3)."""
+    than the start is an earlier run's and no end of this one (R1-F3). With `own` each record is
+    read as `_read_own` reads (al25 review 1 B3: `resume`)."""
     fid = _own_name(roots, check(fid))
     path = folder(roots, fid)
     if not os.path.isdir(path):
         return None
     log = os.path.join(path, "log.txt")
     start_path, end_path = os.path.join(path, "start.json"), os.path.join(path, "fanout.json")
-    start, end = _read(start_path), _read(end_path)
+    rd = _read_own if own else _read
+    start, end = rd(start_path), rd(end_path)
     if start is not None and end is not None:
         began, ended = _mtime(start_path), _mtime(end_path)
         if began is not None and ended is not None and ended < began:
             end = None
     return {"id": fid, "folder": path, "start": start, "end": end,
-            "child": _read(os.path.join(path, "child.json")),
+            "child": rd(os.path.join(path, "child.json")),
             "log": log if os.path.exists(log) else None}
 
 
@@ -882,18 +885,20 @@ RESULT_MAX = 16 * 1024
 OWN_MAX = 64 * 1024 * 1024     # the most of a run folder's JSON file the reader takes
 
 
-def _read_own(path, limit=OWN_MAX):
-    """A JSON object in a run folder the helper writes (review 2 notes 2, 3): opened with no
-    link followed and no wait on a FIFO, read only where `fstat` says a regular file of at most
-    `limit` bytes; else, or on any fault, None."""
+def own_bytes(path, limit=OWN_MAX, tail=False):
+    """A run folder's file as bytes (al25 review 1 B3): opened with no link followed and no wait
+    on a FIFO, read only where `fstat` says a regular file; one past `limit` bytes is None, or with
+    `tail` its last `limit` bytes. On any fault, None."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except (OSError, TypeError, ValueError):
         return None
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
+        if not stat.S_ISREG(st.st_mode) or (st.st_size > limit and not tail):
             return None
+        if tail and st.st_size > limit:
+            os.lseek(fd, st.st_size - limit, os.SEEK_SET)
         chunks, left = [], limit + 1
         while left > 0:
             chunk = os.read(fd, min(left, 1 << 20))
@@ -903,12 +908,25 @@ def _read_own(path, limit=OWN_MAX):
             left -= len(chunk)
         raw = b"".join(chunks)
         if len(raw) > limit:
-            return None
-        obj = json.loads(raw.decode("utf-8"))
-    except (OSError, ValueError):
+            return raw[-limit:] if tail else None
+        return raw
+    except OSError:
         return None
     finally:
         os.close(fd)
+
+
+def _read_own(path, limit=OWN_MAX):
+    """A JSON object in a run folder the helper writes (review 2 notes 2, 3): opened with no
+    link followed and no wait on a FIFO, read only where `fstat` says a regular file of at most
+    `limit` bytes; else, or on any fault, None."""
+    raw = own_bytes(path, limit)
+    if raw is None:
+        return None
+    try:
+        obj = json.loads(raw.decode("utf-8"))
+    except ValueError:
+        return None
     return obj if isinstance(obj, dict) else None
 
 
@@ -982,8 +1000,21 @@ def helper(roots, shard, repo=None):
                                                      shlex.quote(w["worktree"])))
     if w.get("branch") and repo:
         nxt.append("git -C %s branch -D %s" % (shlex.quote(repo), shlex.quote(w["branch"])))
+    # al25 R11: a writing helper that is not kept by `fanout resume`'s rule is resumed with it
+    fid = rec.get("fanout") or s.get("fanout") or (
+        re.sub(r"-[0-9]{2}\Z", "", run_id) if isinstance(run_id, str) else None)
+    if w.get("branch") and repo and fid and not _kept(out, v):
+        nxt.append("agentik agents fanout resume %s" % shlex.quote(fid))
     out["next"] = nxt
     return out
+
+
+def _kept(out, v):
+    """`fanout resume`'s rule (al25 R4): verified where the helper had a check, else `ok` with
+    commit `ok`."""
+    if v is not None:
+        return v.get("proof") == "verified" and out.get("state") == "ok"
+    return out.get("state") == "ok" and out.get("commit") == "ok"
 
 
 def helpers(roots, end):
