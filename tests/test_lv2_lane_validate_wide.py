@@ -31,12 +31,26 @@ def patched(text, pairs):
     return text
 
 
+CHECK_CMDS = r'''
+def check_cmds(commands, exit_=0):
+    """The lane's records of one check run (al21b, check.py): one per command, as `verify.commands` holds them."""
+    return [{"argv": list(argv), "exit": exit_, "seconds": 0.4, "cut": None, "tail": "OK" if exit_ == 0 else "FAILED",
+             "log": "/nowhere/runs/x/check-1-%d.log" % (n + 1)} for n, argv in enumerate(commands)]
+'''
+exec(CHECK_CMDS)        # the tests' scenarios and the fake (below) hold the one definition
+
+
+# The fake as al21b's lane (main 1.20.0): `check` judged by the lane's own `job._check`, and refused on a
+# reading job; `verify` on the shard's write record, `why` only where unverified, `rounds` the check runs
+# made; the job's `rc` 1 where a shard is not ok, a commit is not ok or a shard with a check is unverified,
+# and `wait` and a foreground run exit with that rc (fanout.py, cli.py).
 FAKE2 = patched(T1.FAKE, (
     (r'''def refuse(code, **kw):
-    sys.stderr.write(messages.say(code, **kw) + "\n")''', r'''def refuse(code, **kw):
-    if code == "check.unproved":      # al21b's sentence, which main's messages.py does not hold
-        sys.stderr.write("agentik agents: the check step is not proved here: run the probe again\n")
-        sys.exit(2)
+    sys.stderr.write(messages.say(code, **kw) + "\n")''', CHECK_CMDS + r'''
+
+def refuse(code, **kw):
+    if code == "check.unproved":
+        kw.setdefault("failed", "network")
     sys.stderr.write(messages.say(code, **kw) + "\n")'''),
     (r'''"".join("  fanout %s [ID]\n" % v for v in VERBS))''',
      r'''"".join("  fanout %s [ID]%s\n" % (v, " [--json]" if v == "status" and SCEN.get("status_json") else "")
@@ -51,18 +65,40 @@ FAKE2 = patched(T1.FAKE, (
         with open(os.path.join(tree, rel), "w") as fh:
             fh.write(text)'''),
     (r'''"paths": ["NOTES-%s.md" % shard["label"]]}''', r'''"paths": sorted(files)}'''),
-    (r'''if "repo" in job and n == 0:''', r'''if "check" in job:
-            shard["verify"] = (SCEN.get("verify") or {}).get(s["label"].split("-")[0]) or {
-                "proof": "verified", "why": None, "rounds": 1, "commands": job["check"].get("commands")}
-        if "repo" in job and (n == 0 or SCEN.get("several")):'''),
+    (r'''if "repo" in job and n == 0:
+            shard["write"] = write_for(job, s)''', r'''if "repo" in job and (n == 0 or SCEN.get("several")):
+            shard["write"] = write_for(job, s)
+            if "check" in job:     # al21b R7: on the write record; one passing run is `rounds` 1, no `why`
+                cmds = (s.get("check") or job["check"])["commands"]
+                shard["write"]["verify"] = (SCEN.get("verify") or {}).get(s["label"].split("-")[0]) or {
+                    "proof": "verified", "rounds": 1, "commands": check_cmds(cmds)}'''),
     (r'''    if "check" in job and not SCEN.get("check"):''',
-     r'''    if "check" in job and SCEN.get("check") and not isinstance(job["check"], dict):
-        refuse("job.shape", field="check", why="kind")
+     r'''    if "check" in job and SCEN.get("check"):     # the lane's own judge of the shape (job.py)
+        from apilane import job as lane_job
+        if "repo" not in job:
+            refuse("job.shape", field="check", why="unknown")      # a reading job holds no check
+        try:
+            lane_job._check(job["check"], job.get("jobs", lane_job.DEFAULT_JOBS))
+        except lane_job.JobError as e:
+            refuse(e.code, **e.fields)
     if "check" in job and not SCEN.get("check"):'''),
     (r'''    obj = {"schema": "agentik.fanout/1", "id": job["id"], "rc": 0, "shards": shards}''',
      r'''    obj = {"schema": "agentik.fanout/1", "id": job["id"], "rc": 0, "shards": shards}
+    if any(sh.get("state") != "ok" or (sh.get("write") or {}).get("commit", "ok") != "ok"
+           or ("check" in job and "write" in sh and (sh["write"].get("verify") or {}).get("proof") != "verified")
+           for sh in shards):
+        obj["rc"] = 1
     if SCEN.get("overlap") is not None and len(job["shards"]) > 1:
         obj["overlap"] = {"files": SCEN["overlap"]}'''),
+    (r'''    print(open(end).read().strip())
+    sys.exit(0)''', r'''    got = json.load(open(end))
+    print(json.dumps(got))
+    sys.exit(got.get("rc") if got.get("rc") in (0, 1) else 1)'''),
+    (r'''    print("fake: working")
+    print(json.dumps(obj))
+    sys.exit(0)''', r'''    print("fake: working")
+    print(json.dumps(obj))
+    sys.exit(obj["rc"])'''),
     (r'''        if not os.path.exists(end):
             store(jid,''', r'''        if not os.path.exists(end) or SCEN.get("stops"):
             store(jid,'''),
@@ -302,6 +338,31 @@ class CheckTest(Bench):
     """Acceptance: the check comparison where the fake lane has `check` and where it has none (`n/a`);
     preflight's trial sends the landed shape, an object (the carried item)."""
 
+    def test_the_fake_judges_the_check_as_the_lane(self):
+        """Phase 2: the script's two shapes pass al21b's own judge; the fake refuses what it refuses."""
+        sys.path.insert(0, os.path.join(T1.REPO, "plugin", "lib"))
+        from apilane import job as lane_job
+        shapes = [LV.check_for(t) for t in LV.TASKS] + [{"commands": [["python3", "-m", "unittest"]]}]
+        for c in shapes:
+            self.assertEqual(lane_job._check(c, lane_job.DEFAULT_JOBS)["commands"], tuple(c["commands"]))
+        self.scenario(CHECKED)
+        repo = os.path.join(self.tmp, "r")
+        bad = (({"commands": []}, "check.commands", "empty"), ({"commands": [["a"]], "rounds": 6}, "check.rounds", "range"),
+               ({"commands": [["a"]], "shell": True}, "check.shell", "unknown"), ("python3 -m unittest", "check", "kind"))
+        for c, field, why in bad + ((None, "check", "unknown"),):
+            job = {"id": "lv-shape", "budget_usd": 10.0, "check": c or {"commands": [["a"]]},
+                   "shards": [{"label": "one", "type": "implement" if c else "explore", "prompt": "Say ok."}]}
+            if c:
+                job.update(repo=repo, **{"from": "main"})
+            path = os.path.join(self.tmp, "job.json")
+            with open(path, "w") as fh:
+                json.dump(job, fh)
+            p = subprocess.run([os.path.join(self.bin, "agentik"), "agents", "fanout", path, "--dry-run", "--json"],
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.env(), timeout=60)
+            self.assertEqual(p.returncode, 2, (c, p.stdout))
+            self.assertEqual(LV.refusal(p.stderr.decode()), "job.shape", p.stderr)
+            self.assertIn("the job's %s is wrong: %s." % (field, why), p.stderr.decode())
+
     def test_preflight_trial_of_the_key(self):
         self.scenario(CHECKED)
         rc, out, err = self.lv("preflight", "--home-dir", self.fixture)
@@ -315,12 +376,16 @@ class CheckTest(Bench):
     def test_comparison_with_the_check(self):
         self.scenario(dict(CHECKED, several=True, files=SLICE_FILES,
                            overlap=["tidepool/station.py", "tidepool/text.py"],
-                           verify={"b2": {"proof": "unverified", "why": "failed", "rounds": 3, "commands": []}}))
+                           # al21b: 3 failed rounds after a pass that changed the tree is 4 check runs, why `rounds`
+                           verify={"b2": {"proof": "unverified", "why": "rounds", "rounds": 4,
+                                          "commands": check_cmds([["python3", "-m", "unittest"]], 1)}}))
         rc, out, err = self.run_lv("--budget-usd", "50", "--only", "b", "--only", "check", "--repeat", "1")
         self.assertEqual(rc, 0, err + out[-800:])
         kb = {i["task"]: i for i in self.phase("kb")["items"]}
         self.assertEqual(len(kb), 8)
-        self.assertEqual((kb["b1"]["verified"], kb["b2"]["verified"], kb["b2"]["check_rounds"]), (True, False, 3))
+        self.assertEqual((kb["b1"]["verified"], kb["b2"]["verified"], kb["b2"]["check_rounds"], kb["b2"]["check_why"]),
+                         (True, False, 4, "rounds"))
+        self.assertEqual((kb["b1"]["check_rounds"], kb["b1"]["check_why"]), (1, None))   # no `why` on a verified shard
         kc = self.phase("kc")["items"]
         self.assertEqual(len(kc), 1)
         self.assertEqual(kc[0]["lane_overlap"], ["tidepool/station.py", "tidepool/text.py"])
@@ -344,7 +409,11 @@ class CheckTest(Bench):
         rc, out, err = self.run_lv("--budget-usd", "50", "--only", "check")
         self.assertEqual(rc, 0, err + out[-600:])
         self.assertEqual(self.starts(), [])
-        self.assertEqual(LV.refusal("agentik agents: the check step is not proved here: x"), "check.unproved")
+        sys.path.insert(0, os.path.join(T1.REPO, "plugin", "lib"))
+        from apilane import messages
+        for failed in ("wall, memory", "the pass", "the check"):     # the probe's names: "the check failed" is no probe.fail
+            self.assertEqual(LV.refusal(messages.say("check.unproved", failed=failed)), "check.unproved", failed)
+        self.assertIn("check.unproved", [c for _w, c in LV.REFUSALS])   # main holds its sentence (1.20.0)
         for p in ("kb", "kc"):
             self.assertEqual((self.phase(p)["whole"], self.phase(p)["note"]),
                              (True, "n/a: check.unproved: the lane refused the check at the run"))

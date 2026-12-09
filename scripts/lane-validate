@@ -279,20 +279,16 @@ REFUSALS = (("the day's hard bound", "budget.day"), ("the fan-out's hard bound",
             ("the API lane is off under this HOME", "home.differs"), ("Nothing runs until it is mended", "config.fault"),
             ("the API lane is off", "lane.off"),
             ("no wall is proved on", "wall.platform"), ("no API key is stored", "key.none"),
+            ("the check step is not proved here", "check.unproved"),              # 1.20.0 on (al21b), before probe.fail
             ("check failed", "probe.fail"), ("is already in the log for", "id.used"),
             ("is taken:", "id.taken"), ("is wrong:", "job.shape"))
-
-
-# refusals of a lane newer than the main this script is tested against (al21b's check step), kept out of
-# REFUSALS, whose every code lv1's RefusalTest holds to main's messages.py (review 1 note 1 g)
-LATER_REFUSALS = (("the check step is not proved here", "check.unproved"),)
 
 
 def refusal(err):
     """A refusal's code, from its stderr text: the lane prints refusals as text, never JSON. A
     sentence the table does not know is `other`; its line is kept by `said` (review 2 B1)."""
     t = err or ""
-    for words, c in REFUSALS + LATER_REFUSALS:
+    for words, c in REFUSALS:
         if words in t:
             return c
     return "other"
@@ -2611,7 +2607,7 @@ def preflight(home, budget=None):
                    "check": {"commands": [["python3", "-m", "unittest"]]},
                    "shards": [{"label": "one", "type": w, "prompt": "Say ok."}]}
             rc, err = trial("check", chk)
-            # al21b's check.unproved, which main's messages do not hold yet: the key is known, the pass owed
+            # al21b's check.unproved: the key is known, the probe's check pass owed or failed
             unproved = rc != 0 and refusal(err) == "check.unproved"
             rec["check_key"] = ("no" if re.search(r"\bcheck\b[^\n]*\bunknown\b", err) else
                                 "yes" if rc == 0 or unproved else "n/a")
