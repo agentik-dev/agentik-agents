@@ -1062,16 +1062,19 @@ def helpers_of(roots, fid):
 ENDED_KEYS = ("state", "verify", "commit", "branch", "head", "from_sha", "paths", "rounds",
               "turns", "cost_usd", "seconds", "result", "result_path", "events_path", "logs",
               "next")
+# review 1 B2: the shard record's and the write record's own keys, None until the job ends but
+# for the ones the live view holds (`worktree`, `repo`, `from`, `model`)
+RECORD_KEYS = ("worktree", "repo", "from", "model", "estimated", "reason", "refused", "ignored")
 
 
 def running_helper(roots, fid, view):
     """al26 R8 (n193): a running helper's live view with every key of an ended one's beside it:
     what is known so far holds its value (the view's own keys keep theirs; `events_path` and
     `logs` as `helper` reads the folder), what is not known yet is None, and `next` the watch
-    and wait lines."""
+    and wait lines. A helper done inside the running job reads its own end state (review 1 B4)."""
     run_id = view.get("run")
     known = helper(roots, {"run": run_id}) if isinstance(run_id, str) else {}
-    out = {k: None for k in ENDED_KEYS}
+    out = {k: None for k in ENDED_KEYS + RECORD_KEYS}
     out.update((k, known.get(k)) for k in ("turns", "cost_usd", "events_path", "logs"))
     out.update(view)
     if out.get("state") is None:

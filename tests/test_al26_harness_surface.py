@@ -440,11 +440,9 @@ class ShapeTest(al24.Job):
         al21b.RUN._write_json(path, rec)
         self.assertEqual(RUNS.helpers(self.roots, end)[0]["turns"], 2)
 
-    def test_a_running_helper_holds_every_key_of_an_ended_one(self):
-        self.go(shards=1, fail_first=True)
-        live = dict(self.lives[-1])
-        path = os.path.join(self.roots.state, "live", "sess-1", "c1.json")
-        with open(path, "w") as fh:
+    def running_row(self, live):
+        """`status --json`'s row of the job, its live record this one and its start this process."""
+        with open(os.path.join(self.roots.state, "live", "sess-1", "c1.json"), "w") as fh:
             json.dump(live, fh)
         RUNS.write(self.roots, "c1", "start.json", {"id": "c1", "pid": os.getpid(),
                                                     "pid_started": "s", "session": "sess-1"})
@@ -452,9 +450,27 @@ class ShapeTest(al24.Job):
         self.assertEqual(rc, 0, err)
         row = json.loads(out)["runs"][0]
         self.assertEqual(row["state"], "running")
+        return row
+
+    def same_keys(self, ended, h, view):
+        """Review 1 B2: every key of the ended helper's own object, the ones known while it runs
+        with their values and the rest None."""
+        self.assertEqual(sorted(set(ended) - set(h)), [])
+        known = set(view) | {"state", "next", "turns", "cost_usd", "events_path", "logs"}
+        for key in set(ended) - known - {"worktree", "repo", "from", "model"}:
+            self.assertIsNone(h[key], key)
+        self.assertIsInstance(h["model"], str)
+
+    def test_a_running_helper_holds_every_key_of_an_ended_one(self):
+        res = self.go(shards=1, fail_first=True)
+        live = dict(self.lives[-1])
+        row = self.running_row(live)
         h = row["helpers"][0]
-        for key in RUNS.ENDED_KEYS:
-            self.assertIn(key, h)
+        ended = RUNS.helpers(self.roots, CLI.result_obj(res, "sess-1"))[0]
+        self.same_keys(ended, h, live["shards"][0])
+        for key in ("worktree", "repo", "from"):
+            self.assertEqual(h[key], ended[key], key)
+            self.assertIsNotNone(h[key], key)
         for key, value in live["shards"][0].items():
             self.assertEqual(h[key], value, key)       # the live view's keys keep their values
         self.assertEqual((h["state"], h["verify"], h["commit"]), ("running", None, None))
@@ -464,6 +480,47 @@ class ShapeTest(al24.Job):
         rc, out, err = self.main("wait", "c1", "--timeout", "0", "--json")
         got = json.loads(out)
         self.assertEqual(got["helpers"], row["helpers"], err)
+
+    def test_a_running_reader_holds_every_key_of_an_ended_one(self):
+        def run_shard(shard, **k):
+            run = "%s-%02d" % (k["fanout"], k["number"])
+            os.makedirs(os.path.join(self.roots.state, "runs", run), exist_ok=True)
+            al21b.RUN._write_json(os.path.join(self.roots.state, "runs", run, "run.json"),
+                                  {"id": run, "type": shard.type})
+            k["note"](turns=1, last="Read a.py")
+            self.lives.append(self.live())
+            return al21b.al9b.ShardResult(shard.label, shard.type, "ok", 0.01, False, None, None,
+                                          "m")
+        res = self.fan(J.from_obj(dict(READER, id="c1")), run_shard=run_shard)
+        ended = RUNS.helpers(self.roots, CLI.result_obj(res, "sess-1"))[0]
+        live = dict(self.lives[-1])
+        h = self.running_row(live)["helpers"][0]
+        self.same_keys(ended, h, live["shards"][0])
+        self.assertEqual(h["state"], "running")
+
+    def test_a_helper_that_ended_in_a_running_job_reads_its_own_end_state(self):
+        caps = []
+        orig = F._Run.write_live
+
+        def wl(run_self, ended=None):
+            orig(run_self, ended)
+            caps.append(self.live())
+        with mock.patch.object(F._Run, "write_live", wl):
+            res = self.go(shards=2, commands=[al21b.sh("test -f ok.txt")])
+        ended = {h["label"]: h["state"] for h in RUNS.helpers(self.roots,
+                                                               CLI.result_obj(res, "sess-1"))}
+        # the first record where one helper is done and the other still works
+        one = [c for c in caps if sorted(v["phase"] == "done" for v in c["shards"]) == [False, True]]
+        self.assertTrue(one, [[v["phase"] for v in c["shards"]] for c in caps])
+        for h in self.running_row(one[0])["helpers"]:
+            if h["phase"] == "done":
+                self.assertEqual(h["state"], ended[h["label"]], h["label"])
+                self.assertNotEqual(h["state"], "running")
+            else:
+                self.assertEqual(h["state"], "running", h["label"])
+        # the job's last record: both done, each its own end state
+        self.assertEqual({h["label"]: h["state"] for h in self.running_row(caps[-1])["helpers"]},
+                         ended)
 
 
 # -- rulings 3 and 5: the skill ------------------------------------------------------------------

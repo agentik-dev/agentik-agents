@@ -392,7 +392,7 @@ class _Slot(object):
         self.view = {"label": shard.label, "type": shard.type, "run": run, "phase": "queued",
                      "round": 0, "rounds": None, "check": None, "check_sec": None, "turns": 0,
                      "cost_usd": 0.0, "last": None, "branch": None, "head": None,
-                     "changed": ledger.stamp(ledger.utcnow())}
+                     "changed": ledger.stamp(ledger.utcnow()), "model": model}
 
 
 class _Run(object):
@@ -485,6 +485,13 @@ class _Run(object):
                 slot.check_t0 = None
                 fields.setdefault("check", None)
                 fields.setdefault("check_sec", None)
+            if "phase" in fields:
+                # al26 review 1 B4: a helper that is done reads its own end state, one that
+                # works none (`running` to a reader of the live record)
+                if fields["phase"] == "done" and slot.result is not None:
+                    fields["state"] = slot.result.state
+                else:
+                    slot.view.pop("state", None)
             slot.view.update(fields)
             slot.view["changed"] = ledger.stamp(ledger.utcnow())
             self.write_live()
@@ -616,7 +623,7 @@ class _Run(object):
         with self.cond:
             slot.result = result
             slot.state = "done"
-            slot.view.update(phase="done", check=None, check_sec=None,
+            slot.view.update(phase="done", check=None, check_sec=None, state=result.state,
                              changed=ledger.stamp(ledger.utcnow()))
             slot.check_t0 = None
             self.write_live()
@@ -1094,7 +1101,8 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
             for slot, w in zip(slots, ws):
                 slot.w, slot.roots_state = w, roots.state
                 slot.view.update(branch=w.get("branch"), head=w.get("from_sha"),
-                                 from_sha=w.get("from_sha"))
+                                 from_sha=w.get("from_sha"), worktree=w.get("worktree"),
+                                 repo=w.get("repo"), **{"from": w.get("from")})  # review 1 B2
                 slot.cmds = _jobmod.shard_check(job, slot.shard)
                 slot.view["rounds"] = ctx.rounds if slot.cmds else None
                 if slot.cmds:   # R4 a: the first turn's prompt names the commands
