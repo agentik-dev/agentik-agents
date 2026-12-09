@@ -369,6 +369,10 @@ class CheckTest(Bench):
         self.assertEqual(rc, 0, out + err)
         self.assertIn("check key yes", out)          # the fake refuses a string as job.shape kind
         self.assertIn("probe check yes", out)
+        self.scenario(dict(CHECKED, status={"probe": {"ok": True, "cli_version": "2.1.0", "writer": {"ok": True}}}))
+        self.assertIn("probe check owed", self.lv("preflight", "--home-dir", self.fixture)[1])   # lv5: no pass on file
+        self.assertTrue(LV.check_ready({"check_key": "yes", "probe_check": None}))    # the lane makes it at the job's start
+        self.assertFalse(LV.check_ready({"check_key": "yes", "probe_check": False}))
         self.scenario({})
         rc, out, _err = self.lv("preflight", "--home-dir", self.fixture)
         self.assertIn("check key no", out)
@@ -586,7 +590,7 @@ class OperationsTest(Bench):
                                          "wait before its end"])
         self.assertTrue(all(l["ok"] is True for l in lines.values()), lines)
         self.assertIn("exit 124", lines["wait before its end"]["seen"])
-        self.assertIn("stopped", lines["stop in the middle of a turn"]["seen"])
+        self.assertIn("failed signal:SIGTERM", lines["stop in the middle of a turn"]["seen"])   # the lane's words (lv5)
         self.assertIn("timeout", lines["a timeout it cannot meet"]["seen"])
         self.assertEqual(sec.count("expected"), 5)
         self.assertNotIn("FAILED", sec)
