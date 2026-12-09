@@ -20,7 +20,7 @@ DEFAULT_PROFILE = "review"
 LABEL_MAX = 80
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,63}\Z")
 KEYS = ("schema", "id", "budget_usd", "dirs", "shards", "max_shard_usd", "jobs",
-        "timeout_sec", "tag", "repo", "from", "check")
+        "timeout_sec", "tag", "repo", "from", "check", "resume")
 # The keys only a writing job holds (design/32 A4); `from` is `from_branch` on the Job.
 WRITE_KEYS = ("repo", "from")
 WRITERS_ID_MAX = 55     # al20 R3: a job of several writers names `<id>-NN` branches
@@ -43,8 +43,14 @@ VALUED = ("--budget-usd", "--profile", "--tasks", "--add-dir", "-j", "--jobs",
 Shard = collections.namedtuple("Shard", "label type prompt fable check from_ref",
                                defaults=(False, None, None))
 Job = collections.namedtuple(
-    "Job", "id budget_usd dirs shards max_shard_usd jobs timeout_sec tag repo from_branch check",
-    defaults=(None, None, None, None))
+    "Job", "id budget_usd dirs shards max_shard_usd jobs timeout_sec tag repo from_branch check "
+    "resume", defaults=(None, None, None, None, None))
+# al25 R4, R6: a resumed job's `resume`, {from, first, base, kept}: the job it came from, the first
+# job's id, the first job's `from_sha` and the kept helpers' branches
+RESUME_KEYS = ("from", "first", "base", "kept")
+RESUME_ID_WHY = (" is too long to resume, which names the new job <id>-rN: "
+                 "at most %d characters" % 55)
+SHA_RE = re.compile(r"^[0-9a-f]{40}\Z")
 
 
 class JobError(Exception):
@@ -259,7 +265,7 @@ def from_obj(obj, *, types=None):
         readers = [s.type for s in shards if not writes(s.type)]
         if readers:
             raise JobError("write.shape", shards=len(shards), type=readers[0])
-        if len(shards) > 1 and len(jid) > WRITERS_ID_MAX:
+        if len(shards) > 1 and len(named(jid, obj.get("resume"))) > WRITERS_ID_MAX:
             raise JobError("job.id", id=jid, writers=WRITERS_ID_WHY)
         repo = obj.get("repo")
         if not isinstance(repo, str) or not repo:
@@ -289,9 +295,38 @@ def from_obj(obj, *, types=None):
     if isinstance(timeout, float) and timeout.is_integer():
         timeout = int(timeout)
     check = _check(obj["check"], jobs) if "check" in obj else None
+    resume = _resume(obj["resume"], repo) if obj.get("resume") is not None else None
     return Job(jid, budget, tuple(dirs), tuple(shards),
                None if max_shard is None else float(max_shard), jobs, timeout, tag, repo,
-               from_branch, check)
+               from_branch, check, resume)
+
+
+def named(jid, resume):
+    """The id a job's length rule reads: a resumed job's first id (al25 R9), else its own."""
+    first = resume.get("first") if isinstance(resume, dict) else None
+    return first if isinstance(first, str) and jid.startswith(first + "-r") else jid
+
+
+def _resume(value, repo):
+    """A resumed job's `resume` (al25 R4): two job ids, a commit's 40 hex digits and a list of
+    branch names; a reading job holds none."""
+    if repo is None:
+        raise _shape("resume", "unknown")
+    if not isinstance(value, dict):
+        raise _shape("resume", "kind")
+    for key in value:
+        if key not in RESUME_KEYS:
+            raise _shape("resume.%s" % key, "unknown")
+    for key in ("from", "first"):
+        if not isinstance(value.get(key), str) or not ID_RE.match(value[key]):
+            raise _shape("resume.%s" % key, "kind")
+    if not isinstance(value.get("base"), str) or not SHA_RE.match(value["base"]):
+        raise _shape("resume.base", "kind")
+    kept = value.get("kept", [])
+    if not isinstance(kept, list) or not all(isinstance(k, str) and k for k in kept):
+        raise _shape("resume.kept", "kind")
+    return {"from": value["from"], "first": value["first"], "base": value["base"],
+            "kept": list(kept)}
 
 
 def to_obj(job):
@@ -308,7 +343,8 @@ def to_obj(job):
                        for s in job.shards],
             "max_shard_usd": job.max_shard_usd, "jobs": job.jobs, "timeout_sec": job.timeout_sec,
             **({"repo": job.repo, "from": job.from_branch} if getattr(job, "repo", None) else {}),
-            **({"check": check_obj(job.check)} if getattr(job, "check", None) else {})}
+            **({"check": check_obj(job.check)} if getattr(job, "check", None) else {}),
+            **({"resume": dict(job.resume)} if getattr(job, "resume", None) else {})}
 
 
 def _decode(text):

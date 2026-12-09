@@ -174,6 +174,7 @@ def _held_ids(roots):
 
 # The suffix `names` gives a shard of several, `-01` to `-99`, then `-100` on (al20 review 2 N4)
 HELPER_RE = re.compile(r"^(.+)-(0[1-9]|[1-9][0-9]+)\Z")
+RESUMED_RE = re.compile(r"^(.+)-r([2-9]|[1-9][0-9]+)\Z")
 TRIAL = "-trial"    # a job of several writers names its trial merge `<id>-trial` (al23 R3)
 
 
@@ -204,6 +205,12 @@ def helper_clash(job, roots):
         return (" would name its trial branch %s%s as the worktree and branch of job %s, so a job "
                 "of several writers may not be named so" % (job.id, TRIAL,
                                                              held[_fold(job.id + TRIAL)]))
+    r = RESUMED_RE.match(job.id)      # al25 R9: `<p>-rN` is job `<p>`'s resume, and its alone
+    if r and _fold(r.group(1)) in held and _fold(
+            (getattr(job, "resume", None) or {}).get("first") or "") != _fold(r.group(1)):
+        owner = held[_fold(r.group(1))]
+        return (" would name a resume of job %s, so an id may not end in -rN where another "
+                "job's id is the rest" % owner)
     m = HELPER_RE.match(job.id)
     if m and _fold(m.group(1)) in held:
         owner = held[_fold(m.group(1))]     # review 3 N2: the helper as that job spells it
@@ -246,7 +253,8 @@ def plan(job, lane, roots):
     readers = [s.type for s in job.shards if not _job.writes(s.type)]
     if readers:
         raise WriteError("write.shape", shards=len(job.shards), type=readers[0])
-    if len(job.shards) > 1 and len(job.id) > _job.WRITERS_ID_MAX:
+    if len(job.shards) > 1 and len(_job.named(job.id, getattr(job, "resume", None))) > \
+            _job.WRITERS_ID_MAX:
         raise WriteError("job.id", id=job.id, writers=_job.WRITERS_ID_WHY)
     clash = helper_clash(job, roots)
     if clash:
@@ -260,7 +268,12 @@ def plan(job, lane, roots):
     from_sha = _local_branch(real, job.from_branch)
     if from_sha is None:
         raise WriteError("write.from", repo=real, **{"from": job.from_branch})
-    starts, own = [], any(getattr(s, "from_ref", None) for s in job.shards)
+    res = getattr(job, "resume", None)
+    if res:     # al25 R6: a resumed job's base is the first job's `from_sha`
+        from_sha = resolve(real, res["base"])
+        if from_sha is None:
+            raise WriteError("write.from", repo=real, **{"from": res["base"]})
+    starts, own = [], bool(res) or any(getattr(s, "from_ref", None) for s in job.shards)
     for s in job.shards:            # al25 R5: a shard's own `from`, each resolved to a commit
         ref = getattr(s, "from_ref", None)
         sha = from_sha if ref is None else resolve(real, ref)

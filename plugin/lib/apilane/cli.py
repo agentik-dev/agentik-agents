@@ -297,8 +297,82 @@ def fanout(rest, roots, lane, parts, stdin, stdout, err, child=None, t=None):
     args = [a for a in rest if a not in VERB_FLAGS and a != DETACH]
     if not args:
         raise Usage()
+    if args[0] == "resume":
+        return fanout_resume(args[1:], roots, lane, parts, stdin, stdout, err, child, dry, yes,
+                             as_json, detach)
     job = parts.parse(args, stdin=stdin)
+    return _run_job(job, roots, lane, parts, stdin, stdout, err, child, dry, yes, as_json, detach)
+
+
+RESUME_VALUED = ("--budget-usd", "--only", "--prompt-file")
+
+
+def fanout_resume(args, roots, lane, parts, stdin, stdout, err, child, dry, yes, as_json, detach):
+    """al25 R4: `fanout resume <id> [--budget-usd N] [--only LABEL] [--prompt-file FILE]`, a new
+    job built from the old one's file and records, run as any job is."""
+    from apilane import job as _jobs, messages, resume as _resume
+    word, got = None, {}
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in RESUME_VALUED:
+            if i + 1 >= len(args) or a in got:
+                raise Usage()
+            got[a], i = args[i + 1], i + 2
+            continue
+        if a.startswith("-") or word is not None:
+            raise Usage()
+        word, i = a, i + 1
+    if word is None or ("--prompt-file" in got) != ("--only" in got):
+        raise Usage()
+    budget = None
+    if "--budget-usd" in got:
+        budget = _jobs._value("--budget-usd", got["--budget-usd"], float)
+        if budget <= 0:
+            raise _jobs.JobError("job.shape", field="budget_usd", why="range")
+    prompt = None
+    if "--prompt-file" in got:
+        try:
+            with open(got["--prompt-file"], encoding="utf-8") as fh:
+                prompt = fh.read()
+        except (OSError, ValueError):
+            raise _jobs.JobError("job.shape", field="--prompt-file", why="read")
+        if not prompt.strip():
+            raise _jobs.JobError("job.shape", field="--prompt-file", why="empty")
+    try:
+        new, info = _resume.plan(roots, word, alive=parts.alive, budget_usd=budget,
+                                 only=got.get("--only"), prompt=prompt)
+    except _resume.ResumeError as e:
+        if e.code != "resume.done":
+            raise
+        if as_json:
+            fanout_error(stdout, e.code, e.fields)
+        err(messages.say(e.code, **e.fields))
+        return 0
+    job = _jobs.from_obj(new)
+    return _run_job(job, roots, lane, parts, stdin, stdout, err, child, dry, yes, as_json, detach,
+                    resumed=info)
+
+
+def _resume_lines(info):
+    lines = ["resume: from job %s (first %s), base %s, budget $%.2f (spent $%.2f before)" % (
+        info["from"], info["first"], (info["base"] or "")[:12], info["budget_usd"],
+        info["spent_usd"])]
+    if info["kept"]:
+        lines.append("  kept: " + ", ".join("%s (%s)" % (k["label"], k["branch"])
+                                            for k in info["kept"]))
+    for n in info["notes"]:
+        lines.append("  %s: %s" % (n["label"], n["note"])
+                     + (", the cut turn had touched %s" % ", ".join(n["cut"]) if n["cut"] else ""))
+    return lines
+
+
+def _run_job(job, roots, lane, parts, stdin, stdout, err, child, dry, yes, as_json, detach,
+             resumed=None):
+    from apilane import messages, report, runs  # noqa: F401 -- as `fanout` imported them
     plan = parts.plan(job, lane=lane, roots=roots)
+    if resumed is not None:
+        plan = dict(plan, resume=resumed)
     from apilane import fanout as _fanout
     # al21b review 1 N4, N5: the probe record's verdict on the check pass, read and never run, is
     # judged here, so the dry run and a detached job's parent refuse as the run would; where the
@@ -326,8 +400,12 @@ def fanout(rest, roots, lane, parts, stdin, stdout, err, child=None, t=None):
             stdout.write(json.dumps({"schema": "agentik.fanout/1", "plan": plan}) + "\n")
     elif dry or not yes:
         stdout.write(messages.plan(plan, lane) + "\n")
+        for line in _resume_lines(resumed) if resumed else ():
+            stdout.write(line + "\n")
     else:                       # running: stdout is one line a shard, the plan is progress
         err(messages.plan(plan, lane))
+        for line in _resume_lines(resumed) if resumed else ():
+            err(line)
     if ends is not None:
         if as_json or (yes and not dry):
             err(ends)
@@ -351,6 +429,9 @@ def fanout(rest, roots, lane, parts, stdin, stdout, err, child=None, t=None):
         if stdin.readline().strip().lower() not in ("y", "yes"):
             err(messages.say("no.answer"))
             return 1
+    if resumed is not None:     # al25 R7: the old job's record names this one before it runs
+        from apilane import resume as _resume
+        _resume.mark(roots, resumed["from"], job.id)
     if detach:
         return detach_run(job, roots, stdout, err, as_json, child, parts.started,
                           notes=_fanout.notices(plan))
@@ -366,6 +447,12 @@ def fanout(rest, roots, lane, parts, stdin, stdout, err, child=None, t=None):
     finally:
         if made is not None:
             runs.drop(roots, job.id, made)
+
+
+def _resumed(job):
+    """A resumed job's records name the job it came from and the first job (al25 R7)."""
+    res = getattr(job, "resume", None)
+    return {"resumed_from": res["from"], "first": res["first"]} if res else {}
 
 
 def _raised_usd(job):
@@ -397,6 +484,7 @@ def _foreground(job, roots, lane, parts, stdout, err, as_json):
                 "pid_started": parts.started(pid), "session": session if session else "none",
                 "tag": getattr(job, "tag", None), "budget_usd": _raised_usd(job), "at": _stamp(),
                 "cwd": runs.cwd_for(repo, dirs), "writing": _write.writing(job),
+                **_resumed(job),
                 **({"warn": fields["warn"]} if fields.get("warn") else {})})
             for w in fields.get("late") or []:     # review 1 F3: the day's warning at the reserve
                 err(messages.say(w["code"], **{k: v for k, v in w.items() if k != "code"}))
@@ -435,7 +523,8 @@ def _foreground(job, roots, lane, parts, stdout, err, as_json):
         # the done line's note rides in the record too, so a detached run's `wait` says it (ab1 R2)
         note = {"exclude": held["exclude"]} if held.get("exclude") else {}
         runs.write(roots, result.id, "fanout.json", dict(obj, tag=getattr(job, "tag", None),
-                                                          ended=_stamp(), **note))
+                                                          ended=_stamp(), **note,
+                                                          **_resumed(job)))
     except runs.RunError:
         pass
     finally:

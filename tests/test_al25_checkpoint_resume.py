@@ -23,6 +23,7 @@ from apilane import cli as CLI  # noqa: E402
 from apilane import fanout as F  # noqa: E402
 from apilane import job as J  # noqa: E402
 from apilane import runs as RUNS  # noqa: E402
+from apilane import resume as RES  # noqa: E402
 from apilane import write as W  # noqa: E402
 
 sh, put, obj = al21b.sh, al21b.put, al21b.obj
@@ -199,6 +200,222 @@ class CheckpointTest(World):
         self.assertEqual(self.writes_of(res)[0]["commit"], "ok")
         self.assertEqual(self.git("log", "--format=%B", "main..c1").strip(),
                          "c1: s1\n\napi lane implement, run c1-01, state ok")
+
+
+# -- rulings 4, 7, 9: `fanout resume` -----------------------------------------------------------
+
+def dead(*_a):
+    return False
+
+
+class Resume(World):
+    """Job c1 of two helpers and a check of one round: s1 writes what the check needs and is
+    verified, s2 does not and fails; its start.json names a process gone, so it reads lost."""
+
+    def first(self, ended=False, **kw):
+        job = J.from_obj(obj({"commands": [sh("test -f fixed.txt")], "rounds": 1}, shards=2,
+                             repo=self.repo, **kw))
+        RUNS.make(self.roots, job.id)
+        RUNS.write(self.roots, job.id, "start.json", {"schema": RUNS.START_SCHEMA, "id": job.id,
+                                                      "pid": 1, "pid_started": "x",
+                                                      "budget_usd": 3.0})
+        self.res = self.fan(job, writes=lambda t, n, k: put(t, "fixed.txt" if n == 1 else
+                                                            "b.txt"))
+        if ended:
+            RUNS.write(self.roots, job.id, "fanout.json", {"id": job.id, "rc": 1})
+        return job
+
+    def lost(self, fid, job=None):
+        """A folder whose start.json names a process gone, with `job` as its job.json."""
+        RUNS.make(self.roots, fid)
+        RUNS.write(self.roots, fid, "start.json", {"id": fid, "pid": 1, "pid_started": "x"})
+        if job is not None:
+            RUNS.write(self.roots, fid, "job.json", job)
+
+    def plan(self, fid="c1", **kw):
+        return RES.plan(self.roots, fid, alive=kw.pop("alive", dead), **kw)
+
+    def cut(self, run="c1-02", grant=1.0):
+        path = os.path.join(self.roots.state, "runs", run, "run.json")
+        rec = self.run_json(run)
+        rec.update(state="running", grant_usd=grant)
+        rec.pop("cost_usd", None)
+        al21b.RUN._write_json(path, rec)
+
+
+class ResumeTest(Resume):
+    def test_a_job_killed_between_rounds_resumes_from_its_checkpoint(self):
+        self.first()
+        tip = self.sha("c1-02")
+        new, info = self.plan()
+        self.assertEqual(new["id"], "c1-r2")
+        self.assertEqual([s["label"] for s in new["shards"]], ["s2"])
+        s = new["shards"][0]
+        self.assertEqual((s["from"], s["type"]), (tip, "implement"))
+        self.assertTrue(s["prompt"].startswith("do it\n\n---\nThe lane resumes"), s["prompt"])
+        self.assertIn("b.txt", s["prompt"])
+        self.assertIn("The last check failed", s["prompt"])
+        self.assertIn(json.dumps(sh("test -f fixed.txt")), s["prompt"])
+        self.assertEqual(new["budget_usd"], 2.98)
+        self.assertEqual([k["label"] for k in info["kept"]], ["s1"])
+        self.assertEqual(new["resume"], {"from": "c1", "first": "c1", "base": self.sha("main"),
+                                         "kept": ["c1-01"]})
+        self.assertEqual(new["check"]["commands"], [sh("test -f fixed.txt")])
+        job = J.from_obj(new)
+        self.assertEqual(J.to_obj(job), new)
+
+    def test_the_resumed_job_runs_from_the_old_branch_against_the_first_base(self):
+        self.first()
+        tip, base = self.sha("c1-02"), self.sha("main")
+        new, _i = self.plan()
+        res = self.fan(J.from_obj(new), writes=lambda t, n, k: put(t, "fixed.txt"))
+        w = self.writes_of(res)[0]
+        self.assertEqual((w["branch"], w["from_sha"], w["base_sha"]), ("c1-r2", tip, base))
+        self.assertEqual(w["verify"]["proof"], "verified", w)
+        self.assertEqual(self.sha("c1-r2~1"), tip)
+
+    def test_a_job_killed_in_a_turn_names_the_cut_paths_and_commits_nothing_there(self):
+        self.first()
+        self.cut()
+        old = self.trees[2]
+        put(old, "cut.txt")
+        tip = self.sha("c1-02")
+        new, info = self.plan()
+        self.assertEqual(info["notes"][0]["cut"], ["cut.txt"])
+        self.assertIn("cut.txt", new["shards"][0]["prompt"])
+        self.assertEqual(new["budget_usd"], round(3.0 - 0.01 - 1.0, 6))     # the cut turn's grant
+        self.assertEqual(self.sha("c1-02"), tip)
+        self.assertIn("cut.txt", self.git("-C", old, "status", "--porcelain"))
+
+    def test_a_verified_helper_is_kept_and_every_helper_kept_is_done(self):
+        self.first()
+        for run in ("c1-01", "c1-02"):
+            rec = self.run_json(run)
+            rec["verify"] = dict(rec["verify"], proof="verified")
+            al21b.RUN._write_json(os.path.join(self.roots.state, "runs", run, "run.json"), rec)
+        with self.assertRaises(RES.ResumeError) as e:
+            self.plan()
+        self.assertEqual(e.exception.code, "resume.done")
+
+    def test_a_running_job_and_one_whose_resume_runs_are_live(self):
+        self.first()
+        with self.assertRaises(RES.ResumeError) as e:
+            self.plan(alive=lambda *a: True)
+        self.assertEqual(e.exception.code, "resume.live")
+        RUNS.make(self.roots, "c1-r2")
+        RUNS.write(self.roots, "c1-r2", "start.json", {"id": "c1-r2", "pid": 2,
+                                                       "pid_started": "y"})
+        RES.mark(self.roots, "c1", "c1-r2")
+        self.assertEqual(RUNS.read(self.roots, "c1")["start"]["resumed_as"], "c1-r2")
+        with self.assertRaises(RES.ResumeError) as e:
+            self.plan(alive=lambda pid, st: pid == 2)
+        self.assertEqual(e.exception.fields["running"], "c1-r2")
+        self.assertEqual(self.plan()[0]["id"], "c1-r3")     # ended, and -r2 is held
+
+    def test_an_ended_job_keeps_its_end_when_marked(self):
+        self.first(ended=True)
+        RES.mark(self.roots, "c1", "c1-r2")
+        run = RUNS.read(self.roots, "c1")
+        self.assertEqual((run["end"]["resumed_as"], RUNS.state(run, dead)), ("c1-r2", "ended"))
+
+    def test_a_resume_of_a_resume_names_from_the_first_id(self):
+        self.first()
+        new, _i = self.plan()
+        self.lost(new["id"], new)
+        self.assertEqual(self.plan(new["id"])[0]["id"], "c1-r3")
+        self.assertEqual(self.plan(new["id"])[0]["resume"]["first"], "c1")
+
+    def test_a_deleted_branch_starts_from_the_base(self):
+        self.first()
+        self.git("worktree", "remove", "--force", self.trees[2])
+        self.git("branch", "-D", "c1-02")
+        new, info = self.plan()
+        self.assertNotIn("from", new["shards"][0])
+        self.assertIn("is gone", info["notes"][0]["note"])
+        self.assertIn("starts at the job's base", new["shards"][0]["prompt"])
+
+    def test_a_merged_branch_starts_from_the_base(self):
+        self.first()
+        self.git("merge", "-q", "--no-edit", "c1-02")
+        new, info = self.plan()
+        self.assertNotIn("from", new["shards"][0])
+        self.assertIn("is merged", info["notes"][0]["note"])
+
+    def test_only_with_a_prompt_file_is_that_helper_alone(self):
+        self.first()
+        new, _i = self.plan(only="s1", prompt="the next step")
+        self.assertEqual([s["label"] for s in new["shards"]], ["s1"])
+        self.assertTrue(new["shards"][0]["prompt"].startswith("the next step\n\n---\n"))
+        self.assertEqual(new["shards"][0]["from"], self.sha("c1-01"))
+
+    def test_a_budget_replaces_the_default(self):
+        self.first()
+        self.assertEqual(self.plan(budget_usd=1.5)[0]["budget_usd"], 1.5)
+
+    def test_an_id_with_no_job_file_reads_run_path(self):
+        self.lost("c9")
+        with self.assertRaises(RUNS.RunError) as e:
+            self.plan("c9")
+        self.assertEqual(e.exception.code, "run.path")
+
+
+class JsonTest(Resume):
+    def main(self, *argv, alive=False):
+        import types
+        out, err = io.StringIO(), io.StringIO()
+        parts = types.SimpleNamespace(alive=lambda pid, started: alive,
+                                      wall_backend=lambda: "test")
+        with mock.patch.object(CLI, "agents_cli", None), \
+                mock.patch("apilane.config.lane", lambda *a, **k: self.lane()):
+            rc = CLI.main(["fanout", "resume"] + list(argv), roots=self.roots, parts=parts,
+                          stdout=out, stderr=err)
+        return rc, out.getvalue().splitlines(), err.getvalue()
+
+    def test_done_live_and_usage_each_answer_one_object(self):
+        self.first()
+        for run in ("c1-01", "c1-02"):
+            rec = self.run_json(run)
+            rec["verify"] = dict(rec["verify"], proof="verified")
+            al21b.RUN._write_json(os.path.join(self.roots.state, "runs", run, "run.json"), rec)
+        rc, lines, _e = self.main("c1", "--json")
+        self.assertEqual((rc, len(lines), json.loads(lines[0])["code"]), (0, 1, "resume.done"))
+        self.assertEqual(json.loads(lines[0])["schema"], CLI.ERROR_SCHEMA)
+        rc, lines, _e = self.main("c1", "--json", alive=True)
+        self.assertEqual((rc, len(lines), json.loads(lines[0])["code"]), (2, 1, "resume.live"))
+        rc, lines, _e = self.main("c1", "--only", "s1", "--json")
+        self.assertEqual((rc, json.loads(lines[0])["code"]), (2, "lane.usage"))
+
+
+class IdTest(Resume):
+    def test_an_id_past_55_characters_is_not_resumed(self):
+        jid = "j" * 56
+        self.lost(jid, dict(obj(None, repo=self.repo), id=jid))
+        with self.assertRaises(RES.ResumeError) as e:
+            self.plan(jid)
+        self.assertEqual(e.exception.code, "job.id")
+
+    def test_an_id_ending_rN_of_another_job_is_refused_but_its_own_resume(self):
+        self.first()
+        mine = J.from_obj(obj(None, repo=self.repo, id="c1-r2"))
+        self.assertIn("resume of job c1", W.helper_clash(mine, self.roots))
+        res = {"from": "c1", "first": "c1", "base": self.sha("main"), "kept": []}
+        self.assertIsNone(W.helper_clash(J.from_obj(obj(None, repo=self.repo, id="c1-r2",
+                                                        resume=res)), self.roots))
+
+    def test_a_resumed_job_of_several_writers_may_take_the_suffix_past_55(self):
+        first = "k" * 55
+        res = {"from": first, "first": first, "base": "0" * 40, "kept": []}
+        job = J.from_obj(obj(None, shards=2, repo=self.repo, id=first + "-r2", resume=res))
+        self.assertEqual(job.resume["first"], first)
+        with self.assertRaises(J.JobError):
+            J.from_obj(obj(None, shards=2, repo=self.repo, id="x" * 56))
+
+    def test_a_resume_base_that_is_no_commit_is_write_from(self):
+        res = {"from": "c0", "first": "c0", "base": "0" * 40, "kept": []}
+        with self.assertRaises(W.WriteError) as e:
+            W.plan(J.from_obj(obj(None, repo=self.repo, id="c0-r2", resume=res)), self.lane(),
+                   self.roots)
+        self.assertEqual(e.exception.code, "write.from")
 
 
 if __name__ == "__main__":

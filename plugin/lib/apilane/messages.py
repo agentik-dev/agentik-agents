@@ -72,6 +72,10 @@ TEXTS = {
                     "id." % DOOR,
     "write.repo": "%s: {repo} is not a repo the writing type may write ({why}); api.write_repos "
                   "lists each by its top. Nothing ran." % DOOR,
+    "resume.live": "%s fanout resume: job {id} has not ended ({running} runs). Nothing ran; "
+                   "resume it once {running} has ended." % DOOR,
+    "resume.done": "%s fanout resume: every helper of job {id} is kept ({kept}). Nothing to "
+                   "resume." % DOOR,
     "write.from": "%s: {from} is not a local branch of {repo}. Nothing ran; name one in the "
                   "job's from." % DOOR,
     "write.short": "%s: --profile {profile} writes, and the short form starts no writing job. "
