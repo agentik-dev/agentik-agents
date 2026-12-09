@@ -418,6 +418,62 @@ def proof_text(w):
     return out
 
 
+def overlap_lines(obj):
+    """One line a flagged file of a job's `overlap` (al23 R2), read from the record alone."""
+    o = obj.get("overlap") if isinstance(obj, dict) else None
+    if not isinstance(o, dict):
+        return []
+    out = []
+    for f in o.get("files") or []:
+        if not isinstance(f, dict) or not f.get("flagged"):
+            continue
+        how = []
+        if f.get("whole"):
+            how.append("changed whole by " + ", ".join(map(str, f["whole"])))
+        elif f.get("meet"):
+            how.append("ranges meet")
+        if f.get("headings"):
+            how.append("shared: " + "; ".join(map(control_text, map(str, f["headings"]))))
+        out.append("overlap: %s: %s; %s" % (control_text(str(f.get("path"))),
+                                            ", ".join(map(str, f.get("helpers") or [])),
+                                            "; ".join(how)))
+    if o.get("error"):
+        out.append("overlap: not read (%s)" % o["error"])
+    return out
+
+
+def trial_lines(obj):
+    """A job's `trial` (al23 R6), read from the record alone: its branch and what it merged and
+    proved, or why it was skipped; each conflict; the two lines that remove what it left."""
+    t = obj.get("trial") if isinstance(obj, dict) else None
+    if not isinstance(t, dict):
+        return []
+    import os
+    import shlex
+    merged, conflicts = t.get("merged") or [], t.get("conflicts") or []
+    if t.get("skipped"):
+        why = "skipped (%s)" % control_text(str(t["skipped"]))
+        detail = t.get("keys") or t.get("taken") or t.get("error")
+        if detail:
+            why += ": " + (", ".join(detail) if isinstance(detail, list) else str(detail))
+        out = ["trial: %s" % why]
+    else:
+        proof = proof_text(t).replace("edited, not verified", "not verified")
+        out = ["trial: branch %s at %s, merged %d of %d; %s" % (
+            t.get("branch"), (t.get("head") or "")[:7], len(merged),
+            len(merged) + len(conflicts), proof)]
+    for c in conflicts:
+        out.append("trial conflict: %s: %s" % (c.get("branch"), ", ".join(c.get("paths") or [])
+                                               or c.get("error") or "no path"))
+    if t.get("head") and t.get("worktree"):     # made: the lane removes nothing it made
+        repo = os.path.dirname(os.path.dirname(os.path.dirname(t["worktree"])))
+        out.append("trial left: git -C %s worktree remove --force %s" % (
+            shlex.quote(repo), shlex.quote(t["worktree"])))
+        out.append("trial left: git -C %s branch -D %s" % (shlex.quote(repo),
+                                                           shlex.quote(str(t.get("branch")))))
+    return out
+
+
 def write_text(w):
     """The lane's commit as the shard's line says it."""
     c, paths = w.get("commit"), w.get("paths") or []

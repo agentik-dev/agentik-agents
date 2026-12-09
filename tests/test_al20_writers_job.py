@@ -133,7 +133,9 @@ def but_al21b(obj):
     check, so the pin's record and this checkout's compare; a JSON line is read and written
     again as `json.dumps` wrote it."""
     if isinstance(obj, dict):
-        return {k: but_al21b(v) for k, v in obj.items() if k != "verify"}
+        # al23 R9: and the record's `overlap` and `trial`, null for one writer
+        return {k: but_al21b(v) for k, v in obj.items() if k != "verify"
+                and not (k in ("overlap", "trial") and v is None)}
     if isinstance(obj, list):
         return [but_al21b(v) for v in obj]
     if isinstance(obj, str):
@@ -237,7 +239,8 @@ class ThreeWritersTest(Writers):
                              "%s: s%d\n\napi lane %s, run %s, state ok"
                              % (name, n, ("implement", "mend", "implement")[n - 1], name))
             self.assertEqual(self.git("rev-parse", name + "~1"), w["from_sha"])
-        self.assertEqual(self.branches(), ["main", "w1-01", "w1-02", "w1-03"])
+        # al23 R3: and the trial's branch, which the lane leaves
+        self.assertEqual(self.branches(), ["main", "w1-01", "w1-02", "w1-03", "w1-trial"])
         lines = [M.shard(s, w) for s, w in zip(res.shards, ws)]
         self.assertEqual(len(lines), 3)
         for n, line in enumerate(lines, 1):
@@ -703,12 +706,14 @@ class CliSeveralWritersTest(Writers):
         with open(os.path.join(self.roots.state, "fanouts", "w1", "start.json")) as fh:
             self.assertEqual(json.load(fh)["cwd"], self.repo)
         self.assertEqual([b for b in self.branches() if b.startswith("w1")],
-                         ["w1-0%d" % i for i in range(1, n + 1)])
+                         ["w1-0%d" % i for i in range(1, n + 1)] + ["w1-trial"])    # al23 R3
 
     def test_plain(self):
         rc, out, err = cli_run(self, 2, "--yes", kinds=("implement", "mend"))
         self.assertEqual(rc, 0, err)
-        self.assertEqual(len(out.splitlines()), 2, out)
+        # al23 R6: the trial's line and the two that remove what it left
+        self.assertEqual(len(out.splitlines()), 5, out)
+        self.assertRegex(out.splitlines()[2], r"^trial: branch w1-trial at [0-9a-f]{7}, merged 2 of 2")
         for i in (1, 2):
             self.assertRegex(out, self.LINE % (i, i))
         self.assertEqual(self.parts.probed, ["implement", "mend"])
