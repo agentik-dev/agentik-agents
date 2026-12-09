@@ -94,6 +94,21 @@ class YesTest(World):
         self.assertIn("--yes", obj["fix"])
         self.assertIn("agentik agents fanout resume c1 --dry-run --json", obj["fix"])
 
+    def test_the_fix_keeps_detach_and_names_a_job_on_stdin_job(self):
+        """Review 1 note 7: the plan named is the one the caller's run would meet."""
+        path = self.file(READER)
+        for argv, stdin, seen in (
+                ((path, "--detach", "--json"), None, "plan %s --detach --json" % path),
+                (("-", "--json"), io.StringIO(json.dumps(READER)), "plan JOB --json"),
+                (("-", "--detach", "--json"), io.StringIO(json.dumps(READER)),
+                 "plan JOB --detach --json")):
+            rc, out, err = self.fan(*argv, stdin=stdin)
+            obj = json.loads(out)
+            self.assertEqual((rc, obj["code"]), (2, "yes.need"), argv)
+            self.assertIn("agentik agents fanout %s" % seen, obj["fix"])
+            self.assertIn("agentik agents fanout %s" % seen, obj["text"])
+            self.assertEqual(err, obj["text"] + "\n")
+
     def test_the_callers_words_are_named_only_up_to_200_bytes(self):
         for size, named in ((10, True), (300, False)):
             words = ["--budget-usd", "1", "--add-dir", self.home, "p" * size]
