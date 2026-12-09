@@ -1,6 +1,6 @@
 ---
 name: scribe
-description: Writes a repo's records and does a sitting's paperwork (a stamp's commit, a landing's ticks, the sitting's commit) in place of the coordinator. Changes no code; never pushes.
+description: Writes a repo's records and a sitting's paperwork (stamp commit, landing ticks, sitting commit) for the coordinator; changes no code, never pushes.
 tools: Read, Grep, Glob, Bash, Write, Edit
 model: sonnet
 experimental:

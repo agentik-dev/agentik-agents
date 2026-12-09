@@ -1,6 +1,6 @@
 ---
 name: local-explore
-description: Read-only search: where X is handled, which file holds Y, call sites. Every agents:local-* type runs free but slowly on the local model, only in a session started by `agentik agents local` (/agents:status shows which); never for judgment or design.
+description: Read-only search: where X is handled, which file holds Y, call sites. All agents:local-* types run free and slow on the local model, only in a session `agentik agents local` started (/agents:status shows which); never judgment or design.
 tools: Read, Glob, Grep
 model: local/default
 effort: low

@@ -1,6 +1,6 @@
 ---
 name: local-implement
-description: A mechanical edit in a worktree whose task names the files and the test that proves it; the caller verifies.
+description: A mechanical edit in a worktree; the task names the files and the proving test, the caller verifies.
 tools: Read, Edit, Write, Bash, Glob, Grep
 model: local/default
 effort: medium

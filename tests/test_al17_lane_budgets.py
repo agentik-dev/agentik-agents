@@ -397,6 +397,9 @@ class DocsTest(unittest.TestCase):
                       "and the month.", on)
         self.assertNotIn("$", on)                      # it names where the figures are, no figure
         self.assertTrue(on.startswith("api lane: on. Fan read-only work out"))
+        # al26 R4: it names the skill and `fanout plan` in place of growing
+        self.assertIn("the skill agents:api-lane", on)
+        self.assertIn('"agentik agents fanout plan JOB"', on)
 
     def test_the_help_carries_the_figures(self):
         h = M.say("fanout.help")
