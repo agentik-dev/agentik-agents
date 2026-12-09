@@ -253,7 +253,8 @@ class SkipTest(Several):
         f = self.file_of(obj, "n.txt")
         self.assertEqual((f["meet"], f["whole"], f["flagged"]), (False, [], False), f)
         self.assertEqual(self.marked(), [])
-        self.assertEqual(obj["trial"]["merged"], ["c1-01"], obj["trial"])
+        # the same attributes file added by both merges clean, and the merge ran no command
+        self.assertEqual(obj["trial"]["merged"], ["c1-01", "c1-02"], obj["trial"])
 
     def test_a_taken_trial_path_skips_the_trial(self):
         os.makedirs(os.path.join(self.repo, ".claude", "worktrees", "c1-trial"))

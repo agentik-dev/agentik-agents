@@ -74,9 +74,18 @@ def bound(job, lane=None):
     of a job with no check is `timeout_sec`; with one (al21b R9, the refuter's B3) it is
     `rounds * (timeout_sec + commands * wall_sec * (1 + waits))` and one more check run, the
     run on a tree a passing check changed, where `waits` is the checks of the helpers running
-    beside it that `check.jobs` makes it wait for."""
+    beside it that `check.jobs` makes it wait for; and the trial's check (al23 R7)."""
     rounds = int(math.ceil(len(job.shards) / float(job.jobs)))
-    return rounds, rounds * helper_sec(job, lane)
+    return rounds, rounds * helper_sec(job, lane) + trial_sec(job, lane)
+
+
+def trial_sec(job, lane=None):
+    """The trial merge's check (al23 R7, R B3): `commands * wall_sec` of the job-level check of a
+    job of several shards, else 0."""
+    c = getattr(job, "check", None) or {}
+    if len(job.shards) < 2 or not c.get("commands"):
+        return 0
+    return len(c["commands"]) * check_caps(job, lane)[1]
 
 
 def check_caps(job, lane=None):
