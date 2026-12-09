@@ -62,6 +62,7 @@ JOB_SCHEMA = "agentik.fanout.job/1"
 PHASES = ("a1", "a2", "a3", "a4", "b")
 WIDE = ("c", "kb", "kc", "d", "e")                       # this row's phase records; each in the report only where it ran
 RECORDS = PHASES + WIDE
+OPUS_RECORDS = ("c", "kb", "kc", "d")    # the phases that may run an Opus type, under --opus-usd
 LV1 = PHASES                        # lv1's phases: a run with no --only runs these
 ONLY = LV1 + ("slices", "check", "opus", "ops", "all")                  # the words of --only; `all` is every phase the run may take
 RECORDS_OF = {"slices": ("c",), "check": ("kb", "kc"), "opus": ("d",), "ops": ("e",)}                 # an --only word and the phase records it runs
@@ -1092,6 +1093,29 @@ class Run:
                     self.inflight[str(p.get("id"))] = num(p.get("worst_usd")) or 0.0
         LIVE["stop"] = get(pre, "verbs", "stop") == "yes"
         self.detach = get(pre, "verbs", "wait") == "yes"
+        self.opus = None                # --opus-usd: the cap of every Opus job of the run
+
+    def opus_spent(self):
+        """What the run's Opus jobs hold: the booked spend of phase d and of c, kb and kc where they
+        ran on implement, and their jobs in flight at their most (review 1 B3)."""
+        total = 0.0
+        for name in OPUS_RECORDS:
+            rec = load_record(os.path.join(self.out, "phase-%s.json" % name), PHASE_SCHEMA) or {}
+            if name == "d" or rec.get("type") == "implement":
+                total += sum(num(j.get("booked_usd")) or 0.0 for j in rec.get("jobs") or [] if isinstance(j, dict))
+                total += sum(num(q.get("worst_usd")) or 0.0 for q in (rec.get("pending") or {}).values()
+                             if isinstance(q, dict))
+        return total
+
+    def opus_check(self, ph, worst, left=()):
+        """lv1's ruling 4 under --opus-usd: no Opus job starts that could carry opus_spent past it. A
+        phase it stops is recorded as stopped by its cap (review 1 note 5)."""
+        if self.opus is not None and self.opus_spent() + worst <= self.opus + 1e-9:
+            return
+        ph.rec.update(capped=self.opus, left=list(left),
+                      stopped="stopped by its cap: the next job could pass --opus-usd %s" % usd(self.opus))
+        ph.save()
+        raise CapStop(ph.rec.get("phase"))
 
     def raw(self, name, obj):
         path = os.path.join(self.out, "raw", name)
@@ -1640,10 +1664,17 @@ def run_writing(run, key, repeat, name="b", check=False):
         ph.save()
         return
     tasks = TASKS
+    if writer != "mend" and name != "b":       # Opus: only under --opus-usd, its jobs held under it (review 1 B3)
+        if run.opus is None:
+            ph.rec.update(whole=True, note="n/a: the lane has no mend type")
+            ph.save()
+            return
+        ph.rec["note"] = "ran on implement (Opus), under --opus-usd: the lane has no mend type; b1 to b4 once each"
     if writer != "mend":
         tasks = [t for t in TASKS if t[0] in IMPLEMENT_TASKS]
         repeat = 1
-        ph.rec["note"] = "the lane has no mend type: implement, on Opus, ran b1 to b4 once each"
+        if name == "b":
+            ph.rec["note"] = "the lane has no mend type: implement, on Opus, ran b1 to b4 once each"
     if check:
         repeat = 1
     repo = make_repo(run.home)
@@ -1698,6 +1729,8 @@ def run_writing(run, key, repeat, name="b", check=False):
                 path, worst, plan = got
                 try:
                     run.check(worst)
+                    if writer != "mend" and name != "b":
+                        run.opus_check(ph, worst, queue)
                 except BudgetStop:
                     if not flight:
                         raise
@@ -1744,6 +1777,9 @@ def run_writing(run, key, repeat, name="b", check=False):
         raise
     ph.rec["left"] = refused
     ph.rec["whole"] = not refused
+    if ph.rec["whole"]:
+        ph.rec.pop("capped", None)
+        ph.rec.pop("stopped", None)
     ph.save()
 
 
@@ -1858,6 +1894,12 @@ def run_slices(run, key, rounds, name="c", check=None):
         ph.rec.update(whole=True, note="the lane has no writing type: phase %s did not run" % name)
         ph.save()
         return
+    if writer != "mend":        # Opus: only under --opus-usd, its jobs held under it (review 1 B3)
+        if run.opus is None:
+            ph.rec.update(whole=True, note="n/a: the lane has no mend type")
+            ph.save()
+            return
+        ph.rec["note"] = "ran on implement (Opus), under --opus-usd: the lane has no mend type"
     several = pre.get("several_writers") == "yes"
     mode = "one job" if several else "four jobs" if run.detach else "four jobs, one at a time (no fanout wait)"
     ph.rec["mode"] = mode
@@ -1885,6 +1927,8 @@ def run_slices(run, key, rounds, name="c", check=None):
             entries.append((label, jid) + got)
         if any(l in refused for l in todo):
             continue
+        if writer != "mend":
+            run.opus_check(ph, sum(e[3] for e in entries), [l for l in todo if not ph.done(l)])
         t0 = time.monotonic()
         run.batch(ph, entries, counts)
         wall = time.monotonic() - t0 if entries else None
@@ -1915,6 +1959,9 @@ def run_slices(run, key, rounds, name="c", check=None):
         ph.save()
     ph.rec["left"] = refused
     ph.rec["whole"] = not refused
+    if ph.rec["whole"]:
+        ph.rec.pop("capped", None)
+        ph.rec.pop("stopped", None)
     ph.save()
 
 
@@ -1922,9 +1969,7 @@ def slices_lines(rec):
     """The report's lines of a phase c record."""
     if not rec:
         return ["- not run"]
-    L = []
-    if rec.get("note"):
-        L.append("- " + rec["note"])
+    L = ["- " + rec[k] for k in ("note", "stopped") if rec.get(k)]
     items = [i for i in rec.get("items") or [] if isinstance(i, dict)]
     if not items:
         return L or ["- no round ended"]
@@ -1987,12 +2032,10 @@ def run_opus(run, key, cap):
             if got is None:
                 refused.append(label)
                 continue
-            spent = sum(num(j.get("booked_usd")) or 0.0 for j in ph.rec["jobs"])
-            if spent + got[1] > cap + 1e-9:
+            if run.opus_spent() + got[1] > cap + 1e-9:
                 ph.rec["note"] = "stopped by its cap: the next job could pass %s" % usd(cap)
-                ph.rec["left"] = refused + [l for l, _ in queue if not any(i.get("label") == l for i in ph.rec["items"])]
-                ph.save()
-                raise CapStop()
+                run.opus_check(ph, got[1], refused + [l for l, _ in queue
+                                                      if not any(i.get("label") == l for i in ph.rec["items"])])
             run.batch(ph, [(label, jid) + got], {})
         obj = run.objs(ph, [label]).get(label)
         st = shard_states(obj).get(label, "no result") if obj else "lost"
@@ -2009,6 +2052,9 @@ def run_opus(run, key, cap):
         ph.save()
     ph.rec["left"] = refused
     ph.rec["whole"] = not refused
+    if ph.rec["whole"]:
+        ph.rec.pop("capped", None)
+        ph.rec.pop("stopped", None)
     ph.save()
 
 
@@ -2353,10 +2399,14 @@ def check_lines(recs):
     kb, kc, b = recs.get("kb"), recs.get("kc"), recs.get("b")
     if not kb and not kc:
         return ["- not run"]
-    notes = sorted({r.get("note") for r in (kb, kc) if r and r.get("note")})
+    notes = []
+    for r in (kb, kc):
+        for k in ("note", "stopped"):
+            if r and r.get(k) and "- " + r[k] not in notes:
+                notes.append("- " + r[k])
     if notes and not ((kb or {}).get("items") or (kc or {}).get("items")):
-        return ["- " + n for n in notes]
-    L = ["| task | verified by the lane | pass with the check | pass without (phase b) | check rounds median | "
+        return notes
+    L = notes + ([""] if notes else []) + ["| task | verified by the lane | pass with the check | pass without (phase b) | check rounds median | "
          "cost median with | cost median without |", "|---|---|---|---|---|---|---|"]
     for t in TASKS:
         it = [i for i in (kb or {}).get("items") or [] if i.get("task") == t[0]]
@@ -3046,10 +3096,23 @@ def main(argv, out=sys.stdout, err=sys.stderr):
                           "opus_usd": opts["opus"]}
         write_json(os.path.join(d, "preflight.json"), pre)
         run = Run(d, opts["home"], opts["budget"], pre)
+        run.opus = opus
         key = make_run_fixture(opts["home"], pre["run"]["id"])
-        rc = 0
+        rc, capped = 0, []
         try:
             for p in opts["phases"]:
+                rec_p = read_json(os.path.join(d, "phase-%s.json" % p)) or {}
+                if p in OPUS_RECORDS and num(rec_p.get("capped")) is not None and not rec_p.get("whole"):
+                    if opus is None or opus <= num(rec_p["capped"]) + 1e-9:
+                        err.write("lane-validate: phase %s was stopped by its cap of %s, so it is skipped; a higher "
+                                  "--opus-usd runs what is left\n" % (p, usd(num(rec_p["capped"]))))
+                        capped.append(p)
+                        continue
+                    for k in ("capped", "stopped"):
+                        rec_p.pop(k, None)
+                    if p == "d":
+                        rec_p["note"] = None
+                    write_json(os.path.join(d, "phase-%s.json" % p), rec_p)
                 if p == "b":
                     run_writing(run, key, int(pre["run"].get("repeat") or REPEAT))
                 elif p == "c":
@@ -3066,9 +3129,9 @@ def main(argv, out=sys.stdout, err=sys.stderr):
                     run_slices(run, key, 1, name="kc", check={"commands": [["python3", "-m", "unittest"] + list(VISIBLE)]})
                 else:
                     run_reading(run, p, key)
-        except CapStop:
-            err.write("lane-validate: the Opus cap stopped phase d: its next job could pass --opus-usd %s; the "
-                      "phases after it did not run\n" % usd(opus))
+        except CapStop as e:
+            err.write("lane-validate: the Opus cap stopped phase %s: its next job could pass --opus-usd %s; the "
+                      "phases after it did not run\n" % (e.args[0] if e.args else "d", usd(opus)))
             rc = 4
         except BudgetStop:
             # the phases the budget left, apart from those the lane refused (review 2 note 6)
@@ -3082,7 +3145,9 @@ def main(argv, out=sys.stdout, err=sys.stderr):
             rc = 4
         if rc == 0:
             left = [p for p in opts["phases"]
-                    if not (read_json(os.path.join(d, "phase-%s.json" % p)) or {}).get("whole")]
+                    if not (read_json(os.path.join(d, "phase-%s.json" % p)) or {}).get("whole") and p not in capped]
+            if capped and not left:
+                rc = 4
             if left:
                 said_now = refused_lines({p: read_json(os.path.join(d, "phase-%s.json" % p)) for p in left}, left)
                 err.write("lane-validate: the lane refused a job, so nothing of it was booked; the report's "

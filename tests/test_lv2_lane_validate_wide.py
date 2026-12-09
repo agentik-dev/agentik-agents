@@ -288,6 +288,14 @@ class OpusTest(Bench):
         self.assertEqual([i["label"] for i in d["items"]], ["b3-r1", "b3-r2"])
         sec = out.split("## Opus sample (phase d)")[1].split("\n## ")[0]
         self.assertIn("stopped by its cap", sec)
+        rc, out, err = self.run_lv("--only", "opus")                         # note 5: the same cap skips it
+        self.assertEqual(rc, 4, err)
+        self.assertIn("phase d was stopped by its cap", err)
+        self.assertEqual(len(self.starts()), 2)
+        rc, out, err = self.run_lv("--only", "opus", "--opus-usd", "100")    # a higher cap runs what is left
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(self.starts()), 6)
+        self.assertTrue(self.phase("d")["whole"])
 
     def test_whole_sample(self):
         rc, out, err = self.run_lv("--budget-usd", "50", "--only", "b", "--only", "opus", "--opus-usd", "60",
@@ -337,6 +345,57 @@ class ReviewScoreTest(unittest.TestCase):
         self.assertEqual((s["found"], s["missed"], s["other"], s["pass"]), (5, 0, 0, True))
         s = LV.score_review("\n".join("tally.py:%d: x" % n for n in LV.REVIEW_LINES + [1, 2, 4]))
         self.assertEqual((s["found"], s["other"], s["pass"]), (5, 2, True))     # 1 and 2 near no defect; 4 is near 7
+
+
+class NoMendTest(Bench):
+    """Review 1 B3: on a lane with no `mend`, phases c, kb and kc start nothing without `--opus-usd`;
+    with it they run on `implement`, every job held under N with phase d's."""
+    NO_MEND = dict(CHECKED, types=["explore", "review", "implement"])
+
+    def types_sent(self):
+        return sorted({s["type"] for f in os.listdir(os.path.join(self.out, "raw")) if f.endswith(".job.json")
+                       for s in json.load(open(os.path.join(self.out, "raw", f)))["shards"]})
+
+    def test_na_without_opus_usd(self):
+        self.scenario(self.NO_MEND)
+        rc, out, err = self.run_lv("--budget-usd", "50", "--only", "slices", "--only", "check", "--repeat", "1")
+        self.assertEqual(rc, 0, err + out[-600:])
+        self.assertEqual(self.starts(), [])
+        for p in ("c", "kb", "kc"):
+            self.assertEqual((self.phase(p)["whole"], self.phase(p)["note"]), (True, "n/a: the lane has no mend type"))
+        for head in ("## Parallel slices (phase c)", "## The lane's check (phase k)"):
+            self.assertIn("n/a: the lane has no mend type", out.split(head)[1].split("\n## ")[0])
+
+    def test_on_implement_under_opus_usd(self):
+        self.scenario(self.NO_MEND)
+        rc, out, err = self.run_lv("--budget-usd", "70", "--only", "slices", "--only", "check", "--repeat", "1",
+                                   "--opus-usd", "60")
+        self.assertEqual(rc, 0, err + out[-600:])
+        self.assertEqual(len(self.starts()), 12)            # c 4, kb b1 to b4, kc 4
+        self.assertEqual(self.types_sent(), ["implement"])
+        for head in ("## Parallel slices (phase c)", "## The lane's check (phase k)"):
+            self.assertIn("ran on implement", out.split(head)[1].split("\n## ")[0].strip().splitlines()[0])
+
+    def test_the_cap_holds_the_sum(self):
+        """Note 5 too: the phase its cap stopped is skipped by a resume under the same cap, and a higher
+        cap runs what is left."""
+        self.scenario(dict(self.NO_MEND, cost=2.0))
+        rc, out, err = self.run_lv("--budget-usd", "70", "--only", "slices", "--only", "check", "--repeat", "1",
+                                   "--opus-usd", "40")
+        self.assertEqual(rc, 4, err)
+        self.assertIn("stopped phase kc", err)
+        self.assertEqual(len(self.starts()), 8)             # c's 4 at $10 each fill $40; booked $16, kc's 4 pass it
+        kc = self.phase("kc")
+        self.assertEqual((kc["capped"], kc["whole"]), (40, False))
+        self.assertIn("stopped by its cap", out.split("## The lane's check (phase k)")[1].split("\n## ")[0])
+        rc, out, err = self.run_lv("--only", "slices", "--only", "check")
+        self.assertEqual(rc, 4, err)
+        self.assertIn("phase kc was stopped by its cap of $40.00, so it is skipped", err)
+        self.assertEqual(len(self.starts()), 8)
+        rc, out, err = self.run_lv("--only", "slices", "--only", "check", "--opus-usd", "70")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(self.starts()), 12)
+        self.assertTrue(self.phase("kb")["whole"] and self.phase("kc")["whole"])
 
 
 class OperationsTest(Bench):
