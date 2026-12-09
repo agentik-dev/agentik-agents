@@ -63,9 +63,11 @@ def feed(block):
         try:
             m = json.loads(line.decode("utf-8", "replace"))
         except ValueError:
-            continue
+            m = None
         if isinstance(m, dict):
             held.append(m)
+        elif line.strip():
+            send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}})
     return True
 def text(t, err):
     return {"content": [{"type": "text", "text": t}], "isError": bool(err)}
@@ -170,14 +172,15 @@ def about(shown):
     return text
 
 
-def timeout_ms(cap_sec, count):
-    """The config's `timeout`: the wait for a place, each command's cap, and the margin."""
-    return int((BUSY_SEC + cap_sec * max(1, count) + MARGIN_SEC) * 1000)
+def timeout_ms(cap_sec=None, count=None):
+    """The config's `timeout`, a constant (review 1 B1): one call, from its request to its
+    answer, fits in `LIMIT_SEC`, the wait for a place included; then the margin."""
+    return int((LIMIT_SEC + MARGIN_SEC) * 1000)
 
 
 def config(*, python, tool_dir, shown, cap_sec, own_ms=None):
     """The `--mcp-config` file's object: the one server, its body by `-c`, its `timeout`."""
-    total = timeout_ms(cap_sec, len(shown))
+    total = timeout_ms()
     own = total - MARGIN_SEC * 500 if own_ms is None else own_ms
     return {"mcpServers": {SERVER_NAME: {
         "type": "stdio", "command": python,
@@ -241,8 +244,8 @@ class _Either(object):
 
 
 class Serve(object):
-    """The lane's side of one shard's tool, across its turns. `work(indexes, stop, n)` runs on a
-    thread of its own and returns `(text, error)`, or None where the call was ended unanswered."""
+    """The lane's side of one shard's tool, across its turns. `work(indexes, stop, n, deadline)` runs
+    on a thread of its own, `deadline` the call's end on `time.monotonic`, and returns `(text, error)`, or None where the call was ended unanswered."""
 
     def __init__(self, *, run_dir, shown, cap_sec, work, python, stop=None, clock=time.monotonic):
         self.run_dir, self.shown, self.cap_sec, self.work = run_dir, list(shown), cap_sec, work
@@ -259,8 +262,6 @@ class Serve(object):
         self.active = None      # when the running call began, or None
         self.banked = 0.0
         self.last = clock()
-        self.head = None        # the lane's last commit on the branch, made by a call's screen
-        self.commits = 0        # the commits a call's screen made this turn
 
     def turn(self):
         """Before a turn: `<run>/tool/` cleared and made again, the config file written; the
@@ -281,7 +282,7 @@ class Serve(object):
         _run._write_json(path, config(python=self.python, tool_dir=os.path.realpath(self.dir),
                                       shown=self.shown, cap_sec=self.cap_sec))
         with self.lock:
-            self.calls, self.expected, self.seen, self.commits = 0, 1, set(), 0
+            self.calls, self.expected, self.seen = 0, 1, set()
             self.ended, self.active, self.banked, self.last = threading.Event(), None, 0.0, \
                 self.clock()
         return {"tick": self.tick, "mcp": path}
@@ -320,14 +321,13 @@ class Serve(object):
             if n in self.seen:
                 continue
             self.seen.add(n)
-            if self.thread is not None and self.thread.is_alive():
-                continue        # N6: a request while a check of this helper runs is ignored
+            busy = self.thread is not None and self.thread.is_alive()
             raw = read_at(self.fd, name)
             try:
                 req = json.loads(raw.decode("utf-8", "replace")) if raw is not None else None
             except ValueError:
                 req = None
-            if not isinstance(req, dict) or req.get("n") != n:
+            if not isinstance(req, dict) or type(req.get("n")) is not int or req["n"] != n:
                 self._answer(n, None, "refused: request: not a regular file of the lane's "
                              "shape under %d bytes" % CAP)
                 continue
@@ -337,12 +337,19 @@ class Serve(object):
                              % self.expected)
                 continue
             self.expected += 1
+            if busy:    # review 1 B3: answered at once, its number taken, not one of the 20
+                self._answer(n, nonce, "refused: busy: a check of yours is running; call again "
+                             "when it has answered")
+                continue
             self.calls += 1
             self.total += 1
             if self.calls > CALLS:
                 self._answer(n, nonce, "refused: bound: %d calls a turn" % CALLS)
                 continue
             idx = valid(req.get("commands"), len(self.shown))
+            if idx is not None and len(set(idx)) != len(idx):
+                self._answer(n, nonce, "refused: request: an index repeats; nothing ran")
+                continue
             if idx is None:
                 self._answer(n, nonce, "refused: commands: a list of indexes from 0 to %d, or "
                              "none for all" % (len(self.shown) - 1))
@@ -351,13 +358,14 @@ class Serve(object):
 
     def _start(self, n, nonce, idx):
         ended = self.ended
+        deadline = time.monotonic() + LIMIT_SEC     # B1: the call's whole time, from its arrival
         with self.lock:
             self.active = self.clock()
 
         def go():
             got = None
             try:
-                got = self.work(idx, _Either(ended, self.stop), n)
+                got = self.work(idx, _Either(ended, self.stop), n, deadline)
             except Exception as e:   # noqa: BLE001 -- the call is answered, the turn goes on
                 got = ("refused: the lane: %s" % type(e).__name__, True)
             finally:

@@ -211,7 +211,7 @@ def _steps(ctx, slot, state, box):
     spent, est = _cost(raw, slot.grant) if slot.turn is not None else (float(slot.grant), True)
     serve = getattr(slot, "serve", None)
     end = {"state": state, "raw": raw, "turns": 1, "made": 0, "last": [], "fails": 0,
-           "keep": None, "head": serve.head if serve is not None else None}
+           "keep": None, "head": None}
     box["end"] = end
 
     def settle(st, label=None):
@@ -221,8 +221,6 @@ def _steps(ctx, slot, state, box):
                          expect=end["head"])
         if rec.get("commit") == "ok":
             end["head"] = rec.get("head")
-            if serve is not None:   # al22: a tool call's screen commits onto the lane's last
-                serve.head = end["head"]
         if rec.get("commit") != "ok" and rec.get("commit") != "refused:git":
             got = _write.head(tree)
             if got:
@@ -297,9 +295,7 @@ def _steps(ctx, slot, state, box):
     if state != "ok":
         return done(rec, "state:%s" % state)
     if rec.get("state") == "empty":
-        if serve is None or not serve.commits:
-            return done(rec, "empty", final="ok")
-        rec = dict(rec, state=state)    # al22: a tool call's screen committed the turn's work
+        return done(rec, "empty", final="ok")
     rerun = True        # R4 f: one re-run a shard, spent by the first passing check that changes
     while True:
         if stopped():
@@ -386,7 +382,6 @@ def _steps(ctx, slot, state, box):
         finally:
             if serve is not None:
                 serve.close()
-                end["head"] = serve.head or end["head"]
         c2, e2 = _cost(raw2, left)
         spent += c2
         est = est or e2
@@ -409,9 +404,7 @@ def _steps(ctx, slot, state, box):
         if st2 != "ok":
             return done(mrec, "state:%s" % st2)
         if mrec.get("state") == "empty":
-            if serve is None or not serve.commits:
-                return done(mrec, "no-progress", final="ok")
-            mrec = dict(mrec, state=st2)
+            return done(mrec, "no-progress", final="ok")
         rec = mrec
 
 
@@ -511,8 +504,8 @@ def serve_for(ctx, slot):
         os.makedirs(run_dir, 0o700)
     serve = None
 
-    def work(idx, stop, n):
-        return _tool_work(ctx, slot, serve, idx, stop, n)
+    def work(idx, stop, n, deadline):
+        return _tool_work(ctx, slot, serve, idx, stop, n, deadline)
 
     serve = checktool.Serve(run_dir=run_dir, shown=[_shown(a) for a in slot.cmds],
                             cap_sec=min(ctx.wall_sec, checktool.LIMIT_SEC), work=work,
@@ -520,12 +513,14 @@ def serve_for(ctx, slot):
     return serve
 
 
-def _place(ctx, stop):
-    """A place among `check.jobs` within `checktool.BUSY_SEC`: True, False where it could not
-    start, None where the call was ended."""
+def _place(ctx, stop, deadline=None):
+    """A place among `check.jobs` within `checktool.BUSY_SEC` and the call's `deadline`: True,
+    False where it could not start, None where the call was ended."""
     import time
     from apilane import checktool
     end = time.monotonic() + checktool.BUSY_SEC
+    if deadline is not None:
+        end = min(end, deadline)
     while not ctx.sem.acquire(timeout=min(WAIT_SEC, max(0.01, end - time.monotonic()))):
         if stop.is_set():
             return None
@@ -537,50 +532,69 @@ def _place(ctx, stop):
     return True
 
 
-def _tool_work(ctx, slot, serve, idx, stop, n):
+SCREEN_ONLY = "al22: a tool call screens and commits nothing"
+
+
+def _screen_only(tree, paths, message):
+    """`settle`'s commit step for a tool call: nothing is added or committed (review 1 B2)."""
+    return False, SCREEN_ONLY
+
+
+def _tool_work(ctx, slot, serve, idx, stop, n, deadline=None):
     """One call of the tool, on a thread of its own while the turn runs: a place among the
-    job's checks, the screen (`settle` with `split`), then the named commands through the
-    runner, as the after-turn check runs them (al22 R4). `(text, error)`, or None where the
-    call was ended, which is never answered."""
+    job's checks, the screen of al21b's ruling 5 (`settle` with `split`, its commit step one
+    that commits nothing, so the branch never moves in a turn), then the named commands through
+    the runner, each under the smaller of the call's cap and what is left of its `LIMIT_SEC`
+    (al22 R4, R5; review 1 B1, B2). `(text, error)`, or None where the call was ended, which is
+    never answered."""
+    import time
     from apilane import checktool
-    got = _place(ctx, stop)
+    deadline = deadline if deadline is not None else time.monotonic() + checktool.LIMIT_SEC
+    got = _place(ctx, stop, deadline)
     if got is None:
         return None
     if got is False:
         return ("refused: busy: the job's other checks held every place for %d s; call again "
-                "later" % checktool.BUSY_SEC, True)
+                "later" % min(checktool.BUSY_SEC, checktool.LIMIT_SEC), True)
     try:
         if stop.is_set():
             return None
         w = slot.w
         rec = ctx.settle(w, state="ok", label="%s, tool call %d" % (slot.shard.label, n),
                          run=slot.run, key=ctx.key, home=ctx.roots.home, kind=slot.shard.type,
-                         lock=ctx.lock, split=True, expect=serve.head)
-        if rec.get("commit") == "ok":
-            serve.head = rec.get("head")
-            serve.commits += 1
+                         lock=ctx.lock, split=True, commit_step=_screen_only)
         commit = str(rec.get("commit") or "")
         if rec.get("state") == "leak":
             return ("refused: leak: a changed file holds the lane's key; nothing ran", True)
-        if commit == "refused:git":
-            return ("refused: git: %s; nothing ran" % (rec.get("error") or "the commit failed"),
-                    True)
-        if commit.startswith("refused:"):
+        if commit == "refused:git" and rec.get("error") != SCREEN_ONLY:
+            return ("refused: git: %s; nothing ran" % (rec.get("error") or "git failed"), True)
+        if commit.startswith("refused:") and commit != "refused:git":
             return ("refused: screen: %s: %s; nothing ran" % (
                 commit.split(":", 1)[1], ", ".join(rec.get("refused") or []) or "no path named"),
                 True)
         cmds = [list(slot.cmds[i]) for i in idx]
         run_dir = os.path.realpath(os.path.join(ctx.roots.state, "runs", slot.run))
-        results, code = _check_once(ctx, slot, cmds, w["worktree"], run_dir,
-                                    _round(slot, run_dir), wall_sec=serve.cap_sec, stop=stop)
-        if stop.is_set():
-            return None
-        return tool_text(idx, cmds, results, code, ctx.key)
+        results, code, short = [], None, False
+        for argv in cmds:
+            left = deadline - time.monotonic()
+            if left < 1:
+                short = True
+                break
+            got, code = _check_once(ctx, slot, [argv], w["worktree"], run_dir,
+                                    _round(slot, run_dir), stop=stop,
+                                    wall_sec=max(1, int(min(serve.cap_sec, left))))
+            results += got
+            if stop.is_set():
+                return None
+            r = got[-1] if got else {}
+            if code is not None or r.get("cut") or r.get("refused") or r.get("exit") != 0:
+                break
+        return tool_text(idx, cmds, results, code, ctx.key, short=short)
     finally:
         _release(ctx)
 
 
-def tool_text(idx, cmds, results, code, key=None):
+def tool_text(idx, cmds, results, code, key=None, short=False):
     """The tool's answer: each command's exit, cut, seconds and last lines, or the lane's
     refusal; withheld where it holds the key (N10)."""
     from apilane import classify, messages
@@ -588,7 +602,8 @@ def tool_text(idx, cmds, results, code, key=None):
     for k, (i, argv) in enumerate(zip(idx, cmds)):
         head = "command %d `%s`" % (i, _shown(argv))
         if k >= len(results):
-            parts.append("%s: not run" % head)
+            parts.append("%s: not run%s" % (head, ": the call's time ran out" if short and k ==
+                                            len(results) else ""))
             ok = False
             continue
         r = results[k]

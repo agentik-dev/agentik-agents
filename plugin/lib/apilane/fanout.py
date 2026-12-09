@@ -630,7 +630,11 @@ class _Run(object):
         serve = getattr(slot, "serve", None)
         if serve is not None:   # al22: the first turn's check tool
             from apilane import verify as _verify
-            kwargs = dict(kwargs, **_verify.tool_turn(serve))
+            got = _verify.tool_turn(serve)
+            kwargs = dict(kwargs, **got)
+            if not got:     # review 1 N8: no tool set up, so the prompt names the lane's run alone
+                slot.shard = slot.shard._replace(prompt=_verify.first_prompt(
+                    slot.prompt0, slot.cmds, self.ctx.rounds, tool=False))
         try:
             raw = run_shard(slot.shard, grant_usd=slot.grant, fanout=self.job.id,
                             number=slot.number, **kwargs)

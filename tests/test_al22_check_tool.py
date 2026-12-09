@@ -91,7 +91,7 @@ class Tool(al21b.Checks):
     """al21b's world with the probe's record holding `checktool` true and a stand-in turn that
     plays the helper's calls through the lane's `tick`."""
 
-    def tool(self, check, script, shards=1, rec=TOOLREC, **kw):
+    def tool(self, check, script, shards=1, rec=TOOLREC, state="ok", id="c1", **kw):
         self.kw, self.prompts, self.helpers = {}, {}, {}
 
         def run_shard(shard, **k):
@@ -103,9 +103,9 @@ class Tool(al21b.Checks):
             RUN._write_json(os.path.join(run_dir, "run.json"), {"id": run, "type": shard.type})
             h = self.helpers[(n, turn)] = Helper(k, run_dir)
             script(h, n, turn)
-            return al9b.ShardResult(shard.label, shard.type, "ok", 0.01, False, None, None, "m")
+            return al9b.ShardResult(shard.label, shard.type, state, 0.01, False, None, None, "m")
 
-        res = self.fan(self.cjob(check, shards=shards), run_shard=run_shard,
+        res = self.fan(self.cjob(check, shards=shards, id=id), run_shard=run_shard,
                        ensure_probe=lambda c: rec, **kw)
         return self.writes_of(res), res
 
@@ -150,7 +150,17 @@ class ServerTest(unittest.TestCase):
         self.assertEqual([t["name"] for t in tools], ["check"])
         self.assertIn("0 `make test`", tools[0]["description"])
         self.assertLessEqual(len(tools[0]["description"].encode()), CT.ABOUT)
-        self.assertEqual(self.timeout, (CT.BUSY_SEC + 5 + CT.MARGIN_SEC) * 1000)
+        self.assertEqual(self.timeout, (CT.LIMIT_SEC + CT.MARGIN_SEC) * 1000)
+        many = CT.config(python=PY, tool_dir=self.dir, shown=["c"] * 20, cap_sec=600)
+        self.assertEqual(many["mcpServers"]["lane"]["timeout"], self.timeout)
+
+    def test_a_line_that_is_no_object_is_answered_parse_error(self):
+        self.proc.stdin.write(b"[1, 2]\n")
+        self.proc.stdin.flush()
+        got = self.hear()
+        self.assertEqual((got["id"], got["error"]["code"]), (None, -32700))
+        self.say({"jsonrpc": "2.0", "id": 3, "method": "ping"})
+        self.assertEqual(self.hear()["id"], 3)
 
     def test_a_call_is_a_request_by_rename_and_a_forged_response_is_passed_over(self):
         self.say({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
@@ -184,7 +194,7 @@ class ServeTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.run, True)
         self.ran = []
         self.serve = CT.Serve(run_dir=self.run, shown=["a", "b"], cap_sec=5, python=PY,
-                              work=lambda idx, stop, n: (self.ran.append(idx), ("ran", False))[1])
+                              work=lambda idx, stop, n, *a: (self.ran.append(idx), ("ran", False))[1])
         self.k = self.serve.turn()
         self.addCleanup(self.serve.close)
         self.dir = os.path.join(self.run, "tool")
@@ -218,6 +228,15 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(self.ran, [])
         self.assertEqual(self.serve.total, 3)
 
+    def test_repeated_indexes_and_an_n_that_is_no_int_are_refused(self):
+        request(self.dir, 1, [0] * 40)
+        self.assertIn("refused: request: an index repeats", self.settle(1)["text"])
+        put(self.dir, "request-2.json", json.dumps({"n": True, "nonce": "x"}))
+        self.assertIn("refused: request", self.settle(2)["text"])
+        put(self.dir, "request-3.json", json.dumps({"n": 3.0, "nonce": "x"}))
+        self.assertIn("refused: request", self.settle(3)["text"])
+        self.assertEqual(self.ran, [])
+
     def test_the_21st_call_reads_refused_bound(self):
         for n in range(1, CT.CALLS + 2):
             request(self.dir, n, [0])
@@ -249,7 +268,7 @@ class ServeTest(unittest.TestCase):
     def test_a_call_running_when_the_turn_ends_is_ended_and_never_answered(self):
         go = threading.Event()
 
-        def work(idx, stop, n):
+        def work(idx, stop, n, *a):
             go.set()
             while not stop.is_set():
                 time.sleep(0.02)
@@ -258,13 +277,15 @@ class ServeTest(unittest.TestCase):
         request(self.dir, 1)
         self.serve.tick()
         self.assertTrue(go.wait(5))
-        request(self.dir, 2)        # N6: a request while a check runs is ignored
+        request(self.dir, 2)        # B3: a request while a check runs reads busy at once
         self.serve.tick()
+        self.assertTrue(response(self.dir, 2)["text"].startswith("refused: busy"))
+        self.assertEqual((self.serve.expected, self.serve.calls), (3, 1))
         self.serve.close()
-        self.assertEqual((response(self.dir, 1), response(self.dir, 2)), (None, None))
+        self.assertIsNone(response(self.dir, 1))
 
     def test_the_clock_stops_while_a_call_runs(self):
-        self.serve.work = lambda idx, stop, n: (time.sleep(0.6), ("ran", False))[1]
+        self.serve.work = lambda idx, stop, n, *a: (time.sleep(0.6), ("ran", False))[1]
         request(self.dir, 1)
         spent = self.serve.tick()
         while response(self.dir, 1) is None:
@@ -319,7 +340,52 @@ class LaneTest(Tool):
         v = ws[0]["verify"]
         self.assertEqual((v["tool_calls"], v["rounds"], v["why"]), (1, 1, "failed"), v)
         self.assertIn(CT.TOOL_NAME, self.prompts[(1, 1)])
-        self.assertEqual(self.log()[0], "c1: s1, tool call 1")
+        self.assertEqual(self.log(), ["c1: s1"])        # B2: a call commits nothing
+
+    def test_a_call_then_an_ok_turn_one_commit_after_the_turn_and_verified(self):
+        heads = []
+
+        def script(h, n, turn):
+            put(h.tree, "a.txt")
+            h.ask()
+            heads.append(self.git("rev-parse", "c1").strip())
+            put(h.tree, "b.txt")
+        ws, res = self.tool({"commands": [sh("test -f a.txt")], "rounds": 1}, script)
+        self.assertEqual(heads, [self.git("rev-parse", "main").strip()])
+        self.assertEqual((self.log(), ws[0]["paths"], ws[0]["verify"]["proof"]),
+                         (["c1: s1"], ["a.txt", "b.txt"], "verified"), ws[0])
+
+    def test_a_leak_or_wall_end_leaves_the_branch_as_with_no_tool(self):
+        def script(h, n, turn):
+            put(h.tree, "k.txt", al9b.KEY + "\n")
+            if "tick" in h.k:
+                self.assertIn("refused: leak", h.ask()["text"])
+        for st, a, b in (("ok", "c1", "c2"), ("wall", "c3", "c4")):
+            got = []
+            for rec, job in ((TOOLREC, a), (NOTOOL, b)):
+                ws, res = self.tool({"commands": [["true"]], "rounds": 1}, script, rec=rec,
+                                    state=st, id=job)
+                got.append((ws[0]["commit"], ws[0]["paths"], ws[0]["state"], self.log(job)))
+            self.assertEqual(got[0], got[1], st)
+            self.assertEqual(got[0][0], "none", got)
+
+    def test_a_call_past_its_time_answers_the_last_command_not_run(self):
+        answers = []
+
+        def script(h, n, turn):
+            put(h.tree, "ok.txt")
+            answers.append(h.ask())
+        with mock.patch.object(CT, "LIMIT_SEC", 2.5):
+            self.tool({"commands": [sh("sleep 1"), sh("sleep 1"), ["true"]], "rounds": 1},
+                      script)
+        self.assertIn("command 2 `true`: not run: the call's time ran out", answers[0]["text"])
+
+    def test_a_tool_that_cannot_be_set_up_gives_the_prompt_with_no_tool(self):
+        from apilane import verify as V
+        with mock.patch.object(V, "tool_turn", lambda serve: {}):
+            self.tool({"commands": [["true"]], "rounds": 1}, lambda h, n, t: put(h.tree, "ok.txt"))
+        self.assertIn("You have no tool to run them inside your turn", self.prompts[(1, 1)])
+        self.assertNotIn(CT.TOOL_NAME, self.prompts[(1, 1)])
 
     def test_a_screen_refusal_is_answered_and_runs_nothing(self):
         mark = os.path.join(self.root, "ran-mark")
@@ -353,7 +419,7 @@ class LaneTest(Tool):
         self.assertIn("exit 0", answers[1]["text"])
 
     def test_a_turn_that_ends_during_a_check_ends_it_and_leaves_no_process(self):
-        tag = "sleep 33.75"
+        tag = "sleep 33.%d" % os.getpid()     # B4: this process's own sleeper
         pidf = os.path.join(self.root, "pid")
 
         def script(h, n, turn):
@@ -375,7 +441,7 @@ class LaneTest(Tool):
         self.assertGreater(self.helpers[(1, 1)].spent, 0.9)
 
     def test_the_bound_ends_a_check_a_call_started(self):
-        tag = "sleep 34.5"
+        tag = "sleep 34.%d" % os.getpid()
         pidf = os.path.join(self.root, "pid")
 
         def ended():
@@ -456,7 +522,7 @@ class EndToEndTest(unittest.TestCase):
         os.makedirs(run_dir)
         asked = []
         serve = CT.Serve(run_dir=run_dir, shown=["check zero"], cap_sec=5, python=PY,
-                         work=lambda idx, stop, n: (asked.append(idx), ("answer-7f3a", False))[1])
+                         work=lambda idx, stop, n, *a: (asked.append(idx), ("answer-7f3a", False))[1])
         k = serve.turn()
         stub = stubapi.Stub(reads=[], calls=[{"tool": CT.TOOL_NAME, "input": {"commands": [0]}}])
         url = stub.start()

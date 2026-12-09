@@ -739,7 +739,8 @@ def _checktool(step, wtype, tree, base):
         results = [x for r in reqs for x in r.get("tool_results") or []]
         if not any(token in str(x.get("text")) and not x.get("is_error") for x in results):
             return False, "the tool's answer did not come back in the next request"
-        if not any(x.get("is_error") and token not in str(x.get("text")) for x in results):
+        if not any(x.get("is_error") and "timed out after" in str(x.get("text"))
+                   for x in results):     # review 1 N6: the CLI's own words, probe 3
             return False, "a call never answered was not cut at %d ms" % TOOL_WAIT_MS
         return True, "a call reached the server and its answer came back; a call never " \
             "answered was cut at %d ms" % TOOL_WAIT_MS
