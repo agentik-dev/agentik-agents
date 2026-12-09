@@ -746,6 +746,50 @@ class SettleInFlightTest(Writers):
         self.assertEqual(res.rc, 1)
 
 
+# -- review 1 B4: N12, an id that would name another job's helper -------------------------------
+
+class SuffixTest(Writers):
+    """A writing job's id may not end in -NN where that names another job's helper, and a job of
+    several writers may not name its helpers as another job's id."""
+
+    def plan_code(self, job):
+        return code_of(W.plan, job, self.lane(), self.roots)
+
+    def test_w1_01_after_a_job_w1_of_two_writers_is_refused(self):
+        res = self.fan(self.job(kinds=("implement", "implement")),
+                       writes=lambda t, n: al9b.put(os.path.join(
+                           t, "CLAUDE.md" if n == 1 else "ok.txt"), "x\n"))
+        self.assertEqual([(w["branch"], w["commit"]) for w in res.write],
+                         [("w1-01", "refused:gated"), ("w1-02", "ok")])
+        self.git("worktree", "remove", "--force", res.write[0]["worktree"])
+        self.git("branch", "-D", "w1-01")
+        code, fields = self.plan_code(self.job(id="w1-01"))
+        self.assertEqual((code, fields.get("id")), ("job.id", "w1-01"))
+        self.assertIn("job w1", fields.get("writers", ""))
+        self.assertEqual(code_of(self.fan, self.job(id="w1-01"))[0], "job.id")
+        self.assertFalse(os.path.lexists(os.path.join(self.repo, ".claude", "worktrees", "w1-01")))
+        trees = [f["worktree"] for f in RUNS.left(self.roots, home=self.home,
+                                                  alive=lambda *a: False)]
+        self.assertEqual(len(trees), len(set(trees)), trees)
+
+    def test_an_id_ending_in_nn_with_no_such_job_plans(self):
+        self.assertEqual(self.plan_code(self.job(id="w1-01"))[0], None)
+        self.assertEqual(self.plan_code(self.job(id="w1-01", kinds=("implement",) * 2))[0], None)
+        self.fan(self.job(id="other"), writes=lambda t, n: al9b.put(os.path.join(t, "a"), "x\n"))
+        self.assertEqual(self.plan_code(self.job(id="w1-01"))[0], None)
+
+    def test_the_reverse_order_a_job_w1_of_several_after_w1_01_is_refused(self):
+        self.fan(self.job(id="w1-01"), writes=lambda t, n: al9b.put(os.path.join(t, "a"), "x\n"))
+        self.git("worktree", "remove", "--force",
+                 os.path.join(self.repo, ".claude", "worktrees", "w1-01"))
+        self.git("branch", "-D", "w1-01")
+        code, fields = self.plan_code(self.job(kinds=("implement", "implement")))
+        self.assertEqual((code, fields.get("id")), ("job.id", "w1"))
+        self.assertIn("job w1-01", fields.get("writers", ""))
+        # one writer names its worktree `w1`, which is no other job's: it plans
+        self.assertEqual(self.plan_code(self.job())[0], None)
+
+
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--pin-cli"]:
         case = Writers("run")

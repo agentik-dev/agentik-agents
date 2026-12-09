@@ -293,6 +293,13 @@ def month(roots, *, now=None):
     return {"month": name, "sum_usd": _month_sum(lines, name)}
 
 
+def ids(roots):
+    """Every job id the log holds a reservation of. Writes nothing (al20 review 1 B4)."""
+    with _locked(roots, create=False):
+        lines = _read(roots)
+    return {x["fanout"] for x in lines if x["kind"] == "reserve"}
+
+
 def day(roots, *, now=None):
     """The day's sum and its unsettled reservations. Writes nothing."""
     today = utcnow(now).strftime("%Y-%m-%d")

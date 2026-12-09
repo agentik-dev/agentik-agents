@@ -13,6 +13,7 @@ returns a record or raises a `WriteError` with a `code` and `fields` (seams sect
 import contextlib
 import fnmatch
 import os
+import re
 import shlex
 import stat
 import subprocess
@@ -136,6 +137,41 @@ def names(job):
     return [job.id] if n == 1 else ["%s-%02d" % (job.id, i) for i in range(1, n + 1)]
 
 
+def _held_ids(roots):
+    """The job ids the lane holds: each reservation in its log and each run folder it keeps."""
+    from apilane import ledger, runs
+    held = set()
+    try:
+        held |= ledger.ids(roots)
+    except Exception:   # noqa: BLE001 -- an unreadable log holds no id here; the reserve judges
+        pass
+    try:
+        held |= {n for n in os.listdir(os.path.join(roots.state, runs.FOLDER))
+                 if not n.startswith(".")}
+    except OSError:
+        pass
+    return held
+
+
+def helper_clash(job, roots):
+    """N12 (al20 review 1 B4): a writing job's names may not be another job's helper's. An id
+    `<p>-NN` where the lane holds a job `<p>` would name that job's run `<p>-NN` and, for several
+    writers, its worktree and branch; a job of several writers whose `<id>-NN` the lane holds as a
+    job's id would name that job's worktree and branch. Returns the refusal's sentence, or None."""
+    held = _held_ids(roots) - {job.id}
+    m = re.match(r"^(.+)-([0-9]{2})$", job.id)
+    if m and m.group(1) in held:
+        return ("; it would name the helper %s of job %s, so an id may not end in -NN where "
+                "another job's id is the rest" % (job.id, m.group(1)))
+    if len(job.shards) > 1:
+        for n in range(1, len(job.shards) + 1):
+            name = "%s-%02d" % (job.id, n)
+            if name in held:
+                return ("; its helper %s would name the worktree and branch of job %s, so a job "
+                        "of several writers may not be named so" % (name, name))
+    return None
+
+
 def plan(job, lane, roots):
     """The plan's checks of a writing job (A4, B6, B7, al20 R2 to R4), in order: the places it
     would make, one record a shard. A refusal names its cause and nothing is made."""
@@ -150,6 +186,9 @@ def plan(job, lane, roots):
         raise WriteError("job.id", id=job.id, writers="; a job of several writers names its "
                          "branches <id>-NN, so its id is at most %d characters in all"
                          % _job.WRITERS_ID_MAX)
+    clash = helper_clash(job, roots)
+    if clash:
+        raise WriteError("job.id", id=job.id, writers=clash)
     real = os.path.realpath(job.repo)
     if not os.path.isabs(job.repo) or real not in [os.path.realpath(r) for r in listed]:
         raise WriteError("write.repo", repo=job.repo, why="unlisted")
