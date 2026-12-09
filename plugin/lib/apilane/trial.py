@@ -1,0 +1,463 @@
+#!/usr/bin/python3
+"""A job of several writers read together (row al23): the overlap report and the trial merge.
+
+`overlap(repo, from_sha, helpers)` reads each committed helper's diff from the base at the
+repository, never in a helper's worktree, and returns the record's `overlap`: each file two or
+more helpers changed, the helpers, whether two of their base ranges meet, and the headings they
+share. `run(...)` makes `<repo>/.claude/worktrees/<id>-trial` on a new branch `<id>-trial` at the
+base, merges each committed helper's branch in shard order, and runs the job's own check on the
+merged tree with no mend turn; it returns the record's `trial`. Every git here is `write.G`:
+hooks and the fsmonitor off. The lane pushes and removes nothing. Nothing here prints.
+"""
+import contextlib
+import os
+import re
+import stat
+
+SUFFIX = "-trial"
+# design 3 F20 and the refuter's N5: no colour, no external diff, no text conversion, no renames
+DIFF = ("diff", "-U0", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
+        "--inter-hunk-context=0", "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/")
+RAW = ("diff", "--raw", "-z", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames")
+# design 3 F21 and N4: no rerere cache, no renormalising filter pass, no signing, no stat
+MERGE = ("-c", "rerere.enabled=false", "-c", "merge.renormalize=false", "merge", "--no-ff",
+         "--no-edit", "--no-gpg-sign", "--no-stat", "--no-verify-signatures")
+HUNK = re.compile(rb"^@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@ ?(.*)\Z", re.S)
+# N4: a configured command a merge or a checkout can reach through an attributes file
+ROUTED = re.compile(r"^(merge\..+\.driver|filter\..+\.(clean|smudge|process))\Z", re.S | re.I)
+
+
+def _held(lock):
+    return lock if lock is not None else contextlib.nullcontext()
+
+
+# -- the overlap report --------------------------------------------------------------------------
+
+def _raw_names(out):
+    """The paths of `diff --raw -z`, as bytes, in its order: a field of metadata, then one
+    path."""
+    parts = out.split(b"\0")
+    names, i = [], 0
+    while i < len(parts):
+        if parts[i].startswith(b":") and i + 1 < len(parts):
+            names.append(parts[i + 1])
+            i += 2
+        else:
+            i += 1
+    return names
+
+
+ESCAPES = {b"n": b"\n", b"t": b"\t", b'"': b'"', b"\\": b"\\", b"a": b"\a", b"b": b"\b",
+           b"f": b"\f", b"r": b"\r", b"v": b"\v"}
+
+
+def _unquote(text):
+    """(path, rest) of a C-quoted path at the start of `text`, as git writes one, else None."""
+    out, i = bytearray(), 1
+    while i < len(text):
+        c = text[i:i + 1]
+        if c == b'"':
+            return bytes(out), text[i + 1:]
+        if c == b"\\":
+            nxt = text[i + 1:i + 2]
+            if nxt in ESCAPES:
+                out += ESCAPES[nxt]
+                i += 2
+                continue
+            digits = text[i + 1:i + 4]
+            if len(digits) == 3 and all(48 <= d <= 55 for d in digits):
+                out.append(int(digits, 8))
+                i += 4
+                continue
+            return None
+        out += c
+        i += 1
+    return None
+
+
+def _header_path(line):
+    """The one path of a `diff --git a/<p> b/<p>` line (renames are off, so both sides name it),
+    as bytes, or None where the line cannot be read so (B1)."""
+    rest = line[len(b"diff --git "):]
+    if rest.startswith(b'"'):
+        a = _unquote(rest)
+        if a is None or not a[1].startswith(b' "'):
+            return None
+        b = _unquote(a[1][1:])
+        if b is None or b[1] or not a[0].startswith(b"a/") or b[0] != b"b/" + a[0][2:]:
+            return None
+        return a[0][2:]
+    n = len(rest) - 5
+    if n < 2 or n % 2:
+        return None
+    p = rest[2:2 + n // 2]
+    return p if rest == b"a/" + p + b" b/" + p else None
+
+
+def _hunks(out):
+    """{path bytes: hunks} of `diff -U0`, each hunk's (start, count, heading), every section of
+    a path joined (a typechange prints two), and the count of sections whose header could not be
+    read. A file line starts `diff --git `; a hunk line `@@ `; no line of content starts with
+    either."""
+    files, cur, bad = {}, None, 0
+    for line in out.split(b"\n"):
+        if line.startswith(b"diff --git "):
+            path = _header_path(line)
+            cur = files.setdefault(path, []) if path is not None else None
+            bad += path is None
+        elif line.startswith(b"@@ ") and cur is not None:
+            m = HUNK.match(line)
+            if m:
+                count = 1 if m.group(2) is None else int(m.group(2))
+                cur.append((int(m.group(1)), count,
+                            m.group(3).decode("utf-8", "replace").strip()))
+    return files, bad
+
+
+def _span(start, count):
+    """A base range as a closed span of doubled line numbers: lines `start` to `start+count-1`,
+    or for an insertion (count 0) the point after line `start`, so an insertion meets a change
+    of the lines on either side of it and another insertion at the same line."""
+    if count == 0:
+        return (2 * start + 1, 2 * start + 1)
+    return (2 * start - 1, 2 * (start + count) - 1)
+
+
+def files_of(repo, from_sha, head, paths=None):
+    """{path: (spans, headings, paired)} of one helper's change from the base; `spans` None where
+    the file has no hunk (a binary, a mode change), which reads as changed whole. Each patch
+    section is paired to its raw entry by its own header (B1); a raw entry no section names
+    reads changed whole with `paired` False. Where git cannot say, each of the record's `paths`
+    reads as changed whole."""
+    from apilane import write as _write
+    rc1, raw, _e = _write.git(repo, *(RAW + (from_sha, head, "--")))
+    rc2, patch, _e = _write.git(repo, *(DIFF + (from_sha, head, "--")))
+    if rc1 != 0 or rc2 != 0:
+        return {p: (None, set(), False) for p in paths or ()}
+    hunks, _bad = _hunks(patch)
+    out = {}
+    for raw_name in _raw_names(raw):
+        name = os.fsdecode(raw_name)
+        if raw_name not in hunks:
+            out[name] = (None, set(), False)
+            continue
+        got = hunks[raw_name]
+        if not got:
+            out[name] = (None, set(), True)
+        else:
+            out[name] = ([_span(s, c) for s, c, _h in got], {h for _s, _c, h in got if h}, True)
+    return out
+
+
+def _meet(a, b):
+    if a is None or b is None:
+        return True
+    return any(x[0] <= y[1] and y[0] <= x[1] for x in a for y in b)
+
+
+def overlap(repo, from_sha, helpers):
+    """The record's `overlap` (ruling 2): `helpers`, each `{branch, head, paths}`, in shard
+    order. A file is `flagged` where two helpers' base ranges meet or they share a heading."""
+    from apilane import write as _write
+    read = [(h["branch"], files_of(repo, from_sha, h["head"], h.get("paths"))) for h in helpers]
+    by_path = {}
+    for branch, files in read:
+        for path, got in files.items():
+            by_path.setdefault(path, []).append((branch, got[0], got[1], got[2]))
+    out = []
+    for path in sorted(by_path):
+        got = by_path[path]
+        if len(got) < 2:
+            continue
+        meet = any(_meet(a[1], b[1]) for i, a in enumerate(got) for b in got[i + 1:])
+        seen, shared = set(), set()
+        for _b, _s, heads, _p in got:
+            shared |= seen & heads
+            seen |= heads
+        headings = sorted(_write.shown(h) for h in shared)
+        out.append({"path": _write.shown(path), "helpers": [g[0] for g in got],
+                    "meet": meet, "whole": [g[0] for g in got if g[1] is None],
+                    "unpaired": [g[0] for g in got if not g[3]],
+                    "headings": headings, "flagged": meet or bool(headings)})
+    return {"helpers": [h["branch"] for h in helpers], "files": out}
+
+
+# -- the trial merge -----------------------------------------------------------------------------
+
+def routed(path):
+    """The keys of any scope of the configuration git reads at `path` (system, global, local,
+    worktree, includes) that name a merge driver or a filter's command (N4); `["unreadable"]`
+    where git cannot list it."""
+    from apilane import write as _write
+    rc, out, _e = _write.git(path, "config", "--includes", "--list", "-z")
+    if rc != 0:
+        return ["unreadable"]
+    keys = []
+    for entry in out.split(b"\0"):
+        key = entry.split(b"\n", 1)[0].decode("utf-8", "replace")
+        if key and ROUTED.match(key) and _write.shown(key) not in keys:
+            keys.append(_write.shown(key))
+    return keys
+
+
+def _taken(repo, tree, branch):
+    """The trial's path or branch where either is there already, as `write.plan` reads one."""
+    from apilane import write as _write
+    trees = os.path.dirname(tree)
+    entries = _write._folded_entries(trees)
+    if os.path.lexists(tree) or _write._fold(branch) in entries:
+        return os.path.join(trees, entries.get(_write._fold(branch), branch))
+    branches = _write._folded_branches(repo)
+    if _write._branch_sha(repo, branch) is not None or _write._fold(branch) in branches:
+        return "branch " + branches.get(_write._fold(branch), branch)
+    return None
+
+
+def _unmerged(tree):
+    """The conflicted paths of a merge in flight, each once, in git's order."""
+    from apilane import write as _write
+    rc, out, _e = _write.git(tree, "ls-files", "-u", "-z")
+    paths = []
+    for entry in out.split(b"\0") if rc == 0 else ():
+        if b"\t" in entry:
+            p = _write.shown(os.fsdecode(entry.split(b"\t", 1)[1]))
+            if p not in paths:
+                paths.append(p)
+    return paths
+
+
+def screen(tree, repo, home, key, changed, ignored):
+    """(refusal, paths) as al21b's ruling 5 screens a check's tree (`write.settle` with `split`):
+    `kind`, `nested`, `gated` or `leak`; (None, []) where the tree passes."""
+    from apilane import write as _write
+    bad = sorted(r for r in changed + ignored if _write._control(r))
+    if bad:
+        return "kind", bad
+    strange, gits = _write.odd(tree, skip={r.rstrip("/") for r in ignored})
+    bad = sorted(set(_write.nested(tree, changed, [], strict=True) + gits
+                     + _write.ignored_gits(tree, ignored)))
+    if bad:
+        return "nested", bad
+    mine, bad = _write.own_gates(tree)
+    if bad:
+        return "kind", bad
+    bad = _write.gated(tree, repo, home, changed, mine=mine)
+    if bad:
+        return "gated", bad
+    kind, leak = _write.kinds(tree, changed, key, strict=True)
+    kind = sorted(set(kind + strange))
+    if kind:
+        return "kind", kind
+    if leak:
+        return "leak", sorted(leak)
+    return None, []
+
+
+def _verify(why, rounds=0, commands=()):
+    v = {"proof": "unverified" if why else "verified", "rounds": rounds,
+         "commands": list(commands)}
+    if why:
+        v["why"] = why
+    return v
+
+
+def _registered(repo, tree):
+    """True where git holds a worktree registered at `tree`, its folder there or not (B3)."""
+    from apilane import write as _write
+    rc, out, _e = _write.git(repo, "worktree", "list", "--porcelain")
+    want = {_write._fold(tree), _write._fold(os.path.realpath(tree))}
+    for line in out.decode("utf-8", "surrogateescape").split("\n") if rc == 0 else ():
+        if line.startswith("worktree ") and _write._fold(line[len("worktree "):]) in want:
+            return True
+    return False
+
+
+def _left(repo, tree, branch):
+    """What the trial leaves that the lane may have made, once `worktree add` was tried: each of
+    `worktree` and `branch` that is there now (B2, B3)."""
+    from apilane import write as _write
+    out = []
+    if os.path.lexists(tree) or _registered(repo, tree):
+        out.append("worktree")
+    if _write._branch_sha(repo, branch) is not None:
+        out.append("branch")
+    return out
+
+
+def run(*, job, repo, from_sha, helpers, lock=None, home=None, key=None, ctx=None,
+        check=None, stopped=lambda: False, bounded=lambda: False, run_dir=None):
+    """The record's `trial` (rulings 3 to 6): `helpers`, each `{branch}`, in shard order; `check`
+    the job-level commands where the job has them and the probe proved the check, else None;
+    `ctx` the job's `verify.Context`; `run_dir` the folder of the check's logs. A raise keeps the
+    record made so far, `why` `error:<type>` (B2); once `worktree add` was tried, `left` names
+    the worktree and the branch that are there."""
+    name = job.id + SUFFIX
+    tree = os.path.join(repo, ".claude", "worktrees", name)
+    rec = {"worktree": tree, "branch": name, "from_sha": from_sha, "head": None,
+           "merged": [], "conflicts": [], "untried": [h["branch"] for h in helpers]}
+    tried = []
+    try:
+        _run(rec, tried, job=job, repo=repo, from_sha=from_sha, helpers=helpers, lock=lock,
+             home=home, key=key, ctx=ctx, check=check, stopped=stopped, bounded=bounded,
+             run_dir=run_dir)
+    except Exception as e:  # noqa: BLE001 -- the record says it; the job goes on
+        rec["error"] = "error:%s" % type(e).__name__
+        rec["verify"] = _verify(rec["error"])
+    if tried:
+        try:
+            rec["left"] = _left(repo, tree, name)
+        except Exception:   # noqa: BLE001 -- both named: a removal line of nothing is harmless
+            rec["left"] = ["worktree", "branch"]
+    return rec
+
+
+def _run(rec, tried, *, job, repo, from_sha, helpers, lock, home, key, ctx, check, stopped,
+         bounded, run_dir):
+    from apilane import write as _write
+    tree, name = rec["worktree"], rec["branch"]
+
+    def skip(reason, **fields):
+        rec.update(skipped=reason, **fields)
+        rec["verify"] = _verify("skipped:" + reason)
+
+    def halt():
+        return "bound" if bounded() else "stopped" if stopped() else None
+
+    if halt():
+        return skip(halt())
+    keys = routed(repo)
+    if keys:
+        return skip("config", keys=keys)
+    taken = _taken(repo, tree, name)
+    if not taken and _registered(repo, tree):   # B3: a registration, its folder gone or not
+        taken = tree + " (a registered worktree)"
+    if taken:
+        return skip("taken", taken=taken)
+    tried.append(True)
+    with _held(lock):   # checked out only once the trial's own configuration is read
+        rc, _o, err = _write.git(repo, "worktree", "add", "--no-checkout", "-b", name, tree,
+                                 from_sha)
+    if rc != 0:
+        return skip("taken", taken=_write._fatal(err) or "git exit %d" % rc)
+    rec["head"] = from_sha
+    try:
+        mode = os.lstat(os.path.join(tree, ".git")).st_mode
+    except OSError:
+        mode = 0
+    if not stat.S_ISREG(mode):
+        return skip("worktree", error=".git is not a regular file")
+    keys = routed(tree)     # a conditional include reads the trial's own path and branch
+    if keys:
+        return skip("config", keys=keys)
+    _write._exclude(repo, os.path.relpath(tree, repo))
+    with _held(lock):
+        rc, _o, err = _write.git(tree, "reset", "--hard", "-q", from_sha)
+    if rc != 0:
+        return skip("worktree", error=_write._fatal(err) or "git exit %d" % rc)
+    for h in helpers:
+        if halt():
+            break
+        try:
+            _merge_one(rec, tree, h["branch"], lock)
+        except Exception as e:      # review 2 B1: the branch is recorded before the raise goes on
+            _merge_raised(rec, tree, h["branch"], e)
+            raise
+        finally:
+            rec["untried"].remove(h["branch"])
+    rec["head"] = _write.head(tree) or from_sha
+    if halt():      # B4: a halt that cut the merges skipped the trial; one after them did not
+        reason = halt()
+        if rec["untried"]:
+            rec["skipped"] = reason     # review 2 note 1: as every other skip
+        rec["verify"] = _verify(("skipped:" if rec["untried"] else "") + reason)
+    elif not rec["merged"]:
+        rec["verify"] = _verify("conflict")
+    elif not check:
+        rec["verify"] = _verify("no-check")
+    else:
+        rec["verify"] = _checked(rec, tree, repo, home, key, ctx, check, run_dir, halt)
+
+
+def _merge_one(rec, tree, branch, lock):
+    """One branch merged and recorded in `merged`, or taken back and recorded in `conflicts`."""
+    from apilane import write as _write
+    with _held(lock):
+        rc, _o, err = _write.git(tree, *(MERGE + (branch,)))
+    if rc == 0:
+        rec["merged"].append(branch)
+        rec["head"] = _write.head(tree) or rec["head"]
+        return
+    paths = _unmerged(tree)
+    with _held(lock):
+        _write.git(tree, "merge", "--abort")
+    c = {"branch": branch, "paths": paths}
+    if not paths:
+        c["error"] = _write._fatal(err) or "git exit %d" % rc
+    rec["conflicts"].append(c)
+
+
+def _merge_raised(rec, tree, branch, e):
+    """Review 2 B1: a raise during a branch's merge, its read or its abort. A branch recorded
+    already stays as it is; one the trial's head now holds is `merged`, the head moved; any other
+    is a conflict that names the error. Never in both lists."""
+    from apilane import write as _write
+    if branch in rec["merged"] or any(c.get("branch") == branch for c in rec["conflicts"]):
+        return
+    why = "error:%s" % type(e).__name__
+    try:
+        rc = _write.git(tree, "merge-base", "--is-ancestor", branch, "HEAD")[0]
+        if rc == 0:
+            rec["merged"].append(branch)
+            rec["head"] = _write.head(tree) or rec["head"]
+            return
+    except Exception:   # noqa: BLE001 -- read as a conflict below
+        pass
+    rec["conflicts"].append({"branch": branch, "paths": [], "error": why})
+
+
+def _checked(rec, tree, repo, home, key, ctx, commands, run_dir, halt):
+    """Ruling 5: the merged tree screened, the job's commands run on it once, no mend turn, and
+    what the check left screened as a check's is."""
+    from apilane import verify as _v, write as _write
+    try:
+        _changed, ignored, _d = _write.listing(tree)
+        paths = _write.branch_paths(tree, rec["from_sha"]) or []
+    except _write.WriteError:
+        return _verify("git")
+    present = [p for p in paths if os.path.lexists(os.path.join(tree, p))]
+    code, bad = screen(tree, repo, home, key, present, ignored)
+    if code:
+        rec["refused"] = sorted(_write.shown(p) for p in bad)
+        return _verify("state:leak" if code == "leak" else "refused")
+    try:
+        before = set(_write.listing(tree)[0])
+    except _write.WriteError:
+        return _verify("git")
+    os.makedirs(run_dir, mode=0o700, exist_ok=True)
+    if not _v._acquire(ctx):
+        return _verify(halt() or "stopped")
+    try:
+        results, code = _v._check_once(ctx, None, [list(a) for a in commands], tree, run_dir, 1)
+    finally:
+        _v._release(ctx)
+    if any(r.get("cut") == "leak" for r in results):
+        return _verify("state:leak", 1, results)
+    if halt() or any(r.get("cut") == "stopped" for r in results):
+        return _verify(halt() or "stopped", 1, results)
+    if code is not None:
+        return _verify("check-refused:%s" % code, 1, results)
+    try:
+        changed, ignored, _d = _write.listing(tree)
+    except _write.WriteError:
+        return _verify("git", 1, results)
+    made = [p for p in changed if p not in before and os.path.lexists(os.path.join(tree, p))]
+    wrote, bad = screen(tree, repo, home, key, made, ignored)
+    if wrote:
+        rec["refused"] = sorted(_write.shown(p) for p in bad)
+        return _verify("check-wrote:%s" % wrote, 1, results)
+    passed = len(results) == len(commands) and all(
+        r.get("exit") == 0 and not r.get("cut") and not r.get("refused") for r in results)
+    if passed:
+        return _verify(None, 1, results)
+    cut = (results[-1] if results else {}).get("cut")
+    return _verify("cut:%s" % cut if cut in ("wall", "memory") else "failed", 1, results)

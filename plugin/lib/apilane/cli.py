@@ -418,16 +418,19 @@ def _foreground(job, roots, lane, parts, stdout, err, as_json):
     else:
         for s, w in zip(shards, wrecs):
             stdout.write(messages.shard(s, w) + "\n")
+        for line in messages.overlap_lines(obj) + messages.trial_lines(obj):    # al23 R2, R6
+            stdout.write(line + "\n")
     stdout.flush()
     return result.rc
 
 
 def result_obj(result, session):
     """The fan-out's record, fanout.json's and `--json`'s: each writing shard carries its own
-    `write` record (al20 R6)."""
+    `write` record (al20 R6); `overlap` and `trial` are a several-writer job's, else null (al23)."""
     obj = {"schema": "agentik.fanout/1", "id": result.id, "rc": result.rc,
            "session": session, "spent_usd": result.spent_usd,
-           "budget_usd": result.budget_usd, "shards": [_as_dict(s) for s in result.shards or []]}
+           "budget_usd": result.budget_usd, "shards": [_as_dict(s) for s in result.shards or []],
+           "overlap": getattr(result, "overlap", None), "trial": getattr(result, "trial", None)}
     for s, w in zip(obj["shards"], getattr(result, "write", None) or []):
         if w is not None:
             s["write"] = w
@@ -768,6 +771,8 @@ def show(verb, res, as_json, timeout, stdout, err):
             for s in end.get("shards") or []:
                 if isinstance(s, dict):
                     stdout.write(messages.shard(_shard(s), s.get("write")) + "\n")
+            for line in messages.overlap_lines(end) + messages.trial_lines(end):  # al23 R6
+                stdout.write(line + "\n")
         err(messages.say("done", fanout=fid, ok=row["shards_ok"], failed=row["shards_failed"],
                          spent_usd=end.get("spent_usd"), budget_usd=end.get("budget_usd"),
                          exclude=end.get("exclude")))
