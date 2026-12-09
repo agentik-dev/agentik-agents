@@ -758,12 +758,15 @@ class _Run(object):
             # al20 R5: the screen and the commit on this shard's own thread, once its process
             # has ended; the record's `empty` or `leak` reaches the result at the job's end
             self.phase(slot, phase="screen")
-            self.settle_one(slot, "failed" if stopped else _state(raw, error))
-            rec = slot.wrec or {}
-            if rec.get("commit") == "ok":
-                self.phase(slot, head=rec.get("head"))
-                self.event("commit", run=slot.run, head=rec.get("head"),
-                           paths=rec.get("paths") or [])
+            try:
+                self.settle_one(slot, "failed" if stopped else _state(raw, error))
+                rec = slot.wrec or {}
+                if rec.get("commit") == "ok":
+                    self.phase(slot, head=rec.get("head"))
+                    self.event("commit", run=slot.run, head=rec.get("head"),
+                               paths=rec.get("paths") or [])
+            finally:    # review 3 note 1: the helper's last word is `done`, its head kept
+                self.phase(slot, phase="done")
 
     def on_signal(self, signum, _frame):
         try:

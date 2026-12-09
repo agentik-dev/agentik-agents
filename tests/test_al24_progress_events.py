@@ -660,6 +660,25 @@ class EventsTest(Job):
         self.assertIsNone(PROG.overlap(None, {}))
 
 
+class NoCheckDoneTest(Job):
+    def test_a_writer_of_a_job_with_no_check_ends_done_after_its_screen(self):
+        # review 3 note 1: the screen and the commit run after `finish`; the last word is `done`
+        from apilane import write as WRITE
+        during = []
+
+        def settle(w, **kw):
+            during.append(self.live())
+            return WRITE.settle(w, **kw)
+        self.fan(self.cjob(None, shards=2), settle_write=settle,
+                 writes=lambda tree, n, turn: al21b.put(tree, "f%d.txt" % n))
+        self.assertEqual(len(during), 2, during)
+        for seen in during:
+            self.assertIn("screen", [s["phase"] for s in seen["shards"]], seen)
+        end = self.live()["shards"]
+        self.assertEqual([s["phase"] for s in end], ["done", "done"], end)
+        self.assertTrue(all(s["head"] for s in end), end)     # the commit's head kept
+
+
 class CommandNumberTest(Job):
     def test_the_plain_watch_line_of_a_check_event_names_its_command(self):
         # review 2 note 6: two commands' lines differ
