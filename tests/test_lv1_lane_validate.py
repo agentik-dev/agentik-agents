@@ -1039,7 +1039,7 @@ class LockTest(Spawn):
         ro = os.path.join(self.tmp, "ro")
         os.makedirs(ro)
         os.chmod(ro, 0o500)
-        self.addCleanup(os.chmod, ro, 0o700)
+        self.addCleanup(lambda: os.path.isdir(ro) and os.chmod(ro, 0o700))
         rc, _o, err = self.lv("run", "--budget-usd", "5", "--out", os.path.join(ro, "out"), "--home-dir", self.fixture)
         self.assertEqual(rc, 2, err)
         self.assertIn("cannot make the --out folder", err)

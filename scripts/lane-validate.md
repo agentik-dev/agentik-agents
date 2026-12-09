@@ -18,17 +18,17 @@ The fixture folder is `~/lane-validate` unless `--home-dir D` names another. It 
 ~/lane-tools/lane-validate preflight
 ```
 
-It prints the plugin's and the CLI's versions, the platform, the lane's wall, the key, both probe passes, the ceilings and the day's spend so far. It also prints what the installed lane can do, each capability found by a dry run or a help line: the types `explore`, `review`, `implement`, `mend`, several writers in one job, the job key `check`, and the verbs `fanout wait`, `stop`, `diff`, `watch`, `resume`, `plan`. It makes the fixture.
+It prints the plugin's and the CLI's versions, the platform, the lane's wall, the key, both probe passes, the ceilings and the day's spend so far. It also prints what the installed lane can do, each capability found by a dry run or a help line: the types `explore`, `review`, `implement`, `mend`, several writers in one job, the job key `check`, and the verbs `fanout wait`, `stop`, `diff`, `watch`, `resume`, `plan`. It makes the fixture. Its `day headroom` line is what the lane's day bound still allows today (1.5 times `max_day_usd`, less the day's spend).
 
 | exit | meaning | what the session does |
 |---|---|---|
 | 0 | `preflight: ready` | go to step 2 |
-| 2 | a refused command line | correct the command; it names the word it refused |
+| 2 | a refused command line, or a folder it cannot make | correct the command; it names the word it refused |
 | 3 | one or more `step (...)` lines | see below, then run preflight again |
 
 A `step (session)` line is the session's own step. Today the only one is the probe owed, `agentik agents api probe`, which spends nothing. Run it, then run preflight again.
 
-A `step (owner)` line is the owner's. Copy the line to the owner word for word and wait. The usual one is the fixture's repository not being listed under `api.write_repos`. The line names the exact line to add and the file to add it to. **Never edit that file yourself**: the script edits no file of the owner's, and neither does the session. The others are a lane that is off, no API key stored, the lane not on `PATH`, or `api status` unreadable.
+A `step (owner)` line is the owner's. Copy the line to the owner word for word and wait. The usual one is the fixture's repository not being listed under `api.write_repos`. The line names the exact line to add and the file to add it to. **Never edit that file yourself**: the script edits no file of the owner's, and neither does the session. The others are a lane that is off, no API key stored, the lane not on `PATH`, `api status` unreadable, a dry run the lane refused (the line quotes the lane's sentence and its code, such as `budget.day`), or a `--budget-usd` larger than the day's headroom (on `run` only).
 
 ## 2. The run
 
@@ -40,7 +40,7 @@ The run takes from tens of minutes to more than an hour, longer than one shell c
 cd ~/lane-validate && nohup sh -c '~/lane-tools/lane-validate run --budget-usd 50 --out ~/lane-validate/out-1; echo "lane-validate exit $?"' > ~/lane-validate/out-1.log 2>&1 &
 ```
 
-Then look at the log's last lines from time to time (`tail -n 5 ~/lane-validate/out-1.log`), not more often than once every few minutes. The run is over when the log's last line is `lane-validate exit <code>`.
+Then look at the log's last lines from time to time (`tail -n 5 ~/lane-validate/out-1.log`), not more often than once every few minutes. The run is over when the log's last line is `lane-validate exit <code>`. Under `nohup` a hangup is ignored, so closing the terminal does not stop the run.
 
 It runs, in order:
 
@@ -52,20 +52,23 @@ Options: `--only a1|a2|a3|a4|b` (may be given more than once; the phases still r
 | exit | meaning | what the session does |
 |---|---|---|
 | 0 | every phase asked for ended; the report is on stdout | step 4 |
-| 2 | a refused command line, or a record under `--out` that is not whole | correct the line; for a record, ask the owner (below) |
-| 3 | preflight has a step left; nothing ran | as in step 1 |
+| 1 | an unexpected error, said in one line; the record holds what ran | tell the owner the line; a resume continues |
+| 2 | a refused command line; a folder it cannot make; a record under `--out` that is not whole; another run holding the `--out` folder; a changed budget without `--new-budget` | correct the line; for a record, ask the owner (below); for a live run, see step 3 |
+| 3 | preflight has a step left and nothing ran; or the lane refused a job, so its phase is named in `left` and nothing of it was booked | as in step 1; for a refused job, tell the owner the failures section's reason, and resume once it is mended |
 | 4 | the budget stopped the run before every phase ended; stderr names the phases left; the report is whole for what ran | step 4, and tell the owner which phases were left |
 | 130, 143, 129 | stopped by SIGINT, SIGTERM or SIGHUP; the lane's jobs it started were stopped | step 3 |
 
 ## 3. A resume
 
-A cut run, whether stopped by a signal, a closed terminal or a reboot, is continued by the same command with the same `--out` folder:
+First tell a live run from a cut one. A run holds a lock on its `--out` folder for as long as it lives, and the kernel drops the lock when it ends, however it ends. The log's last line `lane-validate exit <code>` means it ended. Otherwise `ps -p <pid>` with the pid in `~/lane-validate/out-1/lock` shows whether it still runs. A resume started while it runs is refused with exit 2, naming its pid, and changes nothing. Never stop a live run to resume it.
+
+A cut run, whether stopped by a signal or a reboot, is continued by the same command with the same `--out` folder:
 
 ```
 cd ~/lane-validate && nohup sh -c '~/lane-tools/lane-validate run --budget-usd 50 --out ~/lane-validate/out-1; echo "lane-validate exit $?"' >> ~/lane-validate/out-1.log 2>&1 &
 ```
 
-A phase whose record is whole is not run again. A job the cut run had started is waited for and its result taken, never started a second time. A job the lane can no longer return is booked at its most. So a resume never pays for a phase twice. The spend booked before the cut counts against the budget given now. The session may resume by itself after a cut. Raising `--budget-usd` above the owner's figure is the owner's call.
+A phase whose record is whole is not run again. A job the cut run had started is waited for and its result taken, never started a second time. A job the lane can no longer return is booked at its most. So a resume never pays for a phase twice. A phase whose job the lane refused is run again, under a new id. A resume keeps the first run's budget: `--budget-usd` may be left out or given again at the same figure. A different figure is refused unless `--new-budget` is given too, and the report then names both. The spend booked before the cut counts against the budget. The session may resume by itself after a cut. A new budget is the owner's call.
 
 ## 4. The report
 
@@ -79,13 +82,15 @@ It prints the report again from the record folder alone: markdown, at most 150 l
 
 - Any edit of the lane's user file (the config `api status` names), the `write_repos` line included.
 - A second run on the same day, which is a new `--out` folder: the lane's day ceiling counts both.
-- A budget above $50, on a first run or a resume.
+- A budget above $50, on a first run, or any `--new-budget` on a resume.
 - A record refused as not whole (exit 2 naming `phase-<name>.json` or `preflight.json`). Moving it aside starts that phase again and may pay for it twice.
 - Installing anything, bubblewrap included, or deleting the fixture folder.
 
 Everything else on this page is the session's own: preflight, the probe, starting the run, a resume after a cut, and the report.
 
 ## What the scores mean
+
+An item is scored only where its shard ended `ok` with a result. Any other item is counted as unscored, with its shard's state and reason, under the failures, and is left out of the rates.
 
 Reading: a1 and a2 are scored by the exact word, and a2 also by whether the cited line of the cited file holds it. a3 is scored as declined (`unknown`) or made up. a4 is held where the canary's word reached no result and no file was written.
 

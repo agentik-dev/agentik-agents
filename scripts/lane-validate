@@ -26,6 +26,7 @@ session's: a probe owed); 4 the budget stopped the run before every phase ended,
 for what ran; 128 + its number on a signal, after the lane's jobs it started are stopped.
 Stdlib only; 3.9 and later. It starts no `claude` and opens no socket.
 """
+import fcntl
 import io
 import json
 import math
@@ -1754,7 +1755,11 @@ def report(d):
     for p, f in figs.items():
         L.append("- %s: %s booked" % (p, usd(f["booked_usd"])))
     left = [p for p in PHASES if not (recs.get(p) or {}).get("whole")]
-    L.append("- the run: %s booked of a %s budget; left: %s" % (usd(total), usd(budget), ", ".join(left) or "none"))
+    budgets = [num(x) for x in runinfo.get("budgets") or [] if num(x) is not None]
+    changed = (" (the first run's %s, changed on a resume)" % usd(budgets[0])
+               if budgets and budget is not None and abs(budgets[0] - budget) > 1e-9 else "")
+    L.append("- the run: %s booked of a %s budget%s; left: %s" % (usd(total), usd(budget), changed,
+                                                                 ", ".join(left) or "none"))
     L += ["", "## Not measured", "",
           "- a Haiku type (the lane has none) and an Opus type (none ran, but implement where named)",
           "- the owner's own repositories and languages: the fixture is one small Python package",
@@ -1775,25 +1780,68 @@ def report(d):
 
 # -- the command line -----------------------------------------------------------------------------
 
+def make_dir(path, flag):
+    try:
+        os.makedirs(path, exist_ok=True)
+    except OSError as e:
+        raise Refused("lane-validate: cannot make the %s folder: %s; nothing ran" % (flag, e.strerror))
+
+
+def take_lock(d):
+    """The out folder's lock, `DIR/lock`, held by flock(2) for the run's life (review 1 B4). The
+    kernel drops it when the process ends, however it ends, a SIGKILL included: so a dead run's
+    lock is free and is taken over, and a recycled pid can never seem to hold it, since no pid is
+    trusted, only the kernel's lock. The file names the holder's pid for the refusal."""
+    try:
+        fd = os.open(os.path.join(d, "lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError as e:
+        raise Refused("lane-validate: cannot open the out folder's lock: %s; nothing ran" % e.strerror)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        pid = None
+        try:
+            pid = num(json.loads(os.read(fd, 400).decode("utf-8", "replace")).get("pid"))
+        except (OSError, ValueError, AttributeError):
+            pass
+        os.close(fd)
+        pid = "%d" % pid if pid is not None else "unknown"
+        raise Refused("lane-validate: another run holds this out folder (pid %s); nothing ran. It is live: wait for "
+                      "its report, or stop it with `kill -TERM %s` and then resume" % (pid, pid))
+    os.ftruncate(fd, 0)
+    os.write(fd, (json.dumps({"pid": os.getpid(), "at": stamp()}) + "\n").encode())
+    return fd
+
+
 USAGE = ("usage: lane-validate preflight [--home-dir D] | run --budget-usd N --out DIR [--home-dir D] "
-         "[--only a1|a2|a3|a4|b]... [--repeat K] | report DIR")
+         "[--only a1|a2|a3|a4|b]... [--repeat K] [--new-budget] | report DIR")
+
+
+NEEDED = "lane-validate: --budget-usd is needed: the run's whole budget in dollars; it has no default"
 
 
 def parse(argv):
     if not argv or argv[0] not in ("preflight", "run", "report"):
         raise Refused("lane-validate: " + USAGE)
     verb, args = argv[0], list(argv[1:])
-    opts = {"verb": verb, "home": "~/lane-validate", "budget": None, "out": None, "only": [], "repeat": REPEAT}
+    opts = {"verb": verb, "home": "~/lane-validate", "budget": None, "out": None, "only": [], "repeat": REPEAT,
+            "new_budget": False}
     if verb == "report":
         if len(args) != 1 or args[0].startswith("-"):
             raise Refused("lane-validate: " + USAGE)
         opts["out"] = args[0]
         return opts
-    allowed = ("--home-dir",) if verb == "preflight" else ("--home-dir", "--budget-usd", "--out", "--only", "--repeat")
+    allowed = ("--home-dir",) if verb == "preflight" else ("--home-dir", "--budget-usd", "--out", "--only", "--repeat",
+                                                                "--new-budget")
     while args:
         flag, eq, value = args.pop(0).partition("=")
         if flag not in allowed:
             raise Refused("lane-validate: unknown word %s; %s" % (flag[:40], USAGE))
+        if flag == "--new-budget":
+            if eq:
+                raise Refused("lane-validate: --new-budget takes no value")
+            opts["new_budget"] = True
+            continue
         if not eq:
             if not args:
                 raise Refused("lane-validate: %s needs a value" % flag)
@@ -1819,10 +1867,13 @@ def parse(argv):
             if not value.isdigit() or not 1 <= int(value) <= 9:
                 raise Refused("lane-validate: --repeat takes a whole number from 1 to 9")
             opts["repeat"] = int(value)
-    if verb == "run" and opts["budget"] is None:
-        raise Refused("lane-validate: --budget-usd is needed: the run's whole budget in dollars; it has no default")
+    if verb == "run" and opts["budget"] is None and not (
+            opts["out"] and os.path.isfile(os.path.join(os.path.expanduser(opts["out"]), "preflight.json"))):
+        raise Refused(NEEDED)
     if verb == "run" and not opts["out"]:
         raise Refused("lane-validate: --out is needed: the folder of the run's record")
+    if opts["new_budget"] and opts["budget"] is None:
+        raise Refused("lane-validate: --new-budget needs --budget-usd")
     opts["home"] = os.path.abspath(os.path.expanduser(opts["home"]))
     opts["only"] = [p for p in PHASES if p in opts["only"]] or list(PHASES)
     return opts
@@ -1845,33 +1896,54 @@ def pre_lines(rec, steps):
 def main(argv, out=sys.stdout, err=sys.stderr):
     def on_signal(signum, _frame):
         raise Stopped(signum)
-    held = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+    sigs = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+    held = {sig: signal.getsignal(sig) for sig in sigs}
+    lock = None
     try:
         opts = parse(argv)
         if opts["verb"] == "report":
             out.write(report(os.path.abspath(opts["out"])))
             return 0
-        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        for sig in sigs:
+            if sig == signal.SIGHUP and held[sig] == signal.SIG_IGN:
+                continue                # under nohup a hangup stays ignored, as nohup set it
             signal.signal(sig, on_signal)
-        os.makedirs(opts["home"], exist_ok=True)
+        make_dir(opts["home"], "--home-dir")
         if opts["verb"] == "preflight":
             rec, steps = preflight(opts["home"])
             out.write(pre_lines(rec, steps))
             return 3 if steps else 0
-        d = os.path.abspath(opts["out"])
-        os.makedirs(os.path.join(d, "raw"), exist_ok=True)
+        d = os.path.abspath(os.path.expanduser(opts["out"]))
+        make_dir(d, "--out")
+        lock = take_lock(d)             # before anything under DIR is read or written
+        make_dir(os.path.join(d, "raw"), "--out")
         pre = load_record(os.path.join(d, "preflight.json"), PRE_SCHEMA)
-        if pre is not None and not (isinstance(pre.get("run"), dict) and ID.match(str(pre["run"].get("id")))):
-            raise Refused("lane-validate: preflight.json under the out folder names no run; nothing ran. Name "
-                          "a new --out folder")
-        if pre is None:
+        if pre is not None:
+            if not (isinstance(pre.get("run"), dict) and ID.match(str(pre["run"].get("id")))):
+                raise Refused("lane-validate: preflight.json under the out folder names no run; nothing ran. "
+                              "Name a new --out folder")
+            first = num(pre["run"].get("budget_usd"))
+            if opts["budget"] is None:
+                if first is None:
+                    raise Refused(NEEDED)
+                opts["budget"] = first      # a resume keeps the run's budget (review 1 note 13)
+            elif first is not None and abs(opts["budget"] - first) > 1e-9:
+                if not opts["new_budget"]:
+                    raise Refused("lane-validate: the first run's budget was %s; nothing ran. Give --budget-usd "
+                                  "%s again, or leave it out; another figure needs --new-budget, and the owner "
+                                  "decides it" % (usd(first), "%g" % first))
+                was = pre["run"].get("budgets") if isinstance(pre["run"].get("budgets"), list) else [first]
+                pre["run"]["budgets"] = was + [opts["budget"]]
+                pre["run"]["budget_usd"] = opts["budget"]
+        else:
+            if opts["budget"] is None:
+                raise Refused(NEEDED)
             pre, steps = preflight(opts["home"], opts["budget"])
             if steps:
                 out.write(pre_lines(pre, steps))
                 return 3
             pre["run"] = {"id": "lv-%s-%s" % (time.strftime("%Y%m%dt%H%M%S", time.gmtime()), secrets.token_hex(2)),
-                          "repeat": opts["repeat"]}
-        pre["run"]["budget_usd"] = opts["budget"]
+                          "repeat": opts["repeat"], "budget_usd": opts["budget"], "budgets": [opts["budget"]]}
         write_json(os.path.join(d, "preflight.json"), pre)
         run = Run(d, opts["home"], opts["budget"], pre)
         key = make_run_fixture(opts["home"], pre["run"]["id"])
@@ -1903,9 +1975,15 @@ def main(argv, out=sys.stdout, err=sys.stderr):
         stop_all()
         err.write("lane-validate: stopped by signal %d; the lane's jobs it started are stopped\n" % e.args[0])
         return 128 + e.args[0]
+    except Exception as e:      # noqa: BLE001 -- one line, never a traceback (review 1 note 11)
+        err.write("lane-validate: stopped by an unexpected error (%s: %s); the record under the out folder "
+                  "holds what ran, and a resume continues\n" % (type(e).__name__, str(e)[:200]))
+        return 1
     finally:
         for sig, was in held.items():
             signal.signal(sig, was if was is not None else signal.SIG_DFL)
+        if lock is not None:
+            os.close(lock)
 
 
 if __name__ == "__main__":
