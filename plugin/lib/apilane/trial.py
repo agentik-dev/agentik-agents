@@ -17,7 +17,7 @@ import stat
 SUFFIX = "-trial"
 # design 3 F20 and the refuter's N5: no colour, no external diff, no text conversion, no renames
 DIFF = ("diff", "-U0", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
-        "--inter-hunk-context=0")
+        "--inter-hunk-context=0", "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/")
 RAW = ("diff", "--raw", "-z", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames")
 # design 3 F21 and N4: no rerere cache, no renormalising filter pass, no signing, no stat
 MERGE = ("-c", "rerere.enabled=false", "-c", "merge.renormalize=false", "merge", "--no-ff",
@@ -34,32 +34,84 @@ def _held(lock):
 # -- the overlap report --------------------------------------------------------------------------
 
 def _raw_names(out):
-    """The paths of `diff --raw -z`, in its order: a field of metadata, then one path."""
+    """The paths of `diff --raw -z`, as bytes, in its order: a field of metadata, then one
+    path."""
     parts = out.split(b"\0")
     names, i = [], 0
     while i < len(parts):
         if parts[i].startswith(b":") and i + 1 < len(parts):
-            names.append(os.fsdecode(parts[i + 1]))
+            names.append(parts[i + 1])
             i += 2
         else:
             i += 1
     return names
 
 
+ESCAPES = {b"n": b"\n", b"t": b"\t", b'"': b'"', b"\\": b"\\", b"a": b"\a", b"b": b"\b",
+           b"f": b"\f", b"r": b"\r", b"v": b"\v"}
+
+
+def _unquote(text):
+    """(path, rest) of a C-quoted path at the start of `text`, as git writes one, else None."""
+    out, i = bytearray(), 1
+    while i < len(text):
+        c = text[i:i + 1]
+        if c == b'"':
+            return bytes(out), text[i + 1:]
+        if c == b"\\":
+            nxt = text[i + 1:i + 2]
+            if nxt in ESCAPES:
+                out += ESCAPES[nxt]
+                i += 2
+                continue
+            digits = text[i + 1:i + 4]
+            if len(digits) == 3 and all(48 <= d <= 55 for d in digits):
+                out.append(int(digits, 8))
+                i += 4
+                continue
+            return None
+        out += c
+        i += 1
+    return None
+
+
+def _header_path(line):
+    """The one path of a `diff --git a/<p> b/<p>` line (renames are off, so both sides name it),
+    as bytes, or None where the line cannot be read so (B1)."""
+    rest = line[len(b"diff --git "):]
+    if rest.startswith(b'"'):
+        a = _unquote(rest)
+        if a is None or not a[1].startswith(b' "'):
+            return None
+        b = _unquote(a[1][1:])
+        if b is None or b[1] or not a[0].startswith(b"a/") or b[0] != b"b/" + a[0][2:]:
+            return None
+        return a[0][2:]
+    n = len(rest) - 5
+    if n < 2 or n % 2:
+        return None
+    p = rest[2:2 + n // 2]
+    return p if rest == b"a/" + p + b" b/" + p else None
+
+
 def _hunks(out):
-    """One list a file of `diff -U0`, in its order: each hunk's (start, count, heading). A file
-    line starts `diff --git `; a hunk line `@@ `; no line of content starts with either."""
-    files = []
+    """{path bytes: hunks} of `diff -U0`, each hunk's (start, count, heading), every section of
+    a path joined (a typechange prints two), and the count of sections whose header could not be
+    read. A file line starts `diff --git `; a hunk line `@@ `; no line of content starts with
+    either."""
+    files, cur, bad = {}, None, 0
     for line in out.split(b"\n"):
         if line.startswith(b"diff --git "):
-            files.append([])
-        elif line.startswith(b"@@ ") and files:
+            path = _header_path(line)
+            cur = files.setdefault(path, []) if path is not None else None
+            bad += path is None
+        elif line.startswith(b"@@ ") and cur is not None:
             m = HUNK.match(line)
             if m:
                 count = 1 if m.group(2) is None else int(m.group(2))
-                files[-1].append((int(m.group(1)), count,
-                                  m.group(3).decode("utf-8", "replace").strip()))
-    return files
+                cur.append((int(m.group(1)), count,
+                            m.group(3).decode("utf-8", "replace").strip()))
+    return files, bad
 
 
 def _span(start, count):
@@ -72,23 +124,28 @@ def _span(start, count):
 
 
 def files_of(repo, from_sha, head, paths=None):
-    """{path: (spans, headings)} of one helper's change from the base; `spans` None where the
-    file has no hunk (a binary, a mode change), which reads as changed whole. Where git cannot
-    say, each of the record's `paths` reads as changed whole."""
+    """{path: (spans, headings, paired)} of one helper's change from the base; `spans` None where
+    the file has no hunk (a binary, a mode change), which reads as changed whole. Each patch
+    section is paired to its raw entry by its own header (B1); a raw entry no section names
+    reads changed whole with `paired` False. Where git cannot say, each of the record's `paths`
+    reads as changed whole."""
     from apilane import write as _write
     rc1, raw, _e = _write.git(repo, *(RAW + (from_sha, head, "--")))
     rc2, patch, _e = _write.git(repo, *(DIFF + (from_sha, head, "--")))
     if rc1 != 0 or rc2 != 0:
-        return {p: (None, set()) for p in paths or ()}
-    names, hunks = _raw_names(raw), _hunks(patch)
-    if len(names) != len(hunks):    # the two lists do not pair: every file reads whole
-        return {n: (None, set()) for n in names}
+        return {p: (None, set(), False) for p in paths or ()}
+    hunks, _bad = _hunks(patch)
     out = {}
-    for name, got in zip(names, hunks):
+    for raw_name in _raw_names(raw):
+        name = os.fsdecode(raw_name)
+        if raw_name not in hunks:
+            out[name] = (None, set(), False)
+            continue
+        got = hunks[raw_name]
         if not got:
-            out[name] = (None, set())
+            out[name] = (None, set(), True)
         else:
-            out[name] = ([_span(s, c) for s, c, _h in got], {h for _s, _c, h in got if h})
+            out[name] = ([_span(s, c) for s, c, _h in got], {h for _s, _c, h in got if h}, True)
     return out
 
 
@@ -106,7 +163,7 @@ def overlap(repo, from_sha, helpers):
     by_path = {}
     for branch, files in read:
         for path, got in files.items():
-            by_path.setdefault(path, []).append((branch, got[0], got[1]))
+            by_path.setdefault(path, []).append((branch, got[0], got[1], got[2]))
     out = []
     for path in sorted(by_path):
         got = by_path[path]
@@ -114,12 +171,13 @@ def overlap(repo, from_sha, helpers):
             continue
         meet = any(_meet(a[1], b[1]) for i, a in enumerate(got) for b in got[i + 1:])
         seen, shared = set(), set()
-        for _b, _s, heads in got:
+        for _b, _s, heads, _p in got:
             shared |= seen & heads
             seen |= heads
         headings = sorted(_write.shown(h) for h in shared)
-        out.append({"path": _write.shown(path), "helpers": [b for b, _s, _h in got],
-                    "meet": meet, "whole": [b for b, s, _h in got if s is None],
+        out.append({"path": _write.shown(path), "helpers": [g[0] for g in got],
+                    "meet": meet, "whole": [g[0] for g in got if g[1] is None],
+                    "unpaired": [g[0] for g in got if not g[3]],
                     "headings": headings, "flagged": meet or bool(headings)})
     return {"helpers": [h["branch"] for h in helpers], "files": out}
 

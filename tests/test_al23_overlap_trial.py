@@ -10,8 +10,10 @@ copy and the probe's verdict injected; the check's commands are real child proce
 """
 import json
 import os
+import subprocess
 import sys
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -339,6 +341,193 @@ class PinTest(al20.Writers):
         self.assertIn('"overlap": null', now["cli"]["json"]["stdout"])
         self.assertEqual(json.dumps(but_al23(now), sort_keys=True, indent=1),
                          json.dumps(pin, sort_keys=True, indent=1))
+
+
+
+# -- build 2: review 1's four blocks and note 3 --------------------------------------------------
+
+class PairingTest(Several):
+    """B1: a patch section is paired to its raw entry by its own header."""
+
+    def branches_of(self, extra):
+        al9b.put(os.path.join(self.repo, "z.txt"), TEN)
+        self.git("add", "z.txt")
+        self.git("update-index", "--add", "--cacheinfo",
+                 "160000,%s,sub" % self.git("rev-parse", "HEAD"))
+        self.git("commit", "-q", "-m", "sub and z")
+        base = self.git("rev-parse", "HEAD")
+        heads = []
+        for n in (1, 2):
+            self.git("checkout", "-q", "-b", "p%d" % n, base)
+            edit(self.repo, "n.txt", 3, "changed %d" % n)
+            if n == 1:
+                extra(base)
+            self.git("add", "-A", "--", "n.txt", "z.txt", "f")
+            self.git("commit", "-q", "-m", "p%d" % n)
+            heads.append({"branch": "p%d" % n, "head": self.git("rev-parse", "HEAD")})
+        self.git("checkout", "-q", "main")
+        return base, heads
+
+    def test_a_gitlink_and_a_typechange_under_each_diff_submodule(self):
+        from apilane import trial as T
+        al9b.put(os.path.join(self.repo, "f"), "x\n")
+        self.git("add", "f")
+
+        def h1(base):
+            self.git("update-index", "--cacheinfo", "160000,%s,sub" % base)
+            os.remove(os.path.join(self.repo, "f"))
+            os.symlink("n.txt", os.path.join(self.repo, "f"))
+        base, heads = self.branches_of(h1)
+        for mode in (None, "log", "diff"):
+            if mode:
+                self.git("config", "diff.submodule", mode)
+            got = {f["path"]: f for f in T.overlap(self.repo, base, heads)["files"]}
+            n = got["n.txt"]
+            self.assertEqual((n["meet"], n["whole"], n["flagged"], n["unpaired"]),
+                             (True, [], True, []), (mode, got))
+
+    def test_a_far_edit_beside_a_typechange_is_listed_and_not_flagged(self):
+        from apilane import trial as T
+        al9b.put(os.path.join(self.repo, "f"), "x\n")
+        self.git("add", "f")
+
+        def h1(base):
+            os.remove(os.path.join(self.repo, "f"))
+            os.symlink("n.txt", os.path.join(self.repo, "f"))
+            edit(self.repo, "z.txt", 9, "far")
+        base, heads = self.branches_of(h1)
+        heads[1]["head"] = self.git("rev-parse", "p2")
+        self.git("checkout", "-q", "p2")
+        edit(self.repo, "z.txt", 2, "near the top")
+        self.git("commit", "-q", "-am", "p2 z")
+        self.git("checkout", "-q", "main")
+        heads[1]["head"] = self.git("rev-parse", "p2")
+        got = {f["path"]: f for f in T.overlap(self.repo, base, heads)["files"]}
+        self.assertEqual((got["z.txt"]["whole"], got["z.txt"]["flagged"]), ([], False), got)
+
+
+class TrialErrorTest(Several):
+    """B2: a raise in the trial keeps what it made, and the lines name it."""
+
+    def raised(self, where):
+        from apilane import trial as T, write as Wm
+        real_routed, real_git, seen = T.routed, Wm.git, {"routed": 0, "merge": 0}
+
+        def routed(path):
+            seen["routed"] += 1
+            if (where, seen["routed"]) in (("before", 1), ("after", 2)):
+                raise OSError("made-up")
+            return real_routed(path)
+
+        def git(path, *args):
+            if "merge" in args and "--no-ff" in args:
+                seen["merge"] += 1
+                if where == "between" and seen["merge"] == 2:
+                    raise OSError("made-up")
+            return real_git(path, *args)
+        with mock.patch.object(T, "routed", routed), mock.patch.object(Wm, "git", git):
+            _r, obj = self.run_job({1: lambda t: edit(t, "n.txt", 2, "one"),
+                                    2: lambda t: edit(t, "n.txt", 9, "two")})
+        return obj["trial"], M.trial_lines(obj)
+
+    def test_a_raise_before_worktree_add(self):
+        t, lines = self.raised("before")
+        self.assertEqual((t["verify"]["why"], t["branch"]), ("error:OSError", "c1-trial"), t)
+        self.assertEqual(lines, ["trial: ended on an error (error:OSError)"])
+        self.assertNotIn("c1-trial", self.branches())
+
+    def run_lines(self, lines):
+        for line in lines[1:]:
+            argv = line.split(": ", 1)[1].split()
+            self.assertEqual(subprocess.run(argv, capture_output=True).returncode, 0, line)
+
+    def test_a_raise_after_worktree_add(self):
+        t, lines = self.raised("after")
+        self.assertEqual((t["verify"]["why"], t["worktree"], t["merged"]),
+                         ("error:OSError", os.path.join(self.repo, ".claude", "worktrees",
+                                                        "c1-trial"), []), t)
+        self.assertEqual(lines[0], "trial: ended on an error (error:OSError)")
+        self.assertEqual(len(lines), 3, lines)
+        self.run_lines(lines)
+        self.assertNotIn("c1-trial", self.branches())
+
+    def test_a_raise_between_two_merges(self):
+        t, lines = self.raised("between")
+        self.assertEqual((t["verify"]["why"], t["merged"]), ("error:OSError", ["c1-01"]), t)
+        self.assertEqual(self.git("rev-parse", "c1-trial"), t["head"])
+        self.assertEqual(len(lines), 3, lines)
+        self.run_lines(lines)
+
+
+class StaleTest(Several):
+    """B3: a registration at the trial path skips `taken` before `worktree add`."""
+
+    def test_a_stale_registration_leaves_no_branch(self):
+        tree = os.path.join(self.repo, ".claude", "worktrees", "c1-trial")
+        self.git("worktree", "add", "-q", "-b", "c1-trial", tree, "main")
+        import shutil
+        shutil.rmtree(tree)
+        self.git("update-ref", "-d", "refs/heads/c1-trial")
+        _r, obj = self.run_job({1: lambda t: edit(t, "n.txt", 2, "one"),
+                                2: lambda t: edit(t, "n.txt", 9, "two")})
+        self.assertEqual(obj["trial"]["skipped"], "taken", obj["trial"])
+        self.assertNotIn("c1-trial", self.branches())
+        self.git("worktree", "prune")
+        code, _f = code_of(F.plan, self.wjob(2, id="c1-trial-x"), lane=self.lane(),
+                           roots=self.roots, check_dirs=lambda d, home: list(d))
+        self.assertIsNone(code)
+        self.assertIsNone(_r.overlap.get("error"))
+
+
+class HaltTest(Several):
+    """B4: a halt that cut the merges, and one during the check."""
+
+    def test_a_halt_after_the_first_merge(self):
+        from apilane import trial as T
+        real, calls = T.run, {"n": 0}
+
+        def bounded():
+            calls["n"] += 1
+            return calls["n"] >= 3
+
+        with mock.patch.object(T, "run", lambda **k: real(**dict(k, bounded=bounded))):
+            _r, obj = self.run_job({n: (lambda n: lambda t: al9b.put(
+                os.path.join(t, "h%d.txt" % n), "x\n"))(n) for n in (1, 2, 3)})
+        t = obj["trial"]
+        self.assertEqual((t["merged"], t["untried"], t["verify"]["why"]),
+                         (["c1-01"], ["c1-02", "c1-03"], "skipped:bound"), t)
+        self.assertIn("merged 1 of 3", M.trial_lines(obj)[0])
+        self.assertIn("not tried: c1-02, c1-03", M.trial_lines(obj)[0])
+
+    def test_a_halt_during_the_check_keeps_the_merges(self):
+        from apilane import verify as V
+        real = V._check_once
+
+        def once(ctx, slot, *a, **k):
+            if slot is None:
+                ctx.stop.set()
+            return real(ctx, slot, *a, **k)
+        job = self.wjob(check={"commands": [["true"]]})
+        with mock.patch.object(V, "_check_once", once):
+            _r, obj = self.run_job({n: (lambda n: lambda t: al9b.put(
+                os.path.join(t, "h%d.txt" % n), "x\n"))(n) for n in (1, 2)}, job=job)
+        t = obj["trial"]
+        self.assertEqual((t["merged"], t["untried"], t["verify"]["why"]),
+                         (["c1-01", "c1-02"], [], "stopped"), t)
+
+
+class LongTest(Several):
+    """Review 1 note 3: the sentence's figures add up with the trial's term."""
+
+    def test_the_job_long_check_sentence_counts_the_trial(self):
+        job = self.wjob(2, check={"commands": [["true"]], "wall_sec": 600, "rounds": 3},
+                        timeout_sec=3600 * 9)
+        code, fields = code_of(RUNS.check_bound, job, self.lane())
+        self.assertEqual(code, "job.long.check")
+        text = M.say(code, **fields)
+        self.assertIn("then the trial merge's check of 600 s", text)
+        self.assertEqual(float(fields["rounds"]) * float(fields["helper"]) + 600,
+                         float(fields["bound"]))
 
 
 if __name__ == "__main__":
