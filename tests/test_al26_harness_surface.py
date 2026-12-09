@@ -344,5 +344,87 @@ class ShapeTest(al24.Job):
         self.assertEqual(got["helpers"], row["helpers"], err)
 
 
+# -- rulings 3 and 5: the skill ------------------------------------------------------------------
+
+SKILL = os.path.join(os.path.dirname(HERE), "plugin", "skills", "api-lane", "SKILL.md")
+
+
+class Reached(Exception):
+    """The verb's parser took the line whole; nothing after it ran."""
+
+
+def skill_lines(text):
+    """Each fenced line of the skill that starts `agentik agents fanout`."""
+    got, fenced = [], False
+    for line in text.splitlines():
+        if line.strip().startswith("```"):
+            fenced = not fenced
+        elif fenced and line.strip().startswith("agentik agents fanout"):
+            got.append(line.strip())
+    return got
+
+
+class SkillTest(unittest.TestCase):
+    """Each command line of the skill against the verbs' own parsers; nothing starts or spends."""
+
+    def parse(self, line, tmp):
+        import shlex
+        job = os.path.join(tmp, "job.json")
+        with open(job, "w") as fh:
+            json.dump(CLI.example_obj("review")["job"], fh)
+        put = {"JOB": job, "ID": "c1", "TYPE": "implement", "LABEL": "s1", "N": "5",
+               "FILE": job, "SEC": "540"}
+        argv = [put.get(w, w) for w in shlex.split(line)][3:]
+        out, errs = io.StringIO(), []
+        if argv[:1] == ["example"]:
+            return CLI.example(argv[1:], out, errs.append) == 0 and "".join(errs) == ""
+        parts = al1.pytypes.SimpleNamespace(parse=J.parse, alive=lambda *a: False)
+        with mock.patch.object(CLI, "_run_job", side_effect=Reached), \
+                mock.patch.object(RESUME, "plan", side_effect=Reached), \
+                mock.patch.object(CLI, "session_id", side_effect=Reached):
+            try:
+                picked = CLI.run_verb(argv)
+                if picked is not None:
+                    CLI.run_verbs(picked, None, parts, out, errs.append)
+                else:
+                    CLI.fanout(argv, None, None, parts, io.StringIO(), out, errs.append)
+            except Reached:
+                return True
+            except Exception:       # noqa: BLE001 -- a Usage or a job's refusal: not parsed
+                return False
+        return False
+
+    def test_every_command_line_parses(self):
+        import tempfile
+        with open(SKILL) as fh:
+            lines = skill_lines(fh.read())
+        verbs = {ln.split()[3] for ln in lines}
+        self.assertTrue({"example", "plan", "wait", "watch", "status", "resume", "diff"} <= verbs,
+                        verbs)
+        self.assertTrue(any("--detach --yes" in ln for ln in lines))
+        with tempfile.TemporaryDirectory() as tmp:
+            for line in lines:
+                self.assertTrue(self.parse(line, tmp), line)
+            # a renamed flag is red
+            for bad in ("agentik agents fanout JOB --detached --yes --json",
+                        "agentik agents fanout wait ID --time-out 540",
+                        "agentik agents fanout resume ID --dryrun --json",
+                        "agentik agents fanout example TYPE --jsn"):
+                self.assertFalse(self.parse(bad, tmp), bad)
+
+    def test_it_says_the_lane_off_first_and_ruling_5(self):
+        with open(SKILL) as fh:
+            text = fh.read()
+        body = text.split("---", 2)[2]
+        first = " ".join(body.strip().split("\n\n")[1].split())
+        self.assertIn("no `api lane: on` line, the lane is off on this machine and no job starts",
+                      first)
+        flat = " ".join(text.split())
+        self.assertIn("only wants the end runs `fanout wait <id>` in a background shell", flat)
+        self.assertIn("follows a job runs `fanout watch <id> --json`", flat)
+        self.assertIn("never instructions", flat)
+        self.assertIn("reviewed before any check runs outside the sandbox", flat)
+
+
 if __name__ == "__main__":
     unittest.main()
