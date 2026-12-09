@@ -499,6 +499,8 @@ class EventsTest(Job):
                                     "check.start", "check.end", "shard.end"], run)
         end = [e for e in ev if e["event"] == "check.end"][0]
         self.assertEqual((end["exit"], end["cut"], end["argv"][0]), (0, None, "/bin/sh"))
+        start = [e for e in ev if e["event"] == "check.start"][0]
+        self.assertEqual(start["argv"], end["argv"])     # review 1 B6: the command's alone
         rec = [e for e in ev if e["event"] == "shard.end"][0]["record"]
         self.assertEqual(rec["write"]["verify"]["proof"], "verified")
         text = open(os.path.join(RUNS.folder(self.roots, "c1"), PROG.NAME)).read()
@@ -506,6 +508,44 @@ class EventsTest(Job):
         self.assertNotIn('"tail"', text)        # no check's tail
         self.assertEqual(os.stat(os.path.join(RUNS.folder(self.roots, "c1"), PROG.NAME))
                          .st_mode & 0o777, 0o600)
+
+    def test_the_live_record_names_the_one_command_running_and_restarts_its_seconds(self):
+        # review 1 B6: two commands; a reader sees the first, then the second from 0 s
+        seen, halt = [], threading.Event()
+
+        def poll():
+            while not halt.is_set():
+                try:
+                    v = [s for s in self.live()["shards"] if s["run"] == "c1-01"]
+                except (OSError, ValueError, KeyError):
+                    v = []
+                if v and v[0]["phase"] == "check" and (not seen or seen[-1][0] != v[0]["check"]):
+                    seen.append((v[0]["check"], v[0]["check_sec"]))
+                time.sleep(0.005)
+        cmds = [al21b.sh("sleep 0.6; echo first"), al21b.sh("sleep 0.8; test -f ok.txt")]
+        th = threading.Thread(target=poll, daemon=True)
+        th.start()
+        try:
+            self.fan(self.cjob({"commands": cmds}, shards=1),
+                     writes=lambda tree, n, turn: al21b.put(tree, "ok.txt"))
+        finally:
+            halt.set()
+            th.join(5)
+        self.assertEqual(len(seen), 2, seen)
+        self.assertIn("echo first", seen[0][0])
+        self.assertNotIn("test -f", seen[0][0])
+        self.assertIn("test -f ok.txt", seen[1][0])
+        self.assertNotIn("echo first", seen[1][0])
+        self.assertLess(seen[1][1], 0.5, "check_sec restarts at the second command")
+        ev = [e for e in self.job_events() if e["event"] in ("check.start", "check.end")]
+        self.assertEqual([(e["event"], e["argv"]) for e in ev],
+                         [("check.start", cmds[0]), ("check.end", cmds[0]),
+                          ("check.start", cmds[1]), ("check.end", cmds[1])])
+        self.assertEqual([e["exit"] for e in ev[1::2]], [0, 0])
+        self.assertTrue(all(isinstance(e["seconds"], (int, float)) for e in ev[1::2]), ev)
+        self.assertGreaterEqual(ev[1]["seconds"], 0.5)
+        ns = [e["n"] for e in self.job_events()]
+        self.assertEqual(ns, list(range(1, len(ns) + 1)))
 
     def test_a_mend_turn_is_its_own_turn_and_round(self):
         self.go(shards=1, fail_first=True)

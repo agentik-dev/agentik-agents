@@ -20,6 +20,7 @@ import json
 import os
 import stat
 import threading
+import time
 import types as _pytypes
 
 WHYS = ("no-check", "empty", "refused", "failed", "cut:wall", "cut:memory", "rounds", "budget",
@@ -298,17 +299,39 @@ def _steps(ctx, slot, state, box):
             return done(dict(rec, commit="refused:git"), None)
         if not _acquire(ctx):
             return done(settle("ok"), "stopped")
-        ctx.progress(slot, phase="check", check=" ".join(_shown(a) for a in commands)[:200])
-        ctx.event("check.start", run=slot.run, round=end["made"] + 1,
-                  argv=[list(a) for a in commands])
+        round_no = end["made"] + 1
+        ctx.progress(slot, phase="check", check=_shown(commands[0])[:200] if commands else None)
+        told = {"start": 0, "end": 0, "t0": None, "argv": None}
+
+        def started(n, argv):
+            # al24 review 1 B6: the view names the one command running and counts its seconds
+            # from its start; each command has its own check.start, and the one before it, which
+            # a check runs past only on exit 0 and no cut, has its check.end first
+            from apilane import check as _check
+            now = time.monotonic()
+            if n > 1 and told["start"] == n - 1 and told["end"] == n - 2:
+                ctx.event("check.end", run=slot.run, round=round_no, argv=told["argv"], exit=0,
+                          cut=None, seconds=round(now - told["t0"], 3),
+                          log=os.path.join(os.path.realpath(run_dir), _check.LOG,
+                                           "round-%d-%d.log" % (round_no, n - 1)))
+                told["end"] = n - 1
+            ctx.progress(slot, phase="check", check=_shown(argv)[:200])
+            ctx.event("check.start", run=slot.run, round=round_no, argv=list(argv))
+            told.update(start=n, t0=now, argv=list(argv))
         try:
-            results, code = _check_once(ctx, slot, commands, tree, run_dir, end["made"] + 1)
+            results, code = _check_once(ctx, slot, commands, tree, run_dir, round_no,
+                                        started=started)
         finally:
             _release(ctx)
-        for r in results:
-            ctx.event("check.end", run=slot.run, round=end["made"] + 1, argv=r.get("argv"),
-                      exit=r.get("exit"), cut=r.get("cut"), seconds=r.get("seconds"),
-                      log=r.get("log"))
+        for i, r in enumerate(results, 1):     # what the callback did not say, from the records
+            if i > told["start"]:
+                ctx.event("check.start", run=slot.run, round=round_no, argv=r.get("argv"))
+                told["start"] = i
+            if i > told["end"]:
+                ctx.event("check.end", run=slot.run, round=round_no, argv=r.get("argv"),
+                          exit=r.get("exit"), cut=r.get("cut"), seconds=r.get("seconds"),
+                          log=r.get("log"))
+                told["end"] = i
         end["made"] += 1
         end["last"] = results
         if any(r.get("cut") == "leak" for r in results):
@@ -420,7 +443,7 @@ def _release(ctx):
     ctx.sem.release()
 
 
-def _check_once(ctx, slot, commands, tree, run_dir, round_no):
+def _check_once(ctx, slot, commands, tree, run_dir, round_no, started=None):
     """(records, code): one run of the commands, and the code of the lane's refusal where the
     runner refused (B2), else None. A refusal keeps the records of the commands that ran (N4)
     and is the round's last record, under the refused command's own argv (B3)."""
@@ -430,7 +453,7 @@ def _check_once(ctx, slot, commands, tree, run_dir, round_no):
                              dirs=list(getattr(ctx.job, "dirs", ()) or ()), env=ctx.env,
                              wall_sec=ctx.wall_sec, memory_mb=ctx.memory_mb, round_no=round_no,
                              key=ctx.key, wrap=ctx.wrap, stop=ctx.stop,
-                             home=ctx.roots.home), None
+                             home=ctx.roots.home, started=started), None
     except _check.CheckError as e:
         n = e.fields.get("number")
         if isinstance(n, int) and 0 < n <= len(commands):

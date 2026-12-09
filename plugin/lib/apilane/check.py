@@ -648,8 +648,10 @@ def _one(argv, *, cmd, worktree, log_path, wall_sec, memory_mb, key, stop, grace
 
 def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round_no, key=None,
         wrap=None, stop=None, home=None, path=None, grace_sec=None, sample_sec=SAMPLE_SEC,
-        python=None):
-    """Run `commands` in order in `worktree`, each inside the sandbox; the list of records."""
+        python=None, started=None):
+    """Run `commands` in order in `worktree`, each inside the sandbox; the list of records.
+    `started`, where given, is called at each command's start with its number (from 1) and its
+    argv (al24 review 1 B6); a fault of it never stops the check."""
     from apilane import probe, run as _run, wall
     if wrap is None:
         wrap = wall.wrap
@@ -751,6 +753,11 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
             _folders_hold(given, worktree, check_dir, log_dir, n)
             # a later command's wall is built again, from the folders as the earlier left them
             cmd = cmds[n - 1] if n == 1 else build(argv, folder, n)
+            if started is not None:
+                try:
+                    started(n, list(argv))
+                except Exception:   # noqa: BLE001 -- a view's fault never stops a check
+                    pass
             rec = _one(argv, cmd=cmd, worktree=worktree,
                        log_path=os.path.join(log_dir, "round-%d-%d.log" % (int(round_no), n)),
                        wall_sec=wall_sec, memory_mb=memory_mb, key=key, stop=stop, grace=grace,
