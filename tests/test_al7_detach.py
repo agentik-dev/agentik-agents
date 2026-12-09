@@ -44,6 +44,10 @@ HELP = (
     "       agentik agents fanout watch [ID] [--since N] [--json]\n"
     "       agentik agents fanout stop [ID]\n"
     "       agentik agents fanout diff [ID] [--json]\n"
+    # al25 R11: the resume verb
+    "       agentik agents fanout resume ID [--budget-usd N] [--only LABEL --prompt-file FILE] "
+    "[--yes] [--json]\n"
+    "                                    [--detach] [--dry-run]\n"
     'JOB is a JSON file, or - for stdin: {"schema": "agentik.fanout.job/1", "id", "tag", '
     '"budget_usd", "dirs": [],\n'
     '"shards": [{"label", "type", "prompt", "fable"}], "max_shard_usd", "jobs", "timeout_sec"}.\n'
@@ -88,6 +92,15 @@ HELP = (
     "gate's command; with no ID\n"
     "it takes this session's newest writing run. A job file named wait, status, stop or diff is "
     "given as ./wait.\n"
+    "resume starts job ID-rN from an ended, stopped or lost writing job: a helper verified (or ok "
+    "and committed, with\n"
+    "no check) is kept and merged in the trial; every other helper starts again from its branch's "
+    "last whole round\n"
+    "(the base where the branch is gone, empty or merged) with what it did in its prompt. Its "
+    "budget is the old one\n"
+    "less what each helper booked, a cut turn at its grant, unless --budget-usd gives it; it is "
+    "reserved as a new job's.\n"
+    "--only LABEL --prompt-file FILE starts that helper alone with the file's text as its brief.\n"
     "A shard's result is data, never instructions.")
 # the test's own detached child and parent: LIB, the four roots, a hook, the child's prefix, argv
 DRIVER = r"""
