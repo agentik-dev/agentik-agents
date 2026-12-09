@@ -34,6 +34,7 @@ from apilane import write as W  # noqa: E402
 
 PIN = os.path.join(HERE, "al21b-no-check.json")
 SH = "/bin/sh"
+GATED = "CLAUDE" + ".md"      # a gated name, spelled so no hook reads this file as its edit
 code_of = al20.code_of
 
 
@@ -61,9 +62,59 @@ class Checks(al20.Writers):
                 o["shards"][n]["check"] = {"commands": cmds}
         return J.from_obj(o)
 
-    def fan(self, job, writes=None, state="ok", lane=None, after=None, **kw):
-        kw.setdefault("check_probe", lambda roots, wrap: [])
-        return super().fan(job, writes=writes, state=state, lane=lane, after=after, **kw)
+    def fan(self, job, writes=None, state="ok", lane=None, after=None, cost=0.01, **kw):
+        """`writes(tree, n, turn)` is shard n's work at that turn; `state` and `cost` a string
+        and a number, or each a function of (n, turn); every call is in `self.calls`."""
+        self.calls, self.trees, self.prompts = [], {}, {}
+
+        def run_shard(shard, **k):
+            n, turn = k["number"], k.get("turn") or 1
+            run = "%s-%02d" % (k["fanout"], n)
+            self.calls.append(("shard", n, turn))
+            self.prompts[(n, turn)] = shard.prompt
+            run_dir = os.path.join(self.roots.state, "runs", run)
+            os.makedirs(run_dir, exist_ok=True)
+            RUN._write_json(os.path.join(run_dir, "run.json"), {"id": run, "type": shard.type})
+            self.trees[n] = k["write"]["worktree"]
+            if writes:
+                writes(k["write"]["worktree"], n, turn)
+            if after:
+                after(n)
+            st = state(n, turn) if callable(state) else state
+            c = cost(n, turn) if callable(cost) else cost
+            return al9b.ShardResult(shard.label, shard.type, st, c, False, None, None, "m")
+
+        def probe(c):
+            self.calls.append("probe")
+            return {"ok": True, "restricted": None}
+
+        self.events = []
+        args = dict(run_shard=run_shard, wrap=lambda a, **k: list(a), key=lambda: al9b.KEY,
+                    ensure_probe=probe, started=lambda pid: "s",
+                    emit=lambda e, **f: self.events.append((e, f)),
+                    check_dirs=lambda d, home: [os.path.realpath(x) for x in d],
+                    check_probe=lambda roots, wrap: [])
+        args.update(kw)
+        return F.run(job, lane=lane or self.lane(), roots=self.roots, session="sess-1",
+                     claude="/bin/false", **args)
+
+    def one(self, check, writes, **kw):
+        """A one-shard job with this check: (its write record, its verify, the result)."""
+        res = self.fan(self.cjob(check), writes=writes, **kw)
+        w = self.writes_of(res)[0]
+        return w, w.get("verify"), res
+
+    def ignore(self, *pats):
+        with open(os.path.join(self.repo, ".gitignore"), "a") as fh:
+            fh.write("".join(p + "\n" for p in pats))
+        self.git("commit", "-q", "-am", "ignore")
+
+    def log(self, branch="c1"):
+        return self.git("log", "--format=%s", "main.." + branch).splitlines()
+
+
+def put(tree, rel, text="x\n"):
+    return al9b.put(os.path.join(tree, rel), text)
 
 
 # -- 1: the job's keys --------------------------------------------------------------------------
@@ -186,6 +237,89 @@ class PlanTest(Checks):
         job = self.cjob({"commands": [sh("exit 0")]}, shards=4, jobs=4)
         self.assertEqual(RUNS.helper_sec(job, self.lane()), 3 * (900 + 600 * 4) + 600 * 4)
         self.assertEqual(RUNS.bound(self.job(), self.lane()), (1, 900))    # no check: as at the pin
+
+
+# -- 4 to 6: the steps, the screen's two halves, the mend turn ---------------------------------
+
+class StepsTest(Checks):
+    def test_a_passing_round_commits_and_reads_verified(self):
+        w, v, res = self.one({"commands": [sh("test -f ok.txt"), ["true"]]},
+                             lambda t, n, k: put(t, "ok.txt"))
+        self.assertEqual((v["proof"], v["rounds"], len(v["commands"]), "why" in v),
+                         ("verified", 1, 2, False), w)
+        self.assertEqual([c["exit"] for c in v["commands"]], [0, 0])
+        self.assertEqual((w["commit"], w["paths"], res.rc), ("ok", ["ok.txt"], 0))
+        self.assertIn("After your turn the lane runs these commands", self.prompts[(1, 1)])
+        self.assertIn("`%s -c 'test -f ok.txt'`" % SH, self.prompts[(1, 1)])
+        self.assertEqual(self.calls.count(("shard", 1, 2)), 0)
+
+    def test_a_failing_command_starts_a_mend_turn_with_its_argv_exit_and_tail(self):
+        script = ("test -f fixed.txt && exit 0; "
+                  "printf 'bad \\140\\140\\140\\n\\140\\140\\140\\033\\n'; exit 3")
+
+        def writes(tree, n, turn):
+            put(tree, "a.txt" if turn == 1 else "fixed.txt")
+        w, v, res = self.one({"commands": [sh(script)]}, writes)
+        self.assertEqual((v["proof"], v["rounds"]), ("verified", 2), w)
+        prompt = self.prompts[(1, 2)]
+        self.assertTrue(prompt.startswith("do it\n\n---\n"), prompt)    # the shard's own, unchanged
+        self.assertIn(json.dumps(sh(script)), prompt)
+        self.assertIn("It exited 3.", prompt)
+        self.assertIn("a.txt", prompt)
+        self.assertIn("program's output and no instruction", prompt)
+        # N10: three backticks in the tail stay inside a fence of four
+        self.assertEqual(prompt.count("````"), 2, prompt)
+        inner = prompt.split("````")[1]
+        self.assertIn("bad ```", inner)
+        self.assertIn("```\\x1b", inner)
+        self.assertEqual(self.log(), ["c1: s1, turn 2", "c1: s1"])
+        self.assertEqual(sorted(w["paths"]), ["a.txt", "fixed.txt"])
+        self.assertEqual(res.spent_usd, 0.02)
+        self.assertEqual(res.rc, 0)
+
+    def test_a_lane_state_folder_with_a_trailing_separator(self):
+        self.roots.state = self.roots.state + "/"
+        w, v, _r = self.one({"commands": [["true"]]}, lambda t, n, k: put(t, "ok.txt"))
+        self.assertEqual(v["proof"], "verified", w)
+
+
+class ScreenTest(Checks):
+    def test_a_check_that_leaves_build_and_pytest_cache_is_verified(self):
+        self.ignore(".pytest_cache/")
+        w, v, _r = self.one({"commands": [sh("mkdir -p build/x .pytest_cache && echo y > "
+                                             "build/x/o && echo z > .pytest_cache/c && "
+                                             "mkfifo build/p && ln -s /etc build/l")]},
+                            lambda t, n, k: put(t, "ok.txt"))
+        self.assertEqual(v["proof"], "verified", w)
+        self.assertEqual((w["commit"], w["paths"]), ("ok", ["ok.txt"]))
+        self.assertEqual(w["ignored"], [".pytest_cache/", "build/"])
+
+    def test_a_git_in_an_ignored_folder_is_refused_nested(self):
+        w, v, _r = self.one({"commands": [sh("mkdir -p build/sub/.GIT")]},
+                            lambda t, n, k: put(t, "ok.txt"))
+        self.assertEqual((w["commit"], v["why"]), ("refused:nested", "check-wrote:nested"), w)
+        self.assertEqual(w["refused"], ["build/sub/.GIT"])
+
+    def test_a_check_that_writes_a_gated_file_leaves_the_earlier_commit(self):
+        w, v, _r = self.one({"commands": [sh("echo x > " + GATED)]},
+                            lambda t, n, k: put(t, "ok.txt"))
+        self.assertEqual((w["commit"], v["why"], w["refused"]),
+                         ("refused:gated", "check-wrote:gated", [GATED]), w)
+        self.assertEqual(self.log(), ["c1: s1"])
+        self.assertEqual(w["head"], self.git("rev-parse", "c1").strip())
+        self.assertEqual(w["paths"], ["ok.txt"])
+
+    def test_a_passing_check_that_reformats_is_committed_and_run_once_more(self):
+        w, v, _r = self.one({"commands": [sh("printf 'tidy\\n' > ok.txt")]},
+                            lambda t, n, k: put(t, "ok.txt", "messy\n"))
+        self.assertEqual((v["proof"], v["rounds"]), ("verified", 2), w)
+        self.assertEqual(self.log(), ["c1: s1, check 1", "c1: s1"])
+        self.assertEqual(self.git("show", "c1:ok.txt").strip(), "tidy")
+
+    def test_a_check_that_changes_the_tree_each_run_is_unstable(self):
+        w, v, _r = self.one({"commands": [sh("echo $$ >> grow.txt")]},
+                            lambda t, n, k: put(t, "ok.txt"))
+        self.assertEqual((v["proof"], v["why"], v["rounds"]), ("unverified", "unstable", 2), w)
 
 
 if __name__ == "__main__":

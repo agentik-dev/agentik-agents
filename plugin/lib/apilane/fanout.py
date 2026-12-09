@@ -279,6 +279,8 @@ class _Slot(object):
         self.hold_why = None
         self.made = False       # the lane's `worktree add` made its worktree
         self.roots_state = None
+        self.cmds = None        # its check's commands (al21b)
+        self.turn = None        # (raw, error) of its turns so far
 
 
 class _Run(object):
@@ -300,6 +302,7 @@ class _Run(object):
         self.signame = None
         self.closed = False
         self.last_write = 0.0
+        self.bound_hit = False  # the run passed its bound (al21b R9)
         self.prepare = None     # a writing job's worktree step: None when made, else a reason
         self.settle_one = None  # a writing shard's screen and commit, on its own thread (al20 R5)
         folder = os.path.join(roots.state, "live", session)
@@ -588,6 +591,14 @@ class _Run(object):
             error = e
         with self.cond:
             stopped = slot.booked           # a stop booked it failed, as a single stop does
+        if slot.w is not None and self.settle_one is not None and slot.cmds:
+            # al21b R4: the check's steps, mend turns included, before the shard is booked, so
+            # every turn's cost is its own
+            slot.turn = (raw, error)
+            self.settle_one(slot, "failed" if stopped else _state(raw, error))
+            raw, error = slot.turn
+            self.finish(slot, raw, error)
+            return
         self.finish(slot, raw, error)
         if slot.w is not None and self.settle_one is not None:
             # al20 R5: the screen and the commit on this shard's own thread, once its process
@@ -739,8 +750,18 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
                 check_dirs = wall.check_dirs
             settle_write = settle_write or _write.settle
             lock = threading.Lock()     # every git call that writes in the repo (al20 R5)
+            from apilane import job as _jobmod, verify as _verify
+            ctx = _verify.Context(job=job, lane=lane, roots=roots, key=value, wrap=wrap,
+                                  lock=lock, stop=state.stop, run_shard=run_shard, kwargs=kwargs,
+                                  settle=settle_write, bounded=lambda: state.bound_hit, emit=emit)
+            state.ctx = ctx
             for slot, w in zip(slots, ws):
                 slot.w, slot.roots_state = w, roots.state
+                slot.cmds = _jobmod.shard_check(job, slot.shard)
+                if slot.cmds:   # R4 a: the first turn's prompt names the commands
+                    slot.prompt0 = slot.shard.prompt
+                    slot.shard = slot.shard._replace(prompt=_verify.first_prompt(
+                        slot.shard.prompt, slot.cmds, ctx.rounds))
                 why = _write.hold(w, lock)      # each branch held from the reservation (al20 R4)
                 slot.held, slot.hold_why = why is None, why
 
@@ -768,13 +789,20 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
                                 commit="refused:git", refused=[], state=shard_state, error=why)
                 try:
                     try:
-                        rec = settle_write(slot.w, state=shard_state, label=slot.shard.label,
-                                           run=slot.run, key=value, home=roots.home,
-                                           kind=slot.shard.type, lock=lock)
+                        if slot.cmds:
+                            rec = _verify.steps(ctx, slot, shard_state)
+                        else:
+                            rec = settle_write(slot.w, state=shard_state, label=slot.shard.label,
+                                               run=slot.run, key=value, home=roots.home,
+                                               kind=slot.shard.type, lock=lock)
                     except Exception as e:   # noqa: BLE001 -- the record says it; the others go on
                         rec = failed("error:%s" % type(e).__name__)
                     if not isinstance(rec, dict) or not rec.get("commit"):
                         rec = failed("error:record")
+                    # al21b R7: every writing shard's record says what was proven
+                    rec.setdefault("verify", _verify.no_check() if not slot.cmds else {
+                        "proof": "unverified", "why": "state:failed", "rounds": 0,
+                        "commands": []})
                     slot.wrec = rec
                     path = os.path.join(roots.state, "runs", slot.run, "run.json")
                     try:

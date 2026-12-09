@@ -125,6 +125,30 @@ class Writers(al9b.World):
         return sorted(self.git("branch", "--list", "--format=%(refname:short)").split())
 
 
+NO_CHECK_WORDS = ("edited, not verified (no-check)", "ok".ljust(11))
+
+
+def but_al21b(obj):
+    """al21b R12: a record but each `verify` object and ruling 8's words for a job with no
+    check, so the pin's record and this checkout's compare; a JSON line is read and written
+    again as `json.dumps` wrote it."""
+    if isinstance(obj, dict):
+        return {k: but_al21b(v) for k, v in obj.items() if k != "verify"}
+    if isinstance(obj, list):
+        return [but_al21b(v) for v in obj]
+    if isinstance(obj, str):
+        lines = []
+        for line in obj.split("\n"):
+            if line.startswith("{"):
+                try:
+                    line = json.dumps(but_al21b(json.loads(line)))
+                except ValueError:
+                    pass
+            lines.append(line.replace(*NO_CHECK_WORDS))
+        return "\n".join(lines)
+    return obj
+
+
 def one_shard_record(world):
     """Every thing a one-shard job makes and prints, its temp root read as `<root>`."""
     job = world.job()
@@ -374,8 +398,8 @@ class OneShardPinTest(Writers):
         with open(GOLDEN) as fh:
             pin = json.load(fh)
         now = one_shard_record(self)
-        self.assertEqual(json.dumps(now, sort_keys=True, indent=1),
-                         json.dumps(pin, sort_keys=True, indent=1))
+        self.assertEqual(json.dumps(but_al21b(now), sort_keys=True, indent=1),
+                         json.dumps(but_al21b(pin), sort_keys=True, indent=1))
 
 
 # -- 10: a FIFO at .claude/edit-gates -----------------------------------------------------------
@@ -665,8 +689,8 @@ class CliOneWriterTest(Writers):
     def test_the_clis_stdout_is_byte_equal_to_the_pins(self):
         with open(GOLDEN_CLI) as fh:
             pin = json.load(fh)
-        self.assertEqual(json.dumps(one_shard_cli_record(self), sort_keys=True, indent=1),
-                         json.dumps(pin, sort_keys=True, indent=1))
+        self.assertEqual(json.dumps(but_al21b(one_shard_cli_record(self)), sort_keys=True, indent=1),
+                         json.dumps(but_al21b(pin), sort_keys=True, indent=1))
 
 
 class CliSeveralWritersTest(Writers):

@@ -136,6 +136,17 @@ class CheckError(Exception):
 
 # -- the plan, before anything runs ------------------------------------------------------------
 
+def refusal_text(e):
+    """A refusal as a person reads it: one raised after a command ran (N1) says which, by number
+    and argv, and what ran before it."""
+    from apilane import messages
+    code = getattr(e, "code", "check.command")
+    fields = dict(getattr(e, "fields", None) or {})
+    if "number" in fields:
+        return messages.say(code + ".ran", **fields)
+    return messages.say(code, **fields)
+
+
 def lane_path(path=None):
     """The lane's own `PATH`, its absolute entries alone, each once, in order."""
     raw = os.environ.get("PATH", "") if path is None else path
@@ -700,16 +711,19 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
     _real_folder(log_dir, "the log folder")
     out = []
     for n, (argv, folder) in enumerate(plan, 1):
-        _folders_hold(given, worktree, check_dir, log_dir, n)
-        # a later command's wall is built again, from the folders as the earlier left them
-        cmd = cmds[n - 1] if n == 1 else build(argv, folder, n)
         try:
+            _folders_hold(given, worktree, check_dir, log_dir, n)
+            # a later command's wall is built again, from the folders as the earlier left them
+            cmd = cmds[n - 1] if n == 1 else build(argv, folder, n)
             rec = _one(argv, cmd=cmd, worktree=worktree,
                        log_path=os.path.join(log_dir, "round-%d-%d.log" % (int(round_no), n)),
                        wall_sec=wall_sec, memory_mb=memory_mb, key=key, stop=stop, grace=grace,
                        sample_sec=sample_sec, popen_env=popen_env)
         except CheckError as e:
-            e.fields["command"] = n
+            # al21b N1, N4: the refusal names the command by number and by its argv, says how
+            # many ran, and carries the records of those that did
+            e.fields.update(number=n, command=_shown(argv)[:200], ran=n - 1)
+            e.records = list(out)
             raise
         out.append(rec)
         if rec["cut"] or rec["exit"] != 0:

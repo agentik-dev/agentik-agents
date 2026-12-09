@@ -258,6 +258,13 @@ TEXTS = {
     # al21b: a job's check judged at its plan, before anything is reserved
     "check.cap": "%s: the job's check.{key} is {value}, above the user file's {setting} of {cap}. "
                  "Nothing ran; lower it, or raise {setting}." % DOOR,
+    # al21b N1: a refusal of command {number} of a round, after {ran} ran
+    "check.command.ran": "%s: the check's command {number}, {command}, was refused: {why}. "
+                         "{ran} command(s) before it ran." % DOOR,
+    "check.folder.ran": "%s: the check's folder {path} was refused before command {number}, "
+                        "{command}: {why}. {ran} command(s) before it ran." % DOOR,
+    "check.env.ran": "%s: the check's variable {name} was refused before command {number}: {why}."
+                     % DOOR,
     "check.unproved": "%s: the job names a check, and the check step is not proved here ({failed} "
                       "failed); a check runs only where the probe proved the sandbox. Nothing ran; "
                       '"agentik agents api probe" says why.' % DOOR,

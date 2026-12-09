@@ -34,6 +34,8 @@ CHECK_TOPS = ("scripts", ".claude", ".github")
 MAKE_NAMES = ("Makefile", "makefile", "GNUmakefile")
 GLOB = frozenset("*?[")
 TIMEOUT_SEC = 120
+LOCK_RETRY_SEC = 30      # al21b R10: a writing git call waits this long on git's held lock
+LOCK_WORDS = (b"index.lock", b".lock': File exists", b"Unable to create", b"cannot lock ref")
 LIST_CAP = 64 * 1024     # a list's bytes read, at most, as the session plugin reads one
 
 
@@ -502,15 +504,20 @@ def gated(tree, repo, home, changed):
     return bad
 
 
-def odd(tree):
+def odd(tree, skip=None):
     """(strange, gits): every entry of the worktree but its own `.git` that is no folder, file
     or link, since git's list never names a FIFO, a socket or a device (R11 d); and every
-    `.git` below its top, in any case (R10 b)."""
+    `.git` below its top, in any case (R10 b). `skip`, ignored paths, is walked by `ignored_gits`
+    instead (al21b R5)."""
     strange, gits = [], []
     for root, dirs, files in os.walk(tree, followlinks=False):
         if root == tree:
             dirs[:] = [d for d in dirs if d != ".git"]
             files = [f for f in files if f != ".git"]
+        if skip:
+            dirs[:] = [d for d in dirs if os.path.relpath(os.path.join(root, d), tree) not in skip]
+            files = [f for f in files
+                     if os.path.relpath(os.path.join(root, f), tree) not in skip]
         for name in dirs + files:
             p = os.path.join(root, name)
             rel = os.path.relpath(p, tree)
@@ -584,15 +591,36 @@ def check_paths(changed, ignored):
 
 # -- the commit (E15 d to g, F22) --------------------------------------------------------------
 
+def _locked_git(tree, *args):
+    """`git` that waits up to LOCK_RETRY_SEC while another holds git's lock (al21b R10)."""
+    import time
+    end = time.monotonic() + LOCK_RETRY_SEC
+    while True:
+        rc, out, err = git(tree, *args)
+        if rc == 0 or not any(w in (err or b"") for w in LOCK_WORDS) or time.monotonic() >= end:
+            return rc, out, err
+        time.sleep(0.5)
+
+
 def commit_paths(tree, paths, message):
     """`G add -- <paths>`, then `G commit`: (ok, git's first stderr line)."""
-    rc, _o, err = git(tree, "add", "--", *paths)
+    rc, _o, err = _locked_git(tree, "add", "--", *paths)
     if rc != 0:
         return False, _first(err) or "git add exit %d" % rc
-    rc, _o, err = git(tree, "commit", "-q", "-m", message[0], "-m", message[1])
+    rc, _o, err = _locked_git(tree, "commit", "-q", "-m", message[0], "-m", message[1])
     if rc != 0:
         return False, _first(err) or "git commit exit %d" % rc
     return True, None
+
+
+def branch_paths(tree, base):
+    """The branch's whole change from `base`, worktree-relative; None where git cannot say."""
+    if not base:
+        return None
+    rc, out, _e = git(tree, "diff", "--name-only", "-z", "--no-renames", base, "HEAD")
+    if rc != 0:
+        return None
+    return sorted(os.fsdecode(p) for p in out.split(b"\0") if p)
 
 
 def head(tree):
@@ -605,18 +633,39 @@ def committed(tree):
     return sorted(os.fsdecode(p) for p in out.split(b"\0") if p) if rc == 0 else []
 
 
+def ignored_gits(tree, ignored):
+    """R B2: each `.git`, in any case, at or under an ignored path, the folders walked by
+    `lstat` and never through a link."""
+    bad = []
+    for rel in ignored:
+        name = rel.rstrip("/")
+        if _gitpart(name):
+            bad.append(name)
+        p = os.path.join(tree, name)
+        try:
+            folder = stat.S_ISDIR(os.lstat(p).st_mode)
+        except OSError:
+            folder = False
+        if folder:
+            bad += [r for r in _walk(tree, name) if _gitpart(r)]
+    return bad
+
+
 def settle(w, *, state, label, run, key=None, home=None, commit_step=None, kind="implement",
-           lock=None):
+           lock=None, split=False):
     """After the shard (R10, R11): the record R12 names. A refused run commits nothing and
     leaves the worktree as it is; the shard's `state` stands but for `empty` and `leak`. A
     changed or ignored path holding a control character is `refused:kind`, and every path the
     record names is `shown`. `kind`, the shard's type, is named in the commit's body (al19 M3).
-    `lock`, the job's one, is held over the add and the commit (al20 R5)."""
+    `lock`, the job's one, is held over the add and the commit (al20 R5). `split` is al21b's
+    ruling 5: the changed paths are judged as ever, and what is ignored is walked for a `.git`
+    alone; anything else ignored is listed, never committed and never a refusal."""
     return _shown_rec(_settle(w, state=state, label=label, run=run, key=key, home=home,
-                              commit_step=commit_step, shard_type=kind, lock=lock))
+                              commit_step=commit_step, shard_type=kind, lock=lock, split=split))
 
 
-def _settle(w, *, state, label, run, key, home, commit_step, shard_type="implement", lock=None):
+def _settle(w, *, state, label, run, key, home, commit_step, shard_type="implement", lock=None,
+            split=False):
     rec = dict(w, head=w.get("from_sha"), paths=[], ignored=[], commit="none", refused=[],
                state=state)
     tree = w["worktree"]
@@ -633,8 +682,12 @@ def _settle(w, *, state, label, run, key, home, commit_step, shard_type="impleme
     if bad:
         rec.update(commit="refused:kind", refused=bad)
         return rec
-    strange, gits = odd(tree)
-    bad = sorted(set(nested(tree, changed, ignored) + gits))
+    if split:
+        strange, gits = odd(tree, skip={r.rstrip("/") for r in ignored})
+        bad = sorted(set(nested(tree, changed, []) + gits + ignored_gits(tree, ignored)))
+    else:
+        strange, gits = odd(tree)
+        bad = sorted(set(nested(tree, changed, ignored) + gits))
     if bad:
         rec.update(commit="refused:nested", refused=bad)
         return rec

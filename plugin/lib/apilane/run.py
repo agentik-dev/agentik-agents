@@ -122,8 +122,10 @@ def _seconds(n):
 
 
 def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude, dirs,
-              timeout_sec, restricted=True, wrap=None, key=None, write=None):
-    """Run one shard to its end and return its ShardResult (seams §4)."""
+              timeout_sec, restricted=True, wrap=None, key=None, write=None, turn=None):
+    """Run one shard to its end and return its ShardResult (seams §4). `turn`, 2 on, is a mend
+    turn of a writing shard (al21b R6): its result and stderr files take the turn's number."""
+    suffix = "-%d" % turn if isinstance(turn, int) and turn > 1 else ""
     if wrap is None:
         from apilane import wall
         wrap = wall.wrap
@@ -238,8 +240,8 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
 
     result_path = None
     if state != "leak":
-        _write(os.path.join(run_dir, "stderr.txt"), errtext.encode())
+        _write(os.path.join(run_dir, "stderr%s.txt" % suffix), errtext.encode())
         if state != "ceiling" and text:
-            result_path = os.path.join(run_dir, "result.json")
+            result_path = os.path.join(run_dir, "result%s.json" % suffix)
             _write(result_path, text.encode())
     return finish(state, reason, rc, cost_usd, estimated, result_path)
