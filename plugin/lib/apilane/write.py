@@ -160,6 +160,7 @@ def _held_ids(roots):
 
 # The suffix `names` gives a shard of several, `-01` to `-99`, then `-100` on (al20 review 2 N4)
 HELPER_RE = re.compile(r"^(.+)-(0[1-9]|[1-9][0-9]+)\Z")
+TRIAL = "-trial"    # a job of several writers names its trial merge `<id>-trial` (al23 R3)
 
 
 def _fold(name):
@@ -181,6 +182,14 @@ def helper_clash(job, roots):
     if _fold(job.id) in held:
         return (" differs from job %s's only by case, and a volume that folds case names one "
                 "folder and one branch for both" % held[_fold(job.id)])
+    if _fold(job.id).endswith(TRIAL) and _fold(job.id[:-len(TRIAL)]) in held:
+        owner = held[_fold(job.id[:-len(TRIAL)])]      # al23 R8, the refuter's N12
+        return (" would name the trial branch %s%s of job %s, so an id may not end in %s where "
+                "another job's id is the rest" % (owner, TRIAL, owner, TRIAL))
+    if len(job.shards) > 1 and _fold(job.id + TRIAL) in held:
+        return (" would name its trial branch %s%s as the worktree and branch of job %s, so a job "
+                "of several writers may not be named so" % (job.id, TRIAL,
+                                                             held[_fold(job.id + TRIAL)]))
     m = HELPER_RE.match(job.id)
     if m and _fold(m.group(1)) in held:
         owner = held[_fold(m.group(1))]     # review 3 N2: the helper as that job spells it
@@ -786,7 +795,7 @@ def ignored_gits(tree, ignored):
 
 
 def settle(w, *, state, label, run, key=None, home=None, commit_step=None, kind="implement",
-           lock=None, split=False, expect=None):
+           lock=None, split=False, expect=None, skip=None):
     """After the shard (R10, R11): the record R12 names. A refused run commits nothing and
     leaves the worktree as it is; the shard's `state` stands but for `empty` and `leak`. A
     changed or ignored path holding a control character is `refused:kind`, and every path the
@@ -795,14 +804,15 @@ def settle(w, *, state, label, run, key=None, home=None, commit_step=None, kind=
     ruling 5: the changed paths are judged as ever, and what is ignored is walked for a `.git`
     alone; anything else ignored is listed, never committed and never a refusal. `expect`, the
     lane's last commit on the branch (the shard's `from_sha` where None), is the one head the
-    commit is made onto (review 2 B2)."""
+    commit is made onto (review 2 B2). `skip`, the paths a check tool's call made in the turn
+    (al22 review 2 B3), are left out of the listing as if absent; None leaves it as it was."""
     return _shown_rec(_settle(w, state=state, label=label, run=run, key=key, home=home,
                               commit_step=commit_step, shard_type=kind, lock=lock, split=split,
-                              expect=expect))
+                              expect=expect, skip=skip))
 
 
 def _settle(w, *, state, label, run, key, home, commit_step, shard_type="implement", lock=None,
-            split=False, expect=None):
+            split=False, expect=None, skip=None):
     rec = dict(w, head=w.get("from_sha"), paths=[], ignored=[], commit="none", refused=[],
                state=state)
     tree = w["worktree"]
@@ -813,6 +823,9 @@ def _settle(w, *, state, label, run, key, home, commit_step, shard_type="impleme
     except WriteError as e:
         rec.update(commit="refused:git", error=e.fields.get("why"))
         return rec
+    if skip:        # al22 review 2 B3: what the check's calls made is the check's, not the turn's
+        changed = [r for r in changed if r not in skip]
+        ignored = [r for r in ignored if r not in skip]
     rec.update(paths=sorted(changed), ignored=sorted(ignored),
                check=check_paths(changed, ignored))
     bad = sorted(r for r in changed + ignored if _control(r))
@@ -820,7 +833,7 @@ def _settle(w, *, state, label, run, key, home, commit_step, shard_type="impleme
         rec.update(commit="refused:kind", refused=bad)
         return rec
     if split:
-        strange, gits = odd(tree, skip={r.rstrip("/") for r in ignored})
+        strange, gits = odd(tree, skip={r.rstrip("/") for r in list(ignored) + list(skip or ())})
         bad = sorted(set(nested(tree, changed, [], strict=True) + gits
                          + ignored_gits(tree, ignored)))
     else:

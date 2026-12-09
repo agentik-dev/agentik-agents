@@ -84,6 +84,19 @@ def _ceiling(val):
     return "%.4f" % val
 
 
+def with_tool(argv, path):
+    """`argv` with the lane's check tool (al22 R2, N7): `--mcp-config <path> --strict-mcp-config`
+    after `--bare`, and the tool's name one more value of `--allowedTools` alone, never of
+    `--tools` and never a path rule of `--disallowedTools`."""
+    from apilane import checktool
+    if not os.path.isabs(_value("--mcp-config", path)):
+        raise ValueError("--mcp-config: %s is not an absolute path" % path)
+    argv = list(argv)
+    at = argv.index("--disallowedTools")
+    return argv[:2] + ["--mcp-config", path, "--strict-mcp-config"] + argv[2:at] + [
+        checktool.TOOL_NAME] + argv[at:]
+
+
 def build(shard, *, claude, dirs, ceiling_usd, run_dir, restricted=True):
     """The child's argv: `claude` first, `--bare` second, the type's flags, then the dirs."""
     t = _types.TYPES.get(getattr(shard, "type", None))

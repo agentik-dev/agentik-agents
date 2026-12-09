@@ -137,14 +137,15 @@ def _seconds(n):
 
 def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude, dirs,
               timeout_sec, restricted=True, wrap=None, key=None, write=None, turn=None,
-              stop=None, keep=None, tick=None, note=None):
+              stop=None, keep=None, tick=None, mcp=None, note=None):
     """Run one shard to its end and return its ShardResult (seams §4). `turn`, 2 on, is a mend
     turn of a writing shard (al21b R6): its result and stderr files take the turn's number;
     `keep`, the record's keys of round 1 it keeps (`started`, `grant_usd`, review 1 N6); and
     `stop`, the run's stop, read once the turn's process is recorded (N8) and at each wake.
-    al24: the turn is read as a stream (`_read_turn`); `tick`, called at least every WAKE_SEC
-    while the turn's process runs, returns the seconds added to its deadline; `note(turns=,
-    last=)` is told each tool call as its line arrives."""
+    The turn is read as a stream (`_read_turn`, al24). `tick` (al22), called at least every
+    WAKE_SEC while the turn's process runs, returns the seconds to add to the turn's deadline;
+    `mcp` (al22), the check tool's config file, is spliced by `argv.with_tool`; `note(turns=,
+    last=)` (al24) is told each tool call as its line arrives."""
     suffix = "-%d" % turn if isinstance(turn, int) and turn > 1 else ""
     if wrap is None:
         from apilane import wall
@@ -168,6 +169,8 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
         _mkdir(d)
     cmd = _argv.build(shard, claude=claude, dirs=dirs, ceiling_usd=grant_usd / OVERSHOOT_FACTOR,
                       run_dir=run_dir, restricted=restricted)
+    if mcp is not None:     # al22: the check tool's server and name, spliced as given
+        cmd = _argv.with_tool(cmd, mcp)
     tree = (write or {}).get("worktree")
     # a writing shard writes its run folder and its worktree, and starts in the worktree (B8)
     walled = wrap(cmd, read=dirs, write=[run_dir] + ([tree] if tree else []), net="all",

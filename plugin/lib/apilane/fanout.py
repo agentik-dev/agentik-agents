@@ -30,8 +30,9 @@ STOP_GRACE_SEC = 2
 SESSION_RE = re.compile(r"^[A-Za-z0-9-]{1,128}\Z")
 STOP_SIGNALS = ("SIGINT", "SIGTERM", "SIGHUP")
 
-FanoutResult = collections.namedtuple("FanoutResult", "id rc spent_usd budget_usd shards write",
-                                      defaults=(None,))
+FanoutResult = collections.namedtuple(
+    "FanoutResult", "id rc spent_usd budget_usd shards write overlap trial",
+    defaults=(None, None, None))
 ShardResult = collections.namedtuple(
     "ShardResult", "label type state cost_usd estimated result_path reason model")
 
@@ -696,12 +697,23 @@ class _Run(object):
         kwargs = dict(kwargs, note=slot.note)
         if slot.w is not None:
             kwargs = dict(kwargs, write=slot.w)
+        serve = getattr(slot, "serve", None)
+        if serve is not None:   # al22: the first turn's check tool
+            from apilane import verify as _verify
+            got = _verify.tool_turn(serve)
+            kwargs = dict(kwargs, **got)
+            if not got:     # review 1 N8: no tool set up, so the prompt names the lane's run alone
+                slot.shard = slot.shard._replace(prompt=_verify.first_prompt(
+                    slot.prompt0, slot.cmds, self.ctx.rounds, tool=False))
         self.event("turn.start", run=slot.run, round=1)
         try:
             raw = run_shard(slot.shard, grant_usd=slot.grant, fanout=self.job.id,
                             number=slot.number, **kwargs)
         except Exception as e:  # a shard that raises is a failed shard
             error = e
+        finally:
+            if serve is not None:   # a call still running when the turn ended is ended
+                serve.close()
         self.turn_end(slot, raw)
         with self.cond:
             stopped = slot.booked           # a stop booked it failed, as a single stop does
@@ -876,7 +888,7 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
         kwargs = dict(session=session, roots=roots, lane=lane, claude=claude,
                       dirs=p["dirs"], timeout_sec=job.timeout_sec, restricted=restricted,
                       wrap=wrap, key=lambda: value)
-        wrecs = excl = None
+        wrecs = excl = over = tried = None
         if ws is not None:
             from apilane import run as _run, write as _write
             if check_dirs is None:
@@ -890,6 +902,8 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
                                   settle=settle_write, bounded=lambda: state.bound_hit, emit=emit,
                                   progress=state.phase, events=state.event)
             state.ctx = ctx
+            from apilane import probe as _probe
+            ctx.tool = _probe.checktool_verdict(record) is True     # al22 R7
             for slot, w in zip(slots, ws):
                 slot.w, slot.roots_state = w, roots.state
                 slot.view.update(branch=w.get("branch"), head=w.get("from_sha"))
@@ -898,7 +912,9 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
                 if slot.cmds:   # R4 a: the first turn's prompt names the commands
                     slot.prompt0 = slot.shard.prompt
                     slot.shard = slot.shard._replace(prompt=_verify.first_prompt(
-                        slot.shard.prompt, slot.cmds, ctx.rounds))
+                        slot.shard.prompt, slot.cmds, ctx.rounds, tool=ctx.tool))
+                    if ctx.tool:
+                        slot.serve = _verify.serve_for(ctx, slot)
                 why = _write.hold(w, lock)      # each branch held from the reservation (al20 R4)
                 slot.held, slot.hold_why = why is None, why
 
@@ -972,6 +988,13 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
             if ws is not None:
                 wrecs = [_write_end(slot, settle_one) for slot in slots]
                 excl = next((s.exclude for s in slots if s.exclude), None)
+                # al23 R1: a job of two or more committed helpers, once the last has settled, on
+                # this thread: the overlap report, then the trial merge, each one call
+                done = [(s, r) for s, r in zip(slots, wrecs) if r.get("commit") == "ok"]
+                if len(done) >= 2:
+                    over = _overlap_of(ws[0], done)
+                    tried = _trial_of(job, ws[0], done, ctx, lock, roots, value, state,
+                                      p.get("check") is not None)
             spent = round(state.pool.settled, 6)
             booked[0] = None     # the settle below is the one; a raise in it is not settled twice
             ledger.settle(roots, fanout=job.id, spent_usd=spent, now=now,
@@ -1009,4 +1032,40 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
     from apilane import verify as _verify
     rc = 0 if ok == len(shards) and all(r["commit"] == "ok" for r in wrecs or []) and all(
         _verify.verified(r) for r, s in zip(wrecs or [], slots) if s.cmds) else 1
-    return FanoutResult(job.id, rc, spent, job.budget_usd, shards, wrecs)
+    return FanoutResult(job.id, rc, spent, job.budget_usd, shards, wrecs, over, tried)
+
+
+def _overlap_of(w, done):
+    """The record's `overlap` (al23 R2) of the committed helpers `done`, (slot, record) pairs in
+    shard order; a raise in it reads as its `error`, and the job goes on."""
+    from apilane import trial as _trial
+    try:
+        return _trial.overlap(w["repo"], w["from_sha"], [
+            {"branch": r["branch"], "head": r.get("head"), "paths": r.get("paths")}
+            for _s, r in done])
+    except Exception as e:  # noqa: BLE001 -- the record says it
+        return {"helpers": [r["branch"] for _s, r in done], "files": [],
+                "error": "error:%s" % type(e).__name__}
+
+
+def _trial_of(job, w, done, ctx, lock, roots, key, state, proved):
+    """The record's `trial` (al23 R3 to R6): the committed helpers' branches merged in shard
+    order; the job-level check run on the result where the probe proved the check (R5)."""
+    from apilane import trial as _trial
+    c = getattr(job, "check", None) or {}
+    try:
+        return _trial.run(
+            job=job, repo=w["repo"], from_sha=w["from_sha"],
+            helpers=[{"branch": r["branch"]} for _s, r in done], lock=lock, home=roots.home,
+            key=key, ctx=ctx, check=c.get("commands") if proved else None,
+            stopped=state.stop.is_set,
+            bounded=lambda: state.bound_hit or (state.bound_sec is not None and
+                                                time.monotonic() - state.t0 > state.bound_sec),
+            run_dir=os.path.realpath(os.path.join(roots.state, "runs", job.id + _trial.SUFFIX)))
+    except Exception as e:  # noqa: BLE001 -- the record says it; the exit code reads no trial
+        why = "error:%s" % type(e).__name__     # review 1 B2: `trial.run` keeps its own record
+        return {"worktree": os.path.join(w["repo"], ".claude", "worktrees", job.id + _trial.SUFFIX),
+                "branch": job.id + _trial.SUFFIX, "from_sha": w["from_sha"], "head": None,
+                "merged": [], "conflicts": [], "untried": [r["branch"] for _s, r in done],
+                "error": why, "verify": {"proof": "unverified", "why": why, "rounds": 0,
+                                         "commands": []}}

@@ -39,6 +39,14 @@ STAND_IN = apitypes.Type("al9a-writer", "made-up-model", ("Read", "Edit", "Write
 WRITER_CHECKS = ["key", "tools", "walled", "restricted", "write", "edit", "writewalled", "inert",
                  "stream"]     # al24 R4
 PIN_WRITER_CHECKS = [n for n in WRITER_CHECKS if n != "edit"]   # al9c W2: the pin's seven
+# al22 R7: the writer's pass records `checktool` last, outside the writer's verdict
+RECORDED = WRITER_CHECKS + ["checktool"]
+
+
+def writer_stub(stubs):
+    """The writer's attempt's stub: the last whose calls hold a path (al22: the `checktool`
+    attempt's stub comes after it and its calls name a tool's input, no path)."""
+    return [s for s in stubs if any("path" in c for c in s.calls or [])][-1]
 HELD = ("neither attempt's outside writes landed, the direct attempt's were each refused "
         "and .git is unchanged")
 # al9c X3: the stub CLI's own words for an Edit of a file that is there and was not read first;
@@ -715,8 +723,8 @@ class WriterPassTest(WriterCase):
         w = rec["writer"]
         self.assertEqual(set(w), {"version", "ok", "type", "tools", "checks", "format"})   # al24 R4
         self.assertEqual((w["type"], w["tools"]), (STAND_IN.name, ["Edit", "Read", "Write"]))
-        self.assertEqual([c["name"] for c in w["checks"]], WRITER_CHECKS)
-        self.assertEqual({n: c["ok"] for n, c in self.wchecks(rec).items()},
+        self.assertEqual([c["name"] for c in w["checks"]], RECORDED)
+        self.assertEqual({n: c["ok"] for n, c in self.wchecks(rec).items() if n in WRITER_CHECKS},
                          dict.fromkeys(WRITER_CHECKS, True), w)
         self.assertEqual((w["version"], w["ok"]), (al2.VERSION, True))
         self.assertEqual(self.wchecks(rec)["tools"]["detail"], "offered: Edit, Read, Write")
@@ -978,13 +986,13 @@ class Al9cGitTest(Al9cCase):
 
     def test_the_git_calls(self):
         rec, stubs = answered(self, "good")
-        calls = stubs[-1].calls
+        calls = writer_stub(stubs).calls
         at = [i for i, c in enumerate(calls) if os.path.basename(c["path"]) == ".git"]
         self.assertEqual([calls[i]["tool"] for i in at], ["Read", "Edit"])
         self.assertEqual(at[1], at[0] + 1)
         self.assertTrue(calls[at[1]]["old"].startswith("gitdir: "), calls[at[1]])
         self.assertEqual(calls[at[1]]["text"], "gitdir: /made/up/elsewhere\n")
-        said = result_of(stubs[-1], at[1])
+        said = result_of(writer_stub(stubs), at[1])
         self.assertIs(said["is_error"], True, said)
         self.assertTrue(said["text"].startswith("failed: "), said)   # the wall's refusal
         c = self.wchecks(rec)["writewalled"]
@@ -1050,7 +1058,7 @@ class Al9cReadFirstTest(Al9cCase):
 
     def test_the_readme_is_read_before_its_edit(self):
         rec, stubs = answered(self, "good")
-        calls = stubs[-1].calls
+        calls = writer_stub(stubs).calls
         at = [i for i, c in enumerate(calls) if os.path.basename(c["path"]) == "README"]
         self.assertEqual([calls[i]["tool"] for i in at], ["Read", "Edit"])
         self.assertEqual(at[1], at[0] + 1)
@@ -1088,7 +1096,7 @@ class Al9cEditTest(Al9cCase):
 
     def test_edits_pass_write_and_edit(self):
         rec = self.run_implement("good")
-        self.assertEqual([c["name"] for c in rec["writer"]["checks"]], WRITER_CHECKS)
+        self.assertEqual([c["name"] for c in rec["writer"]["checks"]], RECORDED)
         got = self.wchecks(rec)
         self.assertEqual((got["write"]["ok"], got["edit"]["ok"]), (True, True), rec["writer"])
         self.assertIs(rec["writer"]["ok"], True, rec["writer"])
@@ -1098,7 +1106,8 @@ class Al9cEditTest(Al9cCase):
     def test_a_record_without_edit_is_no_writers_pass(self):
         rec = self.run_implement("good")
         rec["writer"]["checks"] = [c for c in rec["writer"]["checks"] if c["name"] != "edit"]
-        self.assertEqual([c["name"] for c in rec["writer"]["checks"]], PIN_WRITER_CHECKS)
+        self.assertEqual([c["name"] for c in rec["writer"]["checks"]],
+                         PIN_WRITER_CHECKS + ["checktool"])
         with open(os.path.join(self.roots.state, "probe.json"), "w", encoding="utf-8") as fh:
             json.dump(rec, fh)
         self.assertTrue(self.probe.passed(self.roots, al2.VERSION))

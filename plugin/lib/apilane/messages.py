@@ -113,7 +113,7 @@ TEXTS = {
     # al21b R9: a job with a check is bounded by its helpers' turns, checks and waits
     "job.long.check": "%s: the job could run past 24 hours ({rounds} rounds of helpers, each up to "
                       "{helper} s: {turns} turns of {timeout} s and the check's commands of {wall} s "
-                      "each, waits included, is {bound} s). Nothing ran; lower check.rounds, "
+                      "each, waits included{trial_text}, is {bound} s). Nothing ran; lower check.rounds, "
                       "check.wall_sec or --timeout-sec, or raise -j." % DOOR,
     "ends.by.check": "fan-out {id}: ends by {at} at the latest ({rounds} rounds of helpers, each up "
                      "to {helper} s with its check)",
@@ -310,6 +310,8 @@ def _texts(fields):
             out[k + "_text"] = cents(fields[k])
     if "why" in fields:
         out["why_text"] = WALL_DIR.get(fields["why"], fields["why"])
+    out["trial_text"] = (", then the trial merge's check of %s s" % fields["trial"]
+                         if fields.get("trial") not in (None, "0") else "")
     out["form_text"] = "" if fields.get("writers") else (
         " is not a letter or digit then at most 63 letters, digits or dashes")
     out["exclude_text"] = {"added": ", added .claude/worktrees/ to .git/info/exclude", "failed":
@@ -416,6 +418,72 @@ def proof_text(w):
                else "exit %s" % bad.get("exit"))
         # review 2 note 3: a refusal with no command's number names no argv
         out += " %s %s" % (argv_text(bad["argv"]), how) if bad.get("argv") else " " + how
+    return out
+
+
+def overlap_lines(obj):
+    """One line a flagged file of a job's `overlap` (al23 R2), read from the record alone."""
+    o = obj.get("overlap") if isinstance(obj, dict) else None
+    if not isinstance(o, dict):
+        return []
+    out = []
+    for f in o.get("files") or []:
+        if not isinstance(f, dict) or not f.get("flagged"):
+            continue
+        how = []
+        if f.get("whole"):
+            how.append("changed whole by " + ", ".join(map(str, f["whole"])))
+        elif f.get("meet"):
+            how.append("ranges meet")
+        if f.get("headings"):
+            how.append("shared: " + "; ".join(map(control_text, map(str, f["headings"]))))
+        out.append("overlap: %s: %s; %s" % (control_text(str(f.get("path"))),
+                                            ", ".join(map(str, f.get("helpers") or [])),
+                                            "; ".join(how)))
+    if o.get("error"):
+        out.append("overlap: not read (%s)" % o["error"])
+    return out
+
+
+def trial_lines(obj):
+    """A job's `trial` (al23 R6), read from the record alone: its branch and what it merged and
+    proved, or why it was skipped; each conflict; the two lines that remove what it left."""
+    t = obj.get("trial") if isinstance(obj, dict) else None
+    if not isinstance(t, dict):
+        return []
+    import os
+    import shlex
+    merged, conflicts = t.get("merged") or [], t.get("conflicts") or []
+    untried = t.get("untried") or []
+    of = len(merged) + len(conflicts) + len(untried)
+    not_tried = "; not tried: " + ", ".join(map(str, untried)) if untried else ""
+    if t.get("error"):      # al23 review 1 B2, review 2 notes 2 and 3: what it did, then the error
+        at = " at %s" % t["head"][:7] if t.get("head") else ""
+        out = ["trial: branch %s%s, merged %d of %d%s" % (t.get("branch"), at, len(merged), of,
+                                                         not_tried),
+               "trial: ended on an error: %s" % control_text(str(t["error"]).split(":", 1)[-1])]
+    elif t.get("skipped") and not merged and not conflicts:
+        why = "skipped (%s)" % control_text(str(t["skipped"]))
+        detail = t.get("keys") or t.get("taken") or t.get("error")
+        if detail:
+            why += ": " + (", ".join(detail) if isinstance(detail, list) else str(detail))
+        out = ["trial: %s" % why]
+    else:
+        proof = proof_text(t).replace("edited, not verified", "not verified")
+        out = ["trial: branch %s at %s, merged %d of %d; %s" % (
+            t.get("branch"), (t.get("head") or "")[:7], len(merged),
+            of, proof) + not_tried]
+    for c in conflicts:
+        out.append("trial conflict: %s: %s" % (c.get("branch"), ", ".join(c.get("paths") or [])
+                                               or c.get("error") or "no path"))
+    left = t.get("left") or []
+    repo = os.path.dirname(os.path.dirname(os.path.dirname(str(t.get("worktree") or ""))))
+    if "worktree" in left:      # the lane removes nothing it made (R6)
+        out.append("trial left: git -C %s worktree remove --force %s" % (
+            shlex.quote(repo), shlex.quote(t["worktree"])))
+    if "branch" in left:
+        out.append("trial left: git -C %s branch -D %s" % (shlex.quote(repo),
+                                                           shlex.quote(str(t.get("branch")))))
     return out
 
 

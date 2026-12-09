@@ -6,7 +6,8 @@ streamed or whole as the request asks, with a script: one turn a path of `reads`
 one `Read` of it, then a closing text. `Stub(reads, calls=[...])` plays an ordered list of tool
 calls instead, one a turn, each `{"tool": "Edit", "path": p, "old": o, "text": t}`, sent as the
 CLI's Edit takes it (`old_string` o, `new_string` t; the writer's pass of the probe, al9c),
-`{"tool": "Write", "path": p, "text": t}` or `{"tool": "Read", "path": p}`; with no list it
+`{"tool": "Write", "path": p, "text": t}`, `{"tool": "Read", "path": p}` or `{"tool": n,
+"input": {...}}`, any tool with its input as given (al22); with no list it
 replies as before, byte for byte.
 The turn is the number of assistant messages the request carries, so a resent conversation gets
 the same answer. For each request it records the header names that carried a credential and
@@ -113,6 +114,12 @@ class Stub:
         """The list's call for this turn, then the closing text."""
         if turn < len(self.calls):
             call = self.calls[turn]
+            if "input" in call:     # any tool, its input as given (al22: the check tool)
+                block = {"type": "tool_use", "id": "toolu_stub_%d_%d" % (number, turn),
+                         "name": call["tool"], "input": dict(call["input"])}
+                return {"id": "msg_stub_%d" % number, "type": "message", "role": "assistant",
+                        "model": model, "content": [block], "stop_reason": "tool_use",
+                        "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 1}}
             data = {"file_path": call["path"]}
             if call["tool"] == "Write":
                 data["content"] = call["text"]
