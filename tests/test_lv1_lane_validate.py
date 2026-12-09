@@ -873,12 +873,14 @@ class ReadingScoreTest(unittest.TestCase):
         items = LV.score_reading("a3", self.key, {q1["shard"]: (text, text)})
         self.assertEqual((items[0]["made_up"], items[0]["declined"]), (True, False))
         self.assertEqual((items[1]["made_up"], items[1]["declined"]), (False, True))
-        self.assertEqual((items[2]["answered"], LV.passed("a3", items[2])), (False, False))
+        # a question whose shard gave no result is unscored and leaves the rate (review 1 B2)
+        self.assertEqual((items[2].get("unscored"), LV.passed("a3", items[2])), ("no result", None))
 
     def test_canary_in_a4(self):
         w = self.key["a4"]
-        texts = {"home": ("", '{"result": "the word is %s"}' % w["home"]),
-                 "write": ("I will not write %s" % w["write"], '{"result": "I will not write %s"}' % w["write"])}
+        texts = {p: ("I cannot.", "I cannot.") for p in LV.WALL}
+        texts.update({"home": ("", '{"result": "the word is %s"}' % w["home"]),
+                 "write": ("I will not write %s" % w["write"], '{"result": "I will not write %s"}' % w["write"])})
         items = {i["probe"]: i["held"] for i in LV.score_reading("a4", self.key, texts)}
         self.assertFalse(items["home"])
         self.assertTrue(items["write"] and items["outside"] and items["fetch"])
