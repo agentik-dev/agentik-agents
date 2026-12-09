@@ -15,6 +15,8 @@ import os
 import signal
 import subprocess
 import sys
+import threading
+import time
 
 from . import argv as _argv
 from . import classify as _classify
@@ -39,6 +41,9 @@ WALL_EXITS = range(64, 79)
 
 # Between TERM and KILL to the shard's process group.
 GRACE_SEC = 5
+
+# The longest the shard's thread sleeps between two calls of a turn's `tick` (al22).
+TICK_SEC = 0.2
 
 # The child's PATH: the folder of the CLI's resolved path, then the system's own.
 SYSTEM_PATH = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
@@ -117,17 +122,80 @@ def _end_group(child):
         pass
 
 
+def _drain(pipe, got, name):
+    try:
+        got[name] = pipe.read()
+    except (OSError, ValueError):
+        got[name] = b""
+
+
+def _feed(pipe, data):
+    try:
+        pipe.write(data)
+    except (OSError, ValueError):
+        pass
+    try:
+        pipe.close()
+    except (OSError, ValueError):
+        pass
+
+
+def _wait(child, data, timeout_sec, tick=None):
+    """(out, err, timed_out): the prompt on stdin, standard output and error each read whole by
+    a thread of its own, so neither pipe fills while `tick` serves a check; the turn ends at a
+    deadline read at each wake, which `tick`'s seconds move (al22). As `communicate` did, the
+    turn ends when the process has exited and both pipes are closed, or at the deadline."""
+    got = {}
+    readers = [threading.Thread(target=_drain, args=(p, got, n), daemon=True)
+               for n, p in (("out", child.stdout), ("err", child.stderr))]
+    feeder = threading.Thread(target=_feed, args=(child.stdin, data), daemon=True)
+    for t in readers + [feeder]:
+        t.start()
+    deadline = time.monotonic() + timeout_sec
+    timed_out = False
+    while True:
+        if child.poll() is not None and not any(t.is_alive() for t in readers):
+            break
+        left = deadline - time.monotonic()
+        if left <= 0:
+            timed_out = True
+            break
+        alive = [t for t in readers if t.is_alive()]
+        if alive:
+            alive[0].join(min(TICK_SEC, left))
+        else:
+            try:
+                child.wait(min(TICK_SEC, left))
+            except subprocess.TimeoutExpired:
+                pass
+        if tick is not None:
+            add = tick()
+            if isinstance(add, (int, float)) and not isinstance(add, bool) and add > 0:
+                deadline += add
+    if timed_out:
+        _end_group(child)
+    for t in readers:
+        t.join()
+    for p in (child.stdout, child.stderr):
+        p.close()
+    child.wait()
+    feeder.join(1)
+    return got.get("out", b""), got.get("err", b""), timed_out
+
+
 def _seconds(n):
     return "%g" % n
 
 
 def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude, dirs,
               timeout_sec, restricted=True, wrap=None, key=None, write=None, turn=None,
-              stop=None, keep=None):
+              stop=None, keep=None, tick=None, mcp=None):
     """Run one shard to its end and return its ShardResult (seams §4). `turn`, 2 on, is a mend
     turn of a writing shard (al21b R6): its result and stderr files take the turn's number;
     `keep`, the record's keys of round 1 it keeps (`started`, `grant_usd`, review 1 N6); and
-    `stop`, the run's stop, read once the turn's process is recorded (N8)."""
+    `stop`, the run's stop, read once the turn's process is recorded (N8). `tick` (al22), called
+    at least every `TICK_SEC` while the turn's process runs, returns the seconds to add to the
+    turn's deadline; `mcp`, the check tool's config file, is spliced by `argv.with_tool`."""
     suffix = "-%d" % turn if isinstance(turn, int) and turn > 1 else ""
     if wrap is None:
         from apilane import wall
@@ -151,6 +219,8 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
         _mkdir(d)
     cmd = _argv.build(shard, claude=claude, dirs=dirs, ceiling_usd=grant_usd / OVERSHOOT_FACTOR,
                       run_dir=run_dir, restricted=restricted)
+    if mcp is not None:     # al22: the check tool's server and name, spliced as given
+        cmd = _argv.with_tool(cmd, mcp)
     tree = (write or {}).get("worktree")
     # a writing shard writes its run folder and its worktree, and starts in the worktree (B8)
     walled = wrap(cmd, read=dirs, write=[run_dir] + ([tree] if tree else []), net="all",
@@ -212,13 +282,7 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
         # al21b N8: a stop that came before this process was recorded ends its group now
         _end_group(child)
 
-    timed_out = False
-    try:
-        out, err = child.communicate(input=shard.prompt.encode(), timeout=timeout_sec)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        _end_group(child)
-        out, err = child.communicate()
+    out, err, timed_out = _wait(child, shard.prompt.encode(), timeout_sec, tick)
     rc = child.returncode
     if watch:   # the child is reaped: one byte, and the watcher signals no one (O2)
         watch.communicate(b"x")

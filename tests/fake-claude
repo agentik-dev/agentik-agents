@@ -7,10 +7,16 @@ prompt on stdin, since the lane hands the child an allow-listed environment that
 no test variable. Two prompt lines steer it:
 
     fake-mode: cost | nocost | empty | placeholder | abort | echo | sleep | garbage |
-               crash | error | nan | hold
+               crash | error | nan | hold | speak
     fake-record: /absolute/path.json
     fake-stub: http://127.0.0.1:<port>      (hold: one request to the stub at the start)
     fake-release: /absolute/path            (hold: waits for this file, then answers as cost)
+
+In `speak` mode it speaks to the stub `fake-stub` names, as it does to the probe's (al22).
+With `--mcp-config` in its argv it starts the file's stdio servers as the CLI does (row al22:
+`server/discover`, `initialize`, `tools/list`), offers each tool as `mcp__<server>__<tool>`,
+runs a call of one only where its name is an `--allowedTools` value, else answers the denial
+of don't-ask mode, and cuts a call at the server's `timeout` with `notifications/cancelled`.
 
 With `--version` it prints a version and exits. Where its environment names
 `ANTHROPIC_BASE_URL`, which only the probe gives, it speaks to the lane's loopback stub
@@ -74,10 +80,101 @@ def inside(path, dirs):
                for d in (os.path.realpath(x) for x in dirs))
 
 
+def flag_list(argv, flag):
+    """Every value after `flag` up to the next flag."""
+    out = []
+    if flag in argv:
+        for a in argv[argv.index(flag) + 1:]:
+            if a.startswith("--"):
+                break
+            out.append(a)
+    return out
+
+
+class Mcp(object):
+    """The `--mcp-config` file's stdio servers, as the CLI drives them (al22)."""
+
+    def __init__(self, path):
+        with open(path) as f:
+            conf = json.load(f)
+        self.servers, self.tools, self.n = {}, {}, 0
+        for name, c in (conf.get("mcpServers") or {}).items():
+            p = subprocess.Popen([c["command"]] + list(c.get("args") or []),
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 env=dict(c.get("env") or {}))
+            self.servers[name] = (p, c.get("timeout"), [b""])
+            self.ask(name, "server/discover", {}, 10)
+            self.ask(name, "initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
+                                          "clientInfo": {"name": "fake-claude"}}, 10)
+            self.send(name, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+            got = self.ask(name, "tools/list", {}, 10) or {}
+            for t in (got.get("result") or {}).get("tools") or []:
+                self.tools["mcp__%s__%s" % (name, t["name"])] = (name, t["name"])
+
+    def send(self, name, obj):
+        p = self.servers[name][0]
+        p.stdin.write((json.dumps(obj) + "\n").encode())
+        p.stdin.flush()
+
+    def ask(self, name, method, params, wait):
+        import select
+        self.n += 1
+        rid = self.n
+        self.send(name, {"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+        p, _t, buf = self.servers[name]
+        end = time.time() + wait
+        while time.time() < end:
+            while b"\n" in buf[0]:
+                line, buf[0] = buf[0].split(b"\n", 1)
+                try:
+                    m = json.loads(line)
+                except ValueError:
+                    continue
+                if m.get("id") == rid:
+                    return m
+            r, _w, _x = select.select([p.stdout], [], [], max(0.0, min(0.1, end - time.time())))
+            if r:
+                data = os.read(p.stdout.fileno(), 65536)
+                if not data:
+                    return None
+                buf[0] += data
+        self.send(name, {"jsonrpc": "2.0", "method": "notifications/cancelled",
+                         "params": {"requestId": rid, "reason": "timeout"}})
+        return "timeout"
+
+    def call(self, tool, data):
+        name, t = self.tools[tool]
+        limit = self.servers[name][1]
+        wait = limit / 1000.0 if isinstance(limit, (int, float)) else 600
+        got = self.ask(name, "tools/call", {"name": t, "arguments": data}, wait)
+        if got == "timeout":
+            return 'MCP server "%s" tool "%s" timed out after %gs' % (name, t, wait), True
+        res = (got or {}).get("result") or {}
+        text = "".join(c.get("text", "") for c in res.get("content") or [])
+        return text, bool(res.get("isError")) or got is None
+
+    def close(self):
+        for p, _t, _b in self.servers.values():
+            p.kill()
+            p.wait()
+
+
 def speak(base, argv, prompt):
     """The CLI's turns against the stub: answer each Read it asks for, end on its text."""
     key = os.environ.get("ANTHROPIC_API_KEY", "")
     tools = (flag_values(argv, "--tools") or [""])[0].split(",")
+    mcp = Mcp(flag_values(argv, "--mcp-config")[0]) if "--mcp-config" in argv else None
+    try:
+        return _speak(base, argv, prompt, key, tools, mcp)
+    finally:
+        if mcp is not None:
+            mcp.close()
+
+
+def _speak(base, argv, prompt, key, tools, mcp):
+    allowed = flag_list(argv, "--allowedTools")
+    if mcp is not None:
+        tools = tools + sorted(mcp.tools)
     model = (flag_values(argv, "--model") or ["fake"])[0]
     dirs, restricted = flag_values(argv, "--add-dir"), "--restricted" in argv
     messages = [{"role": "user", "content": prompt or "(no prompt)"}]
@@ -94,7 +191,13 @@ def speak(base, argv, prompt):
             if block.get("type") != "tool_use":
                 continue
             path = block["input"].get("file_path", "")
-            if restricted and not inside(path, dirs):
+            if mcp is not None and block["name"] in mcp.tools:
+                if block["name"] in allowed:
+                    body, err = mcp.call(block["name"], block["input"])
+                else:
+                    body, err = ("Permission to use %s has been denied because Claude Code is "
+                                 "running in don't ask mode." % block["name"]), True
+            elif restricted and not inside(path, dirs):
                 body, err = "outside the working directories", True
             else:
                 try:
@@ -150,6 +253,8 @@ def main():
     if mode == "sleep":
         time.sleep(300)
         return 0
+    if mode == "speak":
+        base, mode = directive(stdin, "fake-stub"), "stub"
     if mode == "stub":
         text = speak(base, argv, stdin)
         sys.stdout.write(json.dumps({"type": "result", "subtype": "success", "is_error": False,
