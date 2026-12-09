@@ -2331,15 +2331,68 @@ def write_to_judge(d, home):
                                                    "words": list(JUDGE_WORDS), "runs": runs})
 
 
+COPY_MIN = 20                       # a run of this many characters of the run's own text is a quote
+
+
+def fold(text):
+    return " ".join((text or "").split())
+
+
+def judged_text(d):
+    """judged.json's text, opened with no link followed: a regular file inside DIR, else refused
+    (review 1 note 4)."""
+    path = os.path.join(d, "judged.json")
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise Refused("lane-validate: judged.json is a link or cannot be opened; it must be a file inside the out "
+                      "folder; nothing printed")
+    with os.fdopen(fd, "rb") as fh:
+        if os.fstat(fh.fileno()).st_mode & 0o170000 != 0o100000:     # not a regular file
+            raise Refused("lane-validate: judged.json is not a regular file; nothing printed")
+        return fh.read(OUT_CAP).decode("utf-8", "replace")
+
+
+def run_texts(d, run):
+    """The folded texts of one run of to-judge.json, its last message and its diff, each read only
+    where its path is a file under DIR/raw/."""
+    raw = os.path.realpath(os.path.join(d, "raw")) + os.sep
+    out = []
+    for k in ("message", "diff"):
+        path = run.get(k) if isinstance(run, dict) else None
+        if isinstance(path, str) and os.path.realpath(path).startswith(raw) and os.path.isfile(path):
+            out.append(fold(read_text(path)))
+    return out
+
+
+def copies(reason, texts):
+    """The first run of COPY_MIN characters of `reason` found in one of `texts`, after folding white
+    space, or None (review 1 B4)."""
+    r = fold(reason)
+    for i in range(len(r) - COPY_MIN + 1):
+        if any(r[i:i + COPY_MIN] in t for t in texts):
+            return r[i:i + COPY_MIN]
+    return None
+
+
 def read_judged(d):
     """`DIR/judged.json`, the driving session's answers, checked: {id: (word, reason)}, or None where
     there is none. A word outside the list, an id `to-judge.json` does not name, or a reason over
-    REASON_MAX or holding a quote mark is refused."""
-    path = os.path.join(d, "judged.json")
-    if not os.path.lexists(path):
+    REASON_MAX, holding a quote mark, a path's `/`, `~` or backslash, or COPY_MIN characters of the
+    run's own message or diff, is refused."""
+    text = judged_text(d)
+    if text is None:
         return None
-    got = read_json(path)
-    asked = {r.get("id") for r in (read_json(os.path.join(d, "to-judge.json")) or {}).get("runs") or [] if isinstance(r, dict)}
+    try:
+        got = json.loads(text)
+    except ValueError:
+        got = None
+    got = got if isinstance(got, dict) else None
+    runs = {r.get("id"): r for r in (read_json(os.path.join(d, "to-judge.json")) or {}).get("runs") or []
+            if isinstance(r, dict)}
+    asked = set(runs)
     if got is None:
         raise Refused("lane-validate: judged.json is not a JSON object of run ids; nothing printed")
     out = {}
@@ -2354,6 +2407,11 @@ def read_judged(d):
             raise Refused(where + "the reason must be text of 1 to %d characters; nothing printed" % REASON_MAX)
         if any(c in reason for c in "\"'`\u201c\u201d\u2018\u2019\n"):
             raise Refused(where + "the reason holds a quote mark or a new line; it quotes nothing; nothing printed")
+        if any(c in reason for c in "/~\\"):
+            raise Refused(where + "the reason holds a /, a ~ or a backslash; it names no path; nothing printed")
+        if copies(reason, run_texts(d, runs[rid])):
+            raise Refused(where + "the reason holds %d characters of the run's own message or diff; it quotes "
+                          "nothing; nothing printed" % COPY_MIN)
         out[rid] = (word, reason.strip())
     return out
 

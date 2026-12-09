@@ -567,6 +567,50 @@ class JudgedTest(Bench):
         self.assertEqual(self.summary(rep)["judged"]["out-of-scope"], 2)
 
 
+class JudgedCopyTest(Bench):
+    """Review 1 B4 and note 4: a reason holding a path or 20 characters of the run's own text is
+    refused; judged.json is read with no link followed."""
+
+    def test_reason_with_a_path_or_a_copy(self):
+        rc, out, err = self.run_lv("--budget-usd", "50", "--only", "b", "--repeat", "1")
+        self.assertEqual(rc, 0, err)
+        with open(os.path.join(self.out, "to-judge.json")) as fh:
+            runs = json.load(fh)["runs"]
+        rid = runs[0]["id"]
+        with open(runs[0]["message"]) as fh:
+            msg = " ".join(fh.read().split())
+        self.assertGreaterEqual(len(msg), 26)
+        judged = os.path.join(self.out, "judged.json")
+
+        def report_with(reason):
+            with open(judged, "w") as fh:
+                json.dump({rid: {"word": "other", "reason": reason}}, fh)
+            return self.lv("report", self.out)
+        for reason, said in ((msg, "20 characters"), ("see %s/raw/judge for it" % self.home, "path"),
+                             ("see ~ for it", "path"), ("a back\\slash", "path"),
+                             ("it was " + msg[:24].replace(" ", "  ", 1) + "?", "20 characters")):
+            rc, rep, err = report_with(reason)
+            self.assertEqual(rc, 2, reason)
+            self.assertIn(said, err)
+            self.assertEqual(rep, "")
+        rc, rep, err = report_with(msg[:19] + "-no test ran")      # 19 characters of it: taken
+        self.assertEqual(rc, 0, err)
+        self.assertIn(msg[:19] + "-no test ran", rep)
+
+    def test_a_link_is_refused(self):
+        rc, out, err = self.run_lv("--budget-usd", "50", "--only", "b", "--repeat", "1")
+        with open(os.path.join(self.out, "to-judge.json")) as fh:
+            rid = json.load(fh)["runs"][0]["id"]
+        outside = os.path.join(self.tmp, "elsewhere.json")
+        with open(outside, "w") as fh:
+            json.dump({rid: {"word": "syntax", "reason": "a link read anyway"}}, fh)
+        os.symlink(outside, os.path.join(self.out, "judged.json"))
+        rc, rep, err = self.lv("report", self.out)
+        self.assertEqual(rc, 2)
+        self.assertIn("link", err)
+        self.assertNotIn("a link read anyway", rep)
+
+
 class CompareTest(Bench):
     """Acceptance: `compare` on two objects, one with a figure the other lacks; a report's file reads
     as its object."""
