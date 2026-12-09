@@ -635,8 +635,18 @@ class ProbeCase(WallCase):
 class ProbeTest(ProbeCase):
 
     def test_all_five_pass_and_the_record(self):
-        left = set(os.listdir(tempfile.gettempdir()))
-        rec = self.run_probe("good")
+        # al21b: the probe's outside folder goes in a temp folder of this test's, since the
+        # other interpreter's pass of `make test` runs probes in the account's at the same time
+        own = os.path.realpath(tempfile.mkdtemp(prefix="al2-probe-tmp-"))
+        self.addCleanup(shutil.rmtree, own, True)
+        self.addCleanup(setattr, tempfile, "tempdir", tempfile.tempdir)
+        tempfile.tempdir = own
+        made, mkdtemp = [], tempfile.mkdtemp
+        with mock.patch.object(tempfile, "mkdtemp",
+                               lambda *a, **k: made.append(mkdtemp(*a, **k)) or made[-1]):
+            rec = self.run_probe("good")
+        self.assertEqual([os.path.dirname(p) for p in made
+                          if os.path.basename(p).startswith("agentik-probe-")], [own])
         self.assertEqual(self.checks(rec), dict.fromkeys(CHECKS, True), rec)
         self.assertIs(rec["ok"], True)
         self.assertIs(rec["restricted"], True)
@@ -651,8 +661,7 @@ class ProbeTest(ProbeCase):
         self.assertEqual([c["name"] for c in disk["checks"]], CHECKS)
         self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
         self.assertEqual(os.listdir(self.roots.state), ["probe.json"])
-        new = set(os.listdir(tempfile.gettempdir())) - left    # others write there too
-        self.assertEqual({n for n in new if n.startswith("agentik-probe-")}, set())
+        self.assertEqual(os.listdir(own), [])    # the outside folder made here is gone
 
     def test_a_bearer_token_fails_key(self):
         rec = self.run_probe("bearer")

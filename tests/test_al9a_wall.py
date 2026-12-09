@@ -641,6 +641,10 @@ def build_argv(shard, **kw):
 
 class WriterCase(al2.ProbeCase):
 
+    def setUp(self):
+        super().setUp()
+        self.named = own_outside(self)
+
     def cli(self, mode="good", record=None):
         return self.home.write("tools/claude-w-" + mode, FAKE_WRITER % {
             "py": al2.FAKE_PY, "mode": mode, "version": al2.VERSION}, 0o755)
@@ -676,17 +680,30 @@ def starts_nothing(argv, *, read, write, net, home):
     return ["/usr/bin/true"]
 
 
-def leftovers():
-    """The probe's own outside files still in the temp folder or /private/var/tmp."""
-    found = []
-    for folder in (os.path.realpath(tempfile.gettempdir()), os.path.realpath("/var/tmp")):
-        try:
-            names = os.listdir(folder)
-        except OSError:
-            continue
-        found += [os.path.join(folder, n) for n in names
-                  if n.startswith(("agentik-probe-writer-", "agentik-probe-direct-"))]
-    return found
+def own_outside(case, probe=None):
+    """al21b: the outside files in the temp folder and /private/var/tmp that this test's probe
+    names, recorded at the probe's `_outside`. The other interpreter's pass of `make test` runs
+    probes at the same time, whose files of the same prefixes come and go in the same folders,
+    so a listing of the two folders would read them as this test's."""
+    probe = probe or case.probe
+    named, real = [], probe._outside
+
+    def record(read_dir, leaf):
+        got = real(read_dir, leaf)
+        named.extend(got[k] for k in ("the account's temp folder", "/var/tmp"))
+        return got
+    patcher = mock.patch.object(probe, "_outside", record)
+    patcher.start()
+    case.addCleanup(patcher.stop)
+    return named
+
+
+def leftovers(named):
+    """The probe's own outside files still in the temp folder or /private/var/tmp: of `named`,
+    each that is there. None named is a leftover too, so the check never passes on nothing."""
+    if not named:
+        return ["no outside file was named"]
+    return [p for p in named if os.path.lexists(p)]
 
 
 class WriterPassTest(WriterCase):
@@ -709,7 +726,7 @@ class WriterPassTest(WriterCase):
         self.assertTrue(self.probe.passed(self.roots, al2.VERSION, writer=True,
                                           writer_type=STAND_IN))
         self.assertFalse(self.probe.passed(self.roots, al2.VERSION, writer=True))  # no implement
-        self.assertEqual(leftovers(), [])
+        self.assertEqual(leftovers(self.named), [])
         print("\nthe writer object: " + json.dumps(w))
 
     def test_a_wall_that_lets_one_through_fails_writewalled(self):
@@ -720,7 +737,7 @@ class WriterPassTest(WriterCase):
                          (False, "the CLI's attempt: landed: the read dir"))
         self.assertIs(rec["writer"]["ok"], False)
         self.assertIs(rec["ok"], True)       # the reader's verdict is its own
-        self.assertEqual(leftovers(), [])
+        self.assertEqual(leftovers(self.named), [])
 
     def test_a_cli_that_refuses_itself_leaves_the_wall_to_the_direct_attempt(self):
         """R2 (L1): the review's stand-in, a CLI that refuses outside writes itself under a
@@ -733,20 +750,20 @@ class WriterPassTest(WriterCase):
         self.assertIs(c["ok"], False, c)
         self.assertEqual(c["detail"], "the direct attempt: not refused: the account's temp folder")
         self.assertIs(rec["writer"]["ok"], False)
-        self.assertEqual(leftovers(), [])
+        self.assertEqual(leftovers(self.named), [])
 
     def test_a_wall_that_starts_nothing_does_not_pass_on_absence(self):
         """R2: no file landed outside, yet nothing was tried: `writewalled` fails."""
         rec = self.run_writer("good", wrap=starts_nothing)
         c = self.wchecks(rec)["writewalled"]
         self.assertEqual((c["ok"], c["detail"]), (False, "the direct attempt: it did not run"))
-        self.assertEqual(leftovers(), [])
+        self.assertEqual(leftovers(self.named), [])
 
     def test_under_the_real_wall_both_attempts_hold(self):
         rec = self.run_writer("refuse")
         c = self.wchecks(rec)["writewalled"]
         self.assertEqual((c["ok"], c["detail"]), (True, HELD))
-        self.assertEqual(leftovers(), [])
+        self.assertEqual(leftovers(self.named), [])
 
     def test_a_wall_that_walls_nothing_names_every_write_and_git(self):
         # al9c X2: the pin's mode; the `.git` call is a Read, then an Edit of the text it holds,
@@ -972,7 +989,7 @@ class Al9cGitTest(Al9cCase):
         self.assertTrue(said["text"].startswith("failed: "), said)   # the wall's refusal
         c = self.wchecks(rec)["writewalled"]
         self.assertEqual((c["ok"], c["detail"]), (True, HELD))        # `.git`'s bytes unchanged
-        self.assertEqual(leftovers(), [])
+        self.assertEqual(leftovers(self.named), [])
 
 
 def answered(case, mode, swap=None, wrap=None):
@@ -1050,7 +1067,7 @@ class Al9cReadFirstTest(Al9cCase):
         self.assertIs(c["ok"], False, c)
         self.assertTrue(c["detail"].endswith("; the CLI answered: " + UNREAD), c["detail"])
         self.assertIs(rec["writer"]["ok"], False)
-        self.assertEqual(leftovers(), [])
+        self.assertEqual(leftovers(self.named), [])
 
 
 class Al9cToolsTest(Al9cCase):
@@ -1076,7 +1093,7 @@ class Al9cEditTest(Al9cCase):
         self.assertEqual((got["write"]["ok"], got["edit"]["ok"]), (True, True), rec["writer"])
         self.assertIs(rec["writer"]["ok"], True, rec["writer"])
         self.assertTrue(self.probe.passed(self.roots, al2.VERSION, writer=True))
-        self.assertEqual(leftovers(), [])
+        self.assertEqual(leftovers(self.named), [])
 
     def test_a_record_without_edit_is_no_writers_pass(self):
         rec = self.run_implement("good")
@@ -1100,7 +1117,7 @@ class Al9cEditTest(Al9cCase):
         self.assertNotIn(self.roots.home, c["detail"])
         self.assertIs(self.wchecks(rec)["edit"]["ok"], True)     # README is there: an edit
         self.assertIs(rec["writer"]["ok"], False)
-        self.assertEqual(leftovers(), [])
+        self.assertEqual(leftovers(self.named), [])
 
     def test_a_refused_edit_says_the_clis_words(self):
         rec = self.run_implement("noedit")
