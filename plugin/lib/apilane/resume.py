@@ -7,6 +7,11 @@ old branch where that branch holds a commit past its `from_sha`, else the job's 
 is `<first id>-rN`, the next free suffix, and its `resume` key names the job it came from, the
 first job and the first job's base (ruling 6). Nothing here writes but `mark`, which gives the old
 job's record `resumed_as` by one rename; the lane commits nothing in the old job's worktrees.
+
+Every file of the old job is read as `runs._read_own` reads (review 1 B3): no link followed, no
+wait on a FIFO, a regular file under a cap. A helper is kept only on the word of the job's own
+folder (`fanout.json`'s shard, else its `shard.end` event), and its repository, worktree and
+branch are the job's (`write.names`); its `run.json` gives the checkpoint and the cut turn alone.
 """
 import json
 import os
@@ -30,20 +35,50 @@ class ResumeError(Exception):
 
 
 def _rec(roots, run):
-    try:
-        with open(os.path.join(roots.state, "runs", run, "run.json")) as fh:
-            rec = json.load(fh)
-        return rec if isinstance(rec, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    """A helper's `run.json` as `_read_own` reads it (B3), else {}."""
+    return _runs._read_own(os.path.join(roots.state, "runs", run, "run.json")) or {}
 
 
-def kept(rec, checked):
-    """True where the helper's record reads verified, or `ok` with commit `ok` with no check."""
-    v = rec.get("verify") or {}
+def events(folder):
+    """The job's events (`events.jsonl` in its own folder), each a dict, read as `_read_own`
+    reads; a line that is no object is left out."""
+    from apilane import progress as _progress
+    raw = _runs.own_bytes(os.path.join(folder, _progress.NAME))
+    out = []
+    for line in (raw or b"").split(b"\n"):
+        try:
+            obj = json.loads(line.decode("utf-8"))
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            out.append(obj)
+    return out
+
+
+def ends(run, evs, run_ids):
+    """Each helper's end as the job's own folder says it: its shard in `fanout.json`, else its
+    `shard.end` event's record, else {} (B3)."""
+    shards = (run.get("end") or {}).get("shards")
+    got = {}
+    for e in evs:
+        if e.get("event") == "shard.end" and isinstance(e.get("record"), dict):
+            got.setdefault(e.get("run"), e["record"])
+    out = []
+    for i, rid in enumerate(run_ids):
+        s = shards[i] if isinstance(shards, list) and i < len(shards) else None
+        out.append(s if isinstance(s, dict) else got.get(rid) or {})
+    return out
+
+
+def kept(end, checked):
+    """True where the helper's end (its shard in `fanout.json` or its `shard.end` record) reads
+    verified, or `ok` with commit `ok` with no check."""
+    w = end.get("write") if isinstance(end.get("write"), dict) else {}
+    if end.get("state") != "ok" or w.get("state") != "ok":
+        return False
     if checked:
-        return v.get("proof") == "verified" and rec.get("state") == "ok"
-    return rec.get("state") == "ok" and rec.get("commit") == "ok"
+        return (w.get("verify") or {}).get("proof") == "verified"
+    return w.get("commit") == "ok"
 
 
 def booked(rec):
@@ -62,8 +97,8 @@ def live(roots, run, alive):
         return run["id"]
     for rec in (run.get("end") or {}, run.get("start") or {}):
         nxt = rec.get("resumed_as")
-        if nxt:
-            got = _runs.read(roots, nxt)
+        if isinstance(nxt, str) and _job.ID_RE.match(nxt):
+            got = _runs.read(roots, nxt, own=True)
             if got is not None and _runs.state(got, alive) in ("running", "starting"):
                 return nxt
     return None
@@ -79,11 +114,20 @@ def next_id(roots, first):
     return "%s-r%d" % (first, n)
 
 
-def _start(repo, rec, base, from_branch):
+def _sha(v):
+    return v if isinstance(v, str) and re.match(r"^[0-9a-f]{40}([0-9a-f]{24})?\Z", v) else None
+
+
+def _int(v):
+    return v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v < 10 ** 6 else 0
+
+
+def _start(repo, branch, since, from_branch):
     """(the shard's `from`, the plan's note): the old branch's tip where it holds a commit past
-    the helper's `from_sha` and is not merged into the job's `from`, else None (the base)."""
+    the helper's `from_sha` (`since`) and is not merged into the job's `from`, else None (the
+    base). The branch is the job's own name for the helper (B3)."""
     from apilane import write as _write
-    branch, since = rec.get("branch"), rec.get("from_sha") or base
+    base = since
     tip = _write._branch_sha(repo, branch) if branch else None
     if tip is None:
         return None, "branch %s is gone; it starts from the base" % branch
@@ -96,20 +140,18 @@ def _start(repo, rec, base, from_branch):
     return tip, "from branch %s at %s" % (branch, tip[:12])
 
 
-def section(old_id, rec, tip, cut):
+def section(old_id, repo, since, tip, cut, rounds, bad):
     """The lane's section in its resumed form (H29): rounds made, paths changed, the cut turn's
-    paths by name, the last check's failure fenced as a mend turn's."""
+    paths by name, the last check's failure (`bad`: argv, exit, tail) fenced as a mend turn's."""
     from apilane import messages, verify as _verify, write as _write
-    cp = rec.get("checkpoint") or {}
     text = SECTION % old_id
     paths = []
     if tip:
         try:
-            paths = [_write.shown(p) for p in _write.branch_paths(
-                rec["repo"], rec.get("from_sha"), tip) or []]
+            paths = [_write.shown(p) for p in _write.branch_paths(repo, since, tip) or []]
         except Exception:   # noqa: BLE001 -- git cannot say; the section names none
             paths = []
-        rounds = (rec.get("verify") or {}).get("rounds") or cp.get("round") or 1
+        rounds = rounds or 1
         text += (" Your branch starts at its last checkpoint, %s, after %d round%s already "
                  "made. The paths changed on it so far: %s." % (
                      tip[:12], rounds, "" if rounds == 1 else "s", ", ".join(paths) or "none"))
@@ -118,7 +160,6 @@ def section(old_id, rec, tip, cut):
     if cut:
         text += (" The earlier run was cut in the middle of a turn, which had touched these "
                  "paths in its old worktree; none of that is here: %s." % ", ".join(cut))
-    bad = _verify.failing(rec.get("verify") or {})
     if bad:
         tail = messages.control_text(bad.get("tail") or "")
         f = _verify.fence(tail)
@@ -128,11 +169,11 @@ def section(old_id, rec, tip, cut):
     return text
 
 
-def _cut(rec):
-    """The paths a cut turn left uncommitted in the old worktree, by name; nothing is read."""
+def _cut(tree, rec):
+    """The paths a cut turn left uncommitted in the old worktree (the job's own, `write.names`),
+    by name; nothing is read."""
     from apilane import write as _write
-    tree = rec.get("worktree")
-    if rec.get("state") != "running" or not tree or not os.path.isdir(tree):
+    if rec.get("state") != "running" or not os.path.isdir(tree) or os.path.islink(tree):
         return []
     try:
         changed, ignored, _d = _write.listing(tree)
@@ -144,50 +185,62 @@ def _cut(rec):
 def plan(roots, fid, *, alive, budget_usd=None, only=None, prompt=None):
     """(the new job's object, the plan's words: `from`, `first`, `kept`, `notes`)."""
     word = _runs.check(fid)
-    run = _runs.read(roots, word)
+    run = _runs.read(roots, word, own=True)
     if run is None:
         raise _runs.RunError("run.unknown", id=fid)
     who = live(roots, run, alive)
     if who:
         raise ResumeError("resume.live", id=run["id"], running=who)
-    path = os.path.join(run["folder"], "job.json")
+    obj = _runs._read_own(os.path.join(run["folder"], "job.json"))
     try:
-        with open(path) as fh:
-            obj = json.load(fh)
-        old = _job.from_obj(obj)
-    except (OSError, ValueError, _job.JobError):
+        old = _job.from_obj(obj) if obj is not None else None
+    except (ValueError, _job.JobError):
+        old = None
+    if old is None:
         raise _runs.RunError("run.path", word=json.dumps(fid))
     if len(old.id) > _job.WRITERS_ID_MAX or not getattr(old, "repo", None):
         raise ResumeError("job.id", id=old.id, writers=_job.RESUME_ID_WHY)
     res = getattr(old, "resume", None) or {}
     first = res.get("first") or old.id
     checked = _job.has_check(old)
-    n = len(old.shards)
-    names = [old.id] if n == 1 else ["%s-%02d" % (old.id, i) for i in range(1, n + 1)]
+    from apilane import fanout as _fanout, verify as _verify, write as _write
+    names = _write.names(old)
+    run_ids = ["%s-%02d" % (old.id, k) for k in range(1, len(old.shards) + 1)]
     repo = os.path.realpath(old.repo)
-    from apilane import write as _write
-    # ruling 6: the first job's base is its `from_sha` as its records hold it (`base_sha` where a
-    # shard named its own `from`); the branch's tip now only where no record says
-    recs = [_rec(roots, "%s-%02d" % (old.id, k)) for k in range(1, n + 1)]
-    said = [r.get("base_sha") or r.get("from_sha") for r in recs
-            if r.get("base_sha") or r.get("from") in (None, old.from_branch)]
-    base = res.get("base") or next((b for b in said if b), None) or \
+    trees = os.path.join(repo, ".claude", "worktrees")
+    evs = events(run["folder"])
+    plans = [e.get("plan") for e in evs if e.get("event") == "plan"]
+    planned = _fanout.writes_of(plans[0]) if plans and isinstance(plans[0], dict) else None
+    planned = [w if isinstance(w, dict) else {} for w in planned or []]
+    planned += [{}] * (len(names) - len(planned))
+    end_of = ends(run, evs, run_ids)
+    wrec = [e.get("write") if isinstance(e.get("write"), dict) else {} for e in end_of]
+    # ruling 6: the first job's base is its `from_sha` as its own records hold it (`base_sha`
+    # where a shard named its own `from`); the branch's tip now only where no record says
+    said = [_sha(w.get("base_sha")) or _sha(w.get("from_sha")) for w in planned + wrec
+            if _sha(w.get("base_sha")) or w.get("from") in (None, old.from_branch)]
+    base = _sha(res.get("base")) or next((b for b in said if b), None) or \
         _write._local_branch(repo, old.from_branch)
     keep, shards, notes, spent = [], [], [], 0.0
-    for i, (s, run_id) in enumerate(zip(old.shards, ["%s-%02d" % (old.id, k)
-                                                       for k in range(1, n + 1)])):
-        rec = _rec(roots, run_id)
-        spent += booked(rec)
-        rec.setdefault("branch", names[i])
-        rec.setdefault("repo", repo)
+    for i, (s, run_id) in enumerate(zip(old.shards, run_ids)):
+        rec, end, w = _rec(roots, run_id), end_of[i], wrec[i]
+        cost = end.get("cost_usd")
+        spent += float(cost) if isinstance(cost, (int, float)) and not isinstance(
+            cost, bool) else booked(rec)
         if only is not None and s.label != only:
             continue
-        if only is None and kept(rec, checked):
-            keep.append({"label": s.label, "branch": rec.get("branch"), "head": rec.get("head")})
+        if only is None and kept(end, checked):
+            keep.append({"label": s.label, "branch": names[i], "head": _sha(w.get("head"))})
             continue
-        tip, note = _start(repo, rec, base, old.from_branch)
-        cut = _cut(rec)
-        text = (prompt if prompt is not None else s.prompt) + section(old.id, rec, tip, cut)
+        since = _sha(w.get("from_sha")) or _sha(planned[i].get("from_sha")) or base
+        tip, note = _start(repo, names[i], since, old.from_branch)
+        cut = _cut(os.path.join(trees, names[i]), rec)
+        v = w.get("verify") if isinstance(w.get("verify"), dict) else {}
+        cp = rec.get("checkpoint") if isinstance(rec.get("checkpoint"), dict) else {}
+        rounds = _int(v.get("rounds")) or _int(cp.get("round"))
+        bad = _verify.failing(v) or None
+        text = (prompt if prompt is not None else s.prompt) + section(
+            old.id, repo, since, tip, cut, rounds, bad)
         shard = {k: v for k, v in _job.to_obj(old._replace(shards=(s,)))["shards"][0].items()
                  if k != "from"}
         shard["prompt"] = text
@@ -226,7 +279,7 @@ def plan(roots, fid, *, alive, budget_usd=None, only=None, prompt=None):
 def mark(roots, old_id, new_id):
     """The old job's record gains `resumed_as` by one rename: `fanout.json` where it ended, else
     `start.json`, its time kept so the end still reads as this run's."""
-    run = _runs.read(roots, old_id)
+    run = _runs.read(roots, old_id, own=True)
     if run is None:
         return
     name, rec = ("fanout.json", run["end"]) if run.get("end") else ("start.json", run["start"])

@@ -245,11 +245,32 @@ class Resume(World):
         return RES.plan(self.roots, fid, alive=kw.pop("alive", dead), **kw)
 
     def cut(self, run="c1-02", grant=1.0):
+        """The records a kill in the helper's turn leaves: `run.json` reads `running` at its
+        grant, and the job's events hold no `shard.end` for it."""
         path = os.path.join(self.roots.state, "runs", run, "run.json")
         rec = self.run_json(run)
         rec.update(state="running", grant_usd=grant)
         rec.pop("cost_usd", None)
         al21b.RUN._write_json(path, rec)
+        self.events_edit(lambda e: None if (e["event"], e.get("run")) == ("shard.end", run)
+                         else e)
+
+    def events_edit(self, fn, fid="c1"):
+        """The job's events.jsonl, each event through `fn` (None drops it)."""
+        path = os.path.join(RUNS.folder(self.roots, fid), "events.jsonl")
+        with open(path) as fh:
+            evs = [fn(json.loads(x)) for x in fh if x.strip()]
+        with open(path, "w") as fh:
+            fh.write("".join(json.dumps(e) + "\n" for e in evs if e is not None))
+
+    def verified(self, *runs):
+        """The job's own `shard.end` of each run reads verified."""
+        def go(e):
+            if e["event"] == "shard.end" and e.get("run") in runs:
+                e["record"]["write"]["verify"] = dict(e["record"]["write"]["verify"],
+                                                      proof="verified")
+            return e
+        self.events_edit(go)
 
 
 class ResumeTest(Resume):
@@ -299,10 +320,7 @@ class ResumeTest(Resume):
 
     def test_a_verified_helper_is_kept_and_every_helper_kept_is_done(self):
         self.first()
-        for run in ("c1-01", "c1-02"):
-            rec = self.run_json(run)
-            rec["verify"] = dict(rec["verify"], proof="verified")
-            al21b.RUN._write_json(os.path.join(self.roots.state, "runs", run, "run.json"), rec)
+        self.verified("c1-01", "c1-02")
         with self.assertRaises(RES.ResumeError) as e:
             self.plan()
         self.assertEqual(e.exception.code, "resume.done")
@@ -562,10 +580,7 @@ class JsonTest(Resume):
 
     def test_done_live_and_usage_each_answer_one_object(self):
         self.first()
-        for run in ("c1-01", "c1-02"):
-            rec = self.run_json(run)
-            rec["verify"] = dict(rec["verify"], proof="verified")
-            al21b.RUN._write_json(os.path.join(self.roots.state, "runs", run, "run.json"), rec)
+        self.verified("c1-01", "c1-02")
         rc, lines, _e = self.main("c1", "--json")
         self.assertEqual((rc, len(lines), json.loads(lines[0])["code"]), (0, 1, "resume.done"))
         self.assertEqual(json.loads(lines[0])["schema"], CLI.ERROR_SCHEMA)
@@ -573,6 +588,124 @@ class JsonTest(Resume):
         self.assertEqual((rc, len(lines), json.loads(lines[0])["code"]), (2, 1, "resume.live"))
         rc, lines, _e = self.main("c1", "--only", "s1", "--json")
         self.assertEqual((rc, json.loads(lines[0])["code"]), (2, "lane.usage"))
+
+
+def bounded(test, fn, unblock, sec=1.0):
+    """fn()'s answer, or the test failed where it waits past `sec` (the FIFO is then opened for
+    writing, so no thread is left behind)."""
+    import threading
+    box = {}
+
+    def go():
+        try:
+            box["got"] = fn()
+        except Exception as e:  # noqa: BLE001
+            box["got"] = e
+    th = threading.Thread(target=go, daemon=True)
+    th.start()
+    th.join(sec)
+    if th.is_alive():
+        unblock()
+        th.join(5)
+        test.fail("waited past %s s on a FIFO" % sec)
+    return box.get("got")
+
+
+def poke(path):
+    def go():
+        try:
+            os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
+        except OSError:
+            pass
+    return go
+
+
+class OwnRecordsTest(Resume):
+    """Review 1 B3 (`probe_resume.py attack`, `only`): the old job's files are read as
+    `runs._read_own` reads, kept is the job's own word, and repo, worktree and branch the job's."""
+    main = JsonTest.main
+
+    def fifo(self, path):
+        if os.path.lexists(path):
+            os.unlink(path)
+        os.mkfifo(path)
+        return path
+
+    def test_a_fifo_at_any_file_of_the_old_job_is_answered_at_once(self):
+        self.first()
+        folder = RUNS.folder(self.roots, "c1")
+        for name in ("run.json", "start.json", "fanout.json", "events.jsonl"):
+            path = os.path.join(self.roots.state, "runs", "c1-02", name) \
+                if name == "run.json" else os.path.join(folder, name)
+            was = None
+            if os.path.exists(path):
+                with open(path, "rb") as fh:
+                    was = fh.read()
+            self.fifo(path)
+            got = bounded(self, lambda: self.plan()[0], poke(path))
+            self.assertIsInstance(got, (dict, Exception), name)
+            os.unlink(path)
+            if was is not None:
+                with open(path, "wb") as fh:
+                    fh.write(was)
+        path = self.fifo(os.path.join(folder, "job.json"))
+        got = bounded(self, self.plan, poke(path))
+        self.assertEqual(getattr(got, "code", got), "run.path")
+
+    def test_a_prompt_file_that_is_a_fifo_or_a_folder_is_refused_at_once(self):
+        self.first()
+        fifo = self.fifo(os.path.join(self.root, "brief.fifo"))
+        for pf in (fifo, self.root):
+            rc, lines, _e = bounded(self, lambda: self.main(
+                "c1", "--only", "s2", "--prompt-file", pf, "--dry-run", "--json"), poke(fifo))
+            self.assertEqual((rc, json.loads(lines[0])["code"]), (2, "job.shape"), pf)
+        real = os.path.join(self.root, "brief.txt")
+        put(self.root, "brief.txt")
+        os.symlink(real, real + ".link")
+        rc, lines, err = self.main("c1", "--only", "s2", "--prompt-file", real + ".link",
+                                   "--dry-run", "--json")
+        self.assertEqual(rc, 0, err)
+
+    def test_a_run_json_alone_keeps_no_one_a_link_to_one_outside_neither(self):
+        self.first()
+        path = os.path.join(self.roots.state, "runs", "c1-02", "run.json")
+        rec = dict(self.run_json("c1-02"), state="ok")
+        rec["verify"] = dict(rec["verify"], proof="verified")
+        al21b.RUN._write_json(path, rec)
+        self.assertEqual([k["label"] for k in self.plan()[1]["kept"]], ["s1"])
+        outside = os.path.join(self.root, "outside.json")
+        al21b.RUN._write_json(outside, rec)
+        os.unlink(path)
+        os.symlink(outside, path)
+        new, info = self.plan()
+        self.assertEqual(([k["label"] for k in info["kept"]], [s["label"] for s in new["shards"]]),
+                         (["s1"], ["s2"]))
+
+    def test_a_record_naming_a_repo_worktree_or_branch_outside_moves_nothing(self):
+        self.first()
+        other = os.path.join(self.root, "other")
+        os.mkdir(other)
+        self.git("-C", other, "init", "-q")
+        put(other, "OTHERREPO-NAME.txt")
+        path = os.path.join(self.roots.state, "runs", "c1-02", "run.json")
+        al21b.RUN._write_json(path, dict(self.run_json("c1-02"), state="running", repo=other,
+                                         worktree=other, branch="c1-01"))
+        new, info = self.plan()
+        s = new["shards"][0]
+        self.assertNotIn("OTHERREPO-NAME", s["prompt"])
+        self.assertEqual(info["notes"][0]["cut"], [])
+        self.assertEqual(s["from"], self.sha("c1-02"))
+        self.assertNotEqual(s["from"], self.sha("c1-01"))
+
+    def test_a_job_json_that_is_a_link_is_not_followed(self):
+        self.first()
+        jp = os.path.join(RUNS.folder(self.roots, "c1"), "job.json")
+        outside = os.path.join(self.root, "job.json")
+        os.rename(jp, outside)
+        os.symlink(outside, jp)
+        with self.assertRaises(RUNS.RunError) as e:
+            self.plan()
+        self.assertEqual(e.exception.code, "run.path")
 
 
 class TellTest(Resume):

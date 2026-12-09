@@ -332,10 +332,8 @@ def fanout_resume(args, roots, lane, parts, stdin, stdout, err, child, dry, yes,
             raise _jobs.JobError("job.shape", field="budget_usd", why="range")
     prompt = None
     if "--prompt-file" in got:
-        try:
-            with open(got["--prompt-file"], encoding="utf-8") as fh:
-                prompt = fh.read()
-        except (OSError, ValueError):
+        prompt = _prompt_file(got["--prompt-file"])
+        if prompt is None:
             raise _jobs.JobError("job.shape", field="--prompt-file", why="read")
         if not prompt.strip():
             raise _jobs.JobError("job.shape", field="--prompt-file", why="empty")
@@ -451,6 +449,29 @@ def _run_job(job, roots, lane, parts, stdin, stdout, err, child, dry, yes, as_js
     finally:
         if made is not None:
             runs.drop(roots, job.id, made)
+
+
+def _prompt_file(path):
+    """`--prompt-file`'s text (al25 review 1 B3): a link to a regular file is the caller's and is
+    followed; a FIFO, a folder or any file not regular is None at once, never a wait; at most
+    `runs.OWN_MAX` bytes of UTF-8."""
+    import stat
+    from apilane import runs
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except (OSError, TypeError, ValueError):
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > runs.OWN_MAX:
+            return None
+        with os.fdopen(os.dup(fd), "rb") as fh:
+            raw = fh.read(runs.OWN_MAX + 1)
+        return raw.decode("utf-8") if len(raw) <= runs.OWN_MAX else None
+    except (OSError, ValueError):
+        return None
+    finally:
+        os.close(fd)
 
 
 def _resumed(job):
