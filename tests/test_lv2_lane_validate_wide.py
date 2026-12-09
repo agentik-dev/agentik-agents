@@ -487,5 +487,22 @@ class ReportTest(Bench):
         self.assertEqual(lines[-1], "```")
 
 
+class PageTest(unittest.TestCase):
+    """The page names every new verb, word and flag; lv1's review 3 N1: the report's paragraph stands
+    on a line of its own under the exit table."""
+
+    def test_page(self):
+        with open(os.path.join(T1.REPO, "scripts", "lane-validate.md")) as fh:
+            page = fh.read()
+        for w in [w for w in LV.ONLY] + ["--opus-usd", "compare OLD NEW", "judged.json", "to-judge.json",
+                                          "at most 220 lines"] + list(LV.JUDGE_WORDS):
+            self.assertIn(w, page)
+        self.assertNotIn("at most 150 lines", page)
+        held = [l for l in page.splitlines() if "It holds no prompt" in l]
+        self.assertEqual(len(held), 1)
+        self.assertFalse(held[0].startswith("|"))
+        self.assertNotIn("\u2014", page)
+
+
 if __name__ == "__main__":
     unittest.main()
