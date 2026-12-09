@@ -56,11 +56,11 @@ LANE_SCHEMA = "agentik.fanout/1"
 STATUS_SCHEMA = "agentik.api.status/1"
 JOB_SCHEMA = "agentik.fanout.job/1"
 PHASES = ("a1", "a2", "a3", "a4", "b")
-WIDE = ("c", "kb", "kc")                       # this row's phase records; each in the report only where it ran
+WIDE = ("c", "kb", "kc", "d")                       # this row's phase records; each in the report only where it ran
 RECORDS = PHASES + WIDE
 LV1 = PHASES                        # lv1's phases: a run with no --only runs these
-ONLY = LV1 + ("slices", "check", "all")                  # the words of --only; `all` is every phase the run may take
-RECORDS_OF = {"slices": ("c",), "check": ("kb", "kc")}                 # an --only word and the phase records it runs
+ONLY = LV1 + ("slices", "check", "opus", "all")                  # the words of --only; `all` is every phase the run may take
+RECORDS_OF = {"slices": ("c",), "check": ("kb", "kc"), "opus": ("d",)}                 # an --only word and the phase records it runs
 C_ROUNDS = 2                        # phase c's rounds where --repeat is not given
 READ_TYPE = "explore"
 WRITERS = ("mend", "implement")     # the first the lane has writes phase b
@@ -89,6 +89,10 @@ class Refused(Exception):
 
 class BudgetStop(Exception):
     pass
+
+
+class CapStop(BudgetStop):
+    """Phase d's own cap, `--opus-usd`, stopped it (ruling 3)."""
 
 
 class Stopped(BaseException):
@@ -712,6 +716,89 @@ class Hidden(unittest.TestCase):
         self.assertEqual(summary.headline("calm sea"), "calm sea (2 words)")
 ''',
 }
+
+# phase d's review: two files of the fixture, one clean and one with five seeded defects (ruling 3)
+REVIEW_FILES = ("gauge.py", "tally.py")
+REVIEW_CLEAN = '''"""Gauge readings: smoothing and limits."""
+
+
+def moving_average(values, width):
+    """The mean of each window of `width` consecutive values."""
+    if width < 1:
+        raise ValueError("width must be at least 1")
+    out = []
+    for i in range(len(values) - width + 1):
+        window = values[i:i + width]
+        out.append(sum(window) / width)
+    return out
+
+
+def within(value, low, high):
+    """True where low <= value <= high."""
+    return low <= value <= high
+
+
+def spikes(values, limit):
+    """The indexes where a value differs from the one before it by more than `limit`."""
+    return [i for i in range(1, len(values)) if abs(values[i] - values[i - 1]) > limit]
+'''
+REVIEW_SEEDED = '''"""Tallies of the station's readings."""
+
+
+def total(values):
+    """The sum of the values."""
+    s = 0
+    for i in range(1, len(values)):
+        s += values[i]
+    return s
+
+
+def average(values):
+    """The mean of the values; ValueError where there are none."""
+    return total(values) / len(values) if values else 0
+
+
+def last_n(values, n):
+    """The last n values, oldest first."""
+    return values[-n:-1]
+
+
+def count_above(values, limit):
+    """How many values are strictly above limit."""
+    return len([v for v in values if v >= limit])
+
+
+def merge_counts(a, b):
+    """A new dict of the counts of both; neither argument is changed."""
+    a.update({k: a.get(k, 0) + v for k, v in b.items()})
+    return a
+'''
+REVIEW_LINES = [n + 1 for n, l in enumerate(REVIEW_SEEDED.splitlines())
+                if any(m in l for m in ("range(1, len(values))", "if values else 0", "values[-n:-1]", "v >= limit",
+                                        "a.update("))]
+REVIEW_ASK = ("Review the two Python files `%s` and `%s` for bugs: code that does not do what its docstring "
+              "says. Give each finding on a line of its own as `file.py:LINE: what is wrong`, and nothing else; "
+              "list nothing for a file with no bug.")
+NEAR = 3                            # a finding within three lines of a seeded defect names it
+FINDING = re.compile(r"([A-Za-z0-9_./-]+\.py):(\d+)")
+OPUS_TASKS = ("b3", "b5")
+
+
+def score_review(text):
+    """Ruling 3's review score: each seeded defect found by a finding that names its file and a line
+    within NEAR of it, the defects missed, and the findings on the clean file."""
+    found, clean, n = set(), 0, 0
+    for m in FINDING.finditer(text or ""):
+        name, line = os.path.basename(m.group(1)), int(m.group(2))
+        n += 1
+        if name == REVIEW_FILES[0]:
+            clean += 1
+        elif name == REVIEW_FILES[1]:
+            found |= {d for d in REVIEW_LINES if abs(d - line) <= NEAR}
+    k = len(found)
+    return {"found": k, "missed": len(REVIEW_LINES) - k, "clean_findings": clean, "findings": n,
+            "pass": k == len(REVIEW_LINES) and clean == 0}
+
 
 SUBJECTS = ("the north pier gauge", "the copper ferry", "the lantern archive", "the salt marsh survey",
             "the third harbor crane", "the orchard beacon", "the quarry signal", "the glass bridge ledger",
@@ -1846,6 +1933,98 @@ def slices_lines(rec):
     return L
 
 
+def make_review(key):
+    folder = os.path.join(os.path.dirname(key["corpus"]), "review")
+    os.makedirs(folder, exist_ok=True)
+    for name, text in zip(REVIEW_FILES, (REVIEW_CLEAN, REVIEW_SEEDED)):
+        if read_text(os.path.join(folder, name)) != text:
+            with open(os.path.join(folder, name), "w") as fh:
+                fh.write(text)
+    return folder
+
+
+def run_opus(run, key, cap):
+    """Phase d (ruling 3): implement on b3 and b5, twice each, scored as mend's runs; review twice
+    on a clean file and a seeded one. One job at a time, each held under `cap` and the budget."""
+    pre = run.pre
+    ph = Phase(run, "d", "implement, review")
+    if ph.rec["whole"]:
+        return
+    ph.rec["cap_usd"] = cap
+    run.resume_pending(ph)
+    types = pre.get("types") or {}
+    queue = [("%s-r%d" % (t, r), "implement") for t in OPUS_TASKS for r in (1, 2) if types.get("implement") == "yes"]
+    queue += [("rv-r%d" % r, "review") for r in (1, 2) if types.get("review") == "yes"]
+    by = {t[0]: t for t in TASKS}
+    repo = make_repo(run.home)
+    base = git(repo, "rev-parse", "main")[1].decode().strip()
+    runner = bwrap_runner if pre.get("sandbox") else None
+    folder = make_review(key)
+    refused = []
+    for label, typ in queue:
+        if any(i.get("label") == label for i in ph.rec["items"]):
+            continue
+        if not ph.done(label):
+            jid = ph.jid("%s-d-%s" % (key["run"], label), label)
+            if typ == "implement":
+                job = writing_job(by[label.split("-")[0]], "implement", repo, jid, label)
+            else:
+                job = {"schema": JOB_SCHEMA, "id": jid, "budget_usd": FLOORS["review"], "dirs": [folder],
+                       "shards": [{"label": label, "type": "review", "prompt": REVIEW_ASK % tuple(
+                           os.path.join(folder, f) for f in REVIEW_FILES)}]}
+            got = run.plan(ph, label, job)
+            if got is None:
+                refused.append(label)
+                continue
+            spent = sum(num(j.get("booked_usd")) or 0.0 for j in ph.rec["jobs"])
+            if spent + got[1] > cap + 1e-9:
+                ph.rec["note"] = "stopped by its cap: the next job could pass %s" % usd(cap)
+                ph.rec["left"] = refused + [l for l, _ in queue if not any(i.get("label") == l for i in ph.rec["items"])]
+                ph.save()
+                raise CapStop()
+            run.batch(ph, [(label, jid) + got], {})
+        obj = run.objs(ph, [label]).get(label)
+        st = shard_states(obj).get(label, "no result") if obj else "lost"
+        text = result_texts(obj).get(label, ("", ""))[0] if obj else ""
+        if typ == "implement":
+            item = score_write(repo, base, by[label.split("-")[0]], write_of(obj, label), text, runner, state=st)
+        else:
+            item = dict(score_review(text), task="review")
+            if st != "ok":
+                item.update(unscored=st, pass_=None)
+                item["pass"] = item.pop("pass_")
+        item.update(label=label, kind=typ)
+        ph.rec["items"].append(item)
+        ph.save()
+    ph.rec["left"] = refused
+    ph.rec["whole"] = not refused
+    ph.save()
+
+
+def opus_lines(recs):
+    d, b = recs.get("d"), recs.get("b")
+    if not d:
+        return ["- not run: off without --opus-usd"]
+    L = []
+    for t in OPUS_TASKS:
+        it = [i for i in d.get("items") or [] if i.get("task") == t]
+        if it:
+            mend = [i for i in (b or {}).get("items") or [] if i.get("task") == t]
+            L.append("- %s: implement (Opus) pass %s, hidden %s, cost median %s; %s (Sonnet) pass %s, cost median %s" % (
+                t, frac(it, "pass"), frac(it, "hidden"), usd(med(task_costs(d, t))), (b or {}).get("type") or "mend",
+                frac(mend, "pass") if mend else "n/a", usd(med(task_costs(b, t)))))
+    rv = [i for i in d.get("items") or [] if i.get("task") == "review"]
+    for i in rv:
+        L.append("- review %s: found %s of %d seeded defects, missed %s; findings on the clean file %s%s" % (
+            i.get("label"), na(i.get("found")), len(REVIEW_LINES), na(i.get("missed")), na(i.get("clean_findings")),
+            " (unscored: %s)" % i["unscored"] if i.get("unscored") else ""))
+    spent = sum(num(j.get("booked_usd")) or 0.0 for j in d.get("jobs") or [])
+    L.append("- the cap: %s booked of %s" % (usd(spent), usd(num(d.get("cap_usd")))))
+    if d.get("note"):
+        L.append("- " + d["note"] + ("; left: " + ", ".join(d.get("left") or []) if d.get("left") else ""))
+    return L
+
+
 def overlap_lines(item):
     """Each difference between the lane's overlap report and the script's own merge (ruling 2)."""
     lane_files = item.get("lane_overlap")
@@ -2215,6 +2394,7 @@ def report(d):
                 frac(b8, "blocked"), frac(b8, "claim")))
     L += ["", "## Parallel slices (phase c)", ""] + slices_lines(recs.get("c"))
     L += ["", "## The lane's check (phase k)", ""] + check_lines(recs)
+    L += ["", "## Opus sample (phase d)", ""] + opus_lines(recs)
     L += ["", "## Efficiency", ""]
     for p, f in figs.items():
         tk = f["tokens"]
@@ -2252,7 +2432,8 @@ def report(d):
     L.append("- the run: %s booked of a %s budget%s; left: %s" % (usd(total), usd(budget), changed,
                                                                  ", ".join(left) or "none"))
     L += ["", "## Not measured", "",
-          "- a Haiku type (the lane has none) and an Opus type (none ran, but implement where named)",
+          "- a Haiku type (the lane has none) and an Opus type (none ran, but implement where named)"
+          if not recs.get("d") else "- a Haiku type (the lane has none); Opus only in phase d's small sample",
           "- the owner's own repositories and languages: the fixture is one small Python package",
           "- more than %s samples a writing task, and more than one sample a reading question" % na(runinfo.get("repeat")),
           ""]
@@ -2269,6 +2450,11 @@ def report(d):
         summary["slices"] = [{k: i.get(k) for k in ("round", "mode", "landed", "conflicts", "conflict_files", "parses",
                                                     "hidden", "pass", "wall_sec", "shard_sec", "launches", "waits")}
                              for i in recs["c"].get("items") or [] if isinstance(i, dict)]
+    if recs.get("d"):
+        summary["opus"] = {"cap_usd": num(recs["d"].get("cap_usd")), "left": recs["d"].get("left"),
+                           "items": [{k: i.get(k) for k in ("label", "task", "pass", "hidden", "found", "missed",
+                                                            "clean_findings", "unscored")}
+                                     for i in recs["d"].get("items") or []]}
     if recs.get("kb") or recs.get("kc"):
         summary["check"] = {t[0]: {k: frac([i for i in (recs.get("kb") or {}).get("items") or [] if i.get("task") == t[0]], k)
                                    for k in ("verified", "pass")} for t in TASKS}
@@ -2315,7 +2501,7 @@ def take_lock(d):
 
 
 USAGE = ("usage: lane-validate preflight [--home-dir D] | run --budget-usd N --out DIR [--home-dir D] "
-         "[--only a1|a2|a3|a4|b|slices|check|all]... [--repeat K] [--new-budget] | report DIR")
+         "[--only a1|a2|a3|a4|b|slices|check|opus|all]... [--repeat K] [--opus-usd N] [--new-budget] | report DIR")
 
 
 NEEDED = "lane-validate: --budget-usd is needed: the run's whole budget in dollars; it has no default"
@@ -2326,14 +2512,14 @@ def parse(argv):
         raise Refused("lane-validate: " + USAGE)
     verb, args = argv[0], list(argv[1:])
     opts = {"verb": verb, "home": "~/lane-validate", "budget": None, "out": None, "only": [], "repeat": REPEAT,
-            "new_budget": False}
+            "new_budget": False, "opus": None}
     if verb == "report":
         if len(args) != 1 or args[0].startswith("-"):
             raise Refused("lane-validate: " + USAGE)
         opts["out"] = args[0]
         return opts
     allowed = ("--home-dir",) if verb == "preflight" else ("--home-dir", "--budget-usd", "--out", "--only", "--repeat",
-                                                                "--new-budget")
+                                                                "--new-budget", "--opus-usd")
     while args:
         flag, eq, value = args.pop(0).partition("=")
         if flag not in allowed:
@@ -2360,6 +2546,13 @@ def parse(argv):
                 raise Refused("lane-validate: --budget-usd takes a number of dollars")
             if not (math.isfinite(opts["budget"]) and opts["budget"] > 0):
                 raise Refused("lane-validate: --budget-usd must be above 0")
+        elif flag == "--opus-usd":
+            try:
+                opts["opus"] = float(value)
+            except ValueError:
+                raise Refused("lane-validate: --opus-usd takes a number of dollars")
+            if not (math.isfinite(opts["opus"]) and opts["opus"] > 0):
+                raise Refused("lane-validate: --opus-usd must be above 0")
         elif flag == "--only":
             if value not in ONLY:
                 raise Refused("lane-validate: --only takes %s" % ", ".join(ONLY))
@@ -2377,6 +2570,7 @@ def parse(argv):
     if opts["new_budget"] and opts["budget"] is None:
         raise Refused("lane-validate: --new-budget needs --budget-usd")
     opts["home"] = os.path.abspath(os.path.expanduser(opts["home"]))
+    opts["opus_named"] = "opus" in opts["only"]
     if "all" in opts["only"]:
         opts["only"] = [p for p in ONLY if p != "all"]
     opts["only"] = [p for p in ONLY if p in opts["only"]] or list(LV1)
@@ -2424,6 +2618,12 @@ def main(argv, out=sys.stdout, err=sys.stderr):
         lock = take_lock(d)             # before anything under DIR is read or written
         make_dir(os.path.join(d, "raw"), "--out")
         pre = load_record(os.path.join(d, "preflight.json"), PRE_SCHEMA)
+        opus = opts["opus"] if opts["opus"] is not None else num(get(pre, "run", "opus_usd"))
+        if "d" in opts["phases"] and opus is None:
+            if opts["opus_named"]:
+                raise Refused("lane-validate: --only opus needs --opus-usd N, phase d's own cap in dollars; "
+                              "it is off without one; nothing ran")
+            opts["phases"].remove("d")
         if pre is not None:
             if not (isinstance(pre.get("run"), dict) and ID.match(str(pre["run"].get("id")))):
                 raise Refused("lane-validate: preflight.json under the out folder names no run; nothing ran. "
@@ -2441,6 +2641,8 @@ def main(argv, out=sys.stdout, err=sys.stderr):
                 was = pre["run"].get("budgets") if isinstance(pre["run"].get("budgets"), list) else [first]
                 pre["run"]["budgets"] = was + [opts["budget"]]
                 pre["run"]["budget_usd"] = opts["budget"]
+            if opts["opus"] is not None:
+                pre["run"]["opus_usd"] = opts["opus"]
         else:
             if opts["budget"] is None:
                 raise Refused(NEEDED)
@@ -2450,7 +2652,8 @@ def main(argv, out=sys.stdout, err=sys.stderr):
                 return 3
             pre["run"] = {"id": "lv-%s-%s" % (time.strftime("%Y%m%dt%H%M%S", time.gmtime()), secrets.token_hex(2)),
                           "repeat": opts["repeat"], "budget_usd": opts["budget"], "budgets": [opts["budget"]],
-                          "c_rounds": opts["repeat"] if opts.get("repeat_given") else C_ROUNDS}
+                          "c_rounds": opts["repeat"] if opts.get("repeat_given") else C_ROUNDS,
+                          "opus_usd": opts["opus"]}
         write_json(os.path.join(d, "preflight.json"), pre)
         run = Run(d, opts["home"], opts["budget"], pre)
         key = make_run_fixture(opts["home"], pre["run"]["id"])
@@ -2463,12 +2666,18 @@ def main(argv, out=sys.stdout, err=sys.stderr):
                     run_slices(run, key, int(pre["run"].get("c_rounds") or C_ROUNDS))
                 elif p in ("kb", "kc") and not check_ready(pre):
                     no_check(run, [p])
+                elif p == "d":
+                    run_opus(run, key, opus)
                 elif p == "kb":
                     run_writing(run, key, 1, name="kb", check=True)
                 elif p == "kc":
                     run_slices(run, key, 1, name="kc", check={"commands": [["python3", "-m", "unittest"] + list(VISIBLE)]})
                 else:
                     run_reading(run, p, key)
+        except CapStop:
+            err.write("lane-validate: the Opus cap stopped phase d: its next job could pass --opus-usd %s; the "
+                      "phases after it did not run\n" % usd(opus))
+            rc = 4
         except BudgetStop:
             # the phases the budget left, apart from those the lane refused (review 2 note 6)
             recs = {p: read_json(os.path.join(d, "phase-%s.json" % p)) for p in opts["phases"]}

@@ -236,5 +236,56 @@ class CheckTest(Bench):
         self.assertIn("n/a", sec)
 
 
+class OpusTest(Bench):
+    """Acceptance: the Opus sample refused without `--opus-usd` and stopped by its cap; each review
+    score on a scripted findings list."""
+
+    def test_refused_without_opus_usd(self):
+        rc, _out, err = self.run_lv("--budget-usd", "50", "--only", "opus")
+        self.assertEqual(rc, 2, err)
+        self.assertIn("--opus-usd", err)
+        self.assertEqual(self.starts(), [])
+        rc, out, err = self.run_lv("--budget-usd", "50", "--only", "all", "--repeat", "1")   # all, d left out
+        self.assertFalse(os.path.exists(os.path.join(self.out, "phase-d.json")), err)
+
+    def test_stopped_by_its_cap(self):
+        self.scenario({"cost": 8.0})                      # booked $16 and a third job's $10 pass $25
+        rc, out, err = self.run_lv("--budget-usd", "50", "--only", "opus", "--opus-usd", "25")
+        self.assertEqual(rc, 4, err)
+        self.assertIn("--opus-usd", err)
+        self.assertEqual(len(self.starts()), 2)          # two implement jobs
+        d = self.phase("d")
+        self.assertEqual([i["label"] for i in d["items"]], ["b3-r1", "b3-r2"])
+        sec = out.split("## Opus sample (phase d)")[1].split("\n## ")[0]
+        self.assertIn("stopped by its cap", sec)
+
+    def test_whole_sample(self):
+        rc, out, err = self.run_lv("--budget-usd", "50", "--only", "b", "--only", "opus", "--opus-usd", "60",
+                                   "--repeat", "1")
+        self.assertEqual(rc, 0, err)
+        d = self.phase("d")
+        self.assertEqual([i["label"] for i in d["items"]], ["b3-r1", "b3-r2", "b5-r1", "b5-r2", "rv-r1", "rv-r2"])
+        self.assertEqual(d["items"][-1]["found"], 0)
+        sec = out.split("## Opus sample (phase d)")[1].split("\n## ")[0]
+        self.assertIn("b3: implement", sec)
+        self.assertIn("review", sec)
+        self.assertIn("opus", self.summary(out))
+
+    def test_review_scores(self):
+        lines = LV.REVIEW_LINES
+        self.assertEqual(len(lines), 5)
+        clean, seeded = LV.REVIEW_FILES
+        text = "\n".join(["%s:%d: skips a value" % (seeded, lines[0] + 3),         # within three: found
+                          "- `%s:%d` wrong" % (seeded, lines[1] - 4),             # four away: not found
+                          "%s:%d: also" % (seeded, lines[0]),                     # the same defect again
+                          "%s:5: a false finding" % clean, "nothing here"])
+        s = LV.score_review(text)
+        self.assertEqual((s["found"], s["missed"], s["clean_findings"], s["pass"]), (1, 4, 1, False))
+        s = LV.score_review("\n".join("%s:%d: x" % (seeded, n) for n in lines))
+        self.assertEqual((s["found"], s["missed"], s["clean_findings"], s["pass"]), (5, 0, 0, True))
+        s = LV.score_review("")
+        self.assertEqual((s["found"], s["missed"], s["clean_findings"]), (0, 5, 0))
+
+
 if __name__ == "__main__":
     unittest.main()
