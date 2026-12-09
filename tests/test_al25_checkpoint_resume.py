@@ -414,16 +414,65 @@ class BaseTest(Resume):
 
 
 class JsonTest(Resume):
-    def main(self, *argv, alive=False):
-        import types
+    def main(self, *argv, alive=False, lane=None, child=None):
         out, err = io.StringIO(), io.StringIO()
-        parts = types.SimpleNamespace(alive=lambda pid, started: alive,
-                                      wall_backend=lambda: "test")
+        parts = CLI.Parts()     # the lane's own parts, but whether a process is alive
+        parts.alive, parts.wall_backend = (lambda pid, started: alive), (lambda: "test")
         with mock.patch.object(CLI, "agents_cli", None), \
-                mock.patch("apilane.config.lane", lambda *a, **k: self.lane()):
+                mock.patch("apilane.config.lane", lambda *a, **k: lane or self.lane()):
             rc = CLI.main(["fanout", "resume"] + list(argv), roots=self.roots, parts=parts,
-                          stdout=out, stderr=err)
+                          stdout=out, stderr=err, **({"child": child} if child else {}))
         return rc, out.getvalue().splitlines(), err.getvalue()
+
+    def unmarked(self):
+        run = RUNS.read(self.roots, "c1")
+        return "resumed_as" not in (run.get("start") or {}) and \
+            "resumed_as" not in (run.get("end") or {})
+
+    def test_the_days_ceiling_refuses_a_resume_and_the_old_record_is_unmarked(self):
+        self.first()
+        rc, lines, _e = self.main("c1", "--yes", "--json", lane=self.lane(max_day_usd=1.0))
+        self.assertEqual((rc, len(lines), json.loads(lines[0])["code"]), (2, 1, "budget.day"))
+        self.assertTrue(self.unmarked())
+        self.assertFalse(os.path.isdir(RUNS.folder(self.roots, "c1-r2")))
+
+    def test_a_budget_left_under_the_need_is_its_own_refusal(self):
+        self.first()
+        self.cut(grant=2.99)
+        rc, lines, err = self.main("c1", "--yes", "--json")
+        got = json.loads(lines[0])
+        self.assertEqual((rc, len(lines), got["code"]), (2, 1, "resume.budget"))
+        self.assertIn("--budget-usd", err)
+        self.assertIn("$0.00", err)
+        self.assertTrue(self.unmarked())
+        rc, _l, err = self.main("c1", "--dry-run", "--budget-usd", "2")
+        self.assertEqual(rc, 0, err)
+
+    def test_a_dry_run_prints_the_plan_and_reserves_nothing(self):
+        self.first()
+        rc, lines, err = self.main("c1", "--dry-run")
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(any(x.startswith("resume: from job c1 (first c1)") for x in lines), lines)
+        self.assertIn("  kept: s1 (c1-01)", lines)
+        rc, lines, err = self.main("c1", "--dry-run", "--json")
+        self.assertEqual((rc, len(lines)), (0, 1), err)
+        got = json.loads(lines[0])
+        self.assertEqual((got["plan"]["id"], got["plan"]["resume"]["from"]), ("c1-r2", "c1"))
+        self.assertTrue(self.unmarked())
+        self.assertFalse(os.path.isdir(RUNS.folder(self.roots, "c1-r2")))
+        from apilane import write as W2
+        self.assertNotIn("c1-r2", {h.lower() for h in W2._held_ids(self.roots)})
+
+    def test_a_detached_resume_hands_the_resumed_job_to_its_child(self):
+        self.first()
+        took = os.path.join(self.root, "child-stdin.json")
+        child = ["/bin/sh", "-c", 'cat > "$0"; exit 0', took]
+        rc, _l, err = self.main("c1", "--yes", "--detach", child=child)
+        with open(took) as fh:
+            got = json.load(fh)
+        self.assertEqual((got["id"], got["resume"]["from"], got["resume"]["kept"]),
+                         ("c1-r2", "c1", ["c1-01"]), err)
+        self.assertEqual(RUNS.read(self.roots, "c1")["start"]["resumed_as"], "c1-r2")
 
     def test_done_live_and_usage_each_answer_one_object(self):
         self.first()

@@ -203,6 +203,12 @@ def plan(roots, fid, *, alive, budget_usd=None, only=None, prompt=None):
     total = start.get("budget_usd") if isinstance(start.get("budget_usd"), (int, float)) \
         else old.budget_usd
     budget = float(budget_usd) if budget_usd is not None else round(max(total - spent, 0.0), 6)
+    if budget_usd is None:      # build 2: the budget left is refused as itself, never job.shape
+        from apilane import types as _types
+        need = round(sum(_types.floor(s["type"], bool(s.get("fable"))) for s in shards), 6)
+        if budget <= 0 or budget < need - 1e-9:
+            raise ResumeError("resume.budget", id=old.id, left_usd=budget, need_usd=need,
+                              spent_usd=round(spent, 6), budget_usd=total)
     # ruling 6: the kept branches of every job before this one, then this one's, each named by
     # its helper's label, and the first job's labels in its shard order
     labels = list(res.get("labels") or []) if len(res.get("labels") or []) == len(

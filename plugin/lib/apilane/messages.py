@@ -74,6 +74,10 @@ TEXTS = {
                   "lists each by its top. Nothing ran." % DOOR,
     "resume.live": "%s fanout resume: job {id} has not ended ({running} runs). Nothing ran; "
                    "resume it once {running} has ended." % DOOR,
+    "resume.budget": "%s fanout resume: job {id} has {left_usd_text} of its {budget_usd_text} left "
+                     "after the {spent_usd_text} its helpers booked, under the {need_usd_text} the "
+                     "helpers to resume need. Nothing ran; give the new job its budget with "
+                     "--budget-usd." % DOOR,
     "resume.done": "%s fanout resume: every helper of job {id} is kept ({kept}). Nothing to "
                    "resume." % DOOR,
     "write.from": "%s: {from} is not a local branch of {repo}. Nothing ran; name one in the "
@@ -309,7 +313,7 @@ TEXTS = {
 def _texts(fields):
     out = dict(fields)
     for k in ("budget_usd", "max_fanout_usd", "day_sum_usd", "max_day_usd", "spent_usd", "hard_usd",
-              "pace_usd", "max_month_usd"):
+              "pace_usd", "max_month_usd", "left_usd", "need_usd"):
         if k in fields:
             out[k + "_text"] = cents(fields[k])
     if "why" in fields:
