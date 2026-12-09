@@ -303,6 +303,8 @@ class _Run(object):
         self.closed = False
         self.last_write = 0.0
         self.bound_hit = False  # the run passed its bound (al21b R9)
+        self.bound_sec = None   # a job with a check: its run ends past this, as a stop ends it
+        self.t0 = time.monotonic()
         self.prepare = None     # a writing job's worktree step: None when made, else a reason
         self.settle_one = None  # a writing shard's screen and commit, on its own thread (al20 R5)
         folder = os.path.join(roots.state, "live", session)
@@ -509,6 +511,10 @@ class _Run(object):
     def wait(self, ready):
         """Wait until ready() or a stop; beat at least every BEAT_SEC."""
         while True:
+            if (self.bound_sec is not None and not self.stop.is_set()
+                    and time.monotonic() - self.t0 > self.bound_sec):
+                self.bound_hit, self.signame = True, "bound"     # al21b R9, the refuter's B3
+                self.stop.set()
             with self.cond:
                 if self.stop.is_set() or ready():
                     return
@@ -739,6 +745,8 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
         cwd = _runs.cwd_for((ws or [{}])[0].get("repo") or getattr(job, "repo", None),
                             p.get("dirs") or getattr(job, "dirs", None))
         state = _Run(job, lane, roots, session, emit, now, started, pid_started, cwd=cwd)
+        if p.get("check") is not None:
+            state.bound_sec = _runs.BOUND_SEC if bound_sec is None else bound_sec
         booked[0], halt[0] = state.floor, state.halt
         slots =[_Slot(n, s, "%s-%02d" % (job.id, n), p["shards"][n - 1]["model"])
                  for n, s in enumerate(job.shards, start=1)]

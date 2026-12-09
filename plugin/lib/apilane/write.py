@@ -597,7 +597,8 @@ def _locked_git(tree, *args):
     end = time.monotonic() + LOCK_RETRY_SEC
     while True:
         rc, out, err = git(tree, *args)
-        if rc == 0 or not any(w in (err or b"") for w in LOCK_WORDS) or time.monotonic() >= end:
+        said = err if isinstance(err, bytes) else (err or "").encode("utf-8", "replace")
+        if rc == 0 or not any(w in said for w in LOCK_WORDS) or time.monotonic() >= end:
             return rc, out, err
         time.sleep(0.5)
 

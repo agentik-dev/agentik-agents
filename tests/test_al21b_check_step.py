@@ -405,5 +405,79 @@ class WhyTest(Checks):
 res_grant = [10.0]      # the implement type's floor: the one shard's grant
 
 
+# -- 9, 10: the bound, a stop, git under a running helper --------------------------------------
+
+class JobsTest(Checks):
+    def test_three_writers_with_check_jobs_1_never_run_two_checks_at_once(self):
+        lock = os.path.join(self.root, "one-at-a-time")
+        check = sh("mkdir '%s' || exit 9; sleep 0.4; rmdir '%s'" % (lock, lock))
+        res = self.fan(self.cjob({"commands": [check], "jobs": 1, "rounds": 1}, shards=3),
+                       writes=ok_txt)
+        ws = self.writes_of(res)
+        self.assertEqual([w["verify"]["proof"] for w in ws], ["verified"] * 3, ws)
+        self.assertEqual(res.rc, 0)
+
+
+def _sleepers(tag):
+    out = subprocess.run(["/bin/ps", "-axo", "command"], capture_output=True, text=True).stdout
+    return [l for l in out.splitlines() if tag in l and "ps -axo" not in l]
+
+
+class StopTest(Checks):
+    def test_a_stop_during_a_check_leaves_a_settled_record_and_no_process(self):
+        tag = "sleep 31.25"
+        timer = threading.Timer(1.5, os.kill, (os.getpid(), signal.SIGTERM))
+        timer.start()
+        self.addCleanup(timer.cancel)
+        t0 = time.monotonic()
+        w, v, res = self.one({"commands": [sh(tag)]}, ok_txt)
+        self.assertLess(time.monotonic() - t0, 20)
+        self.assertEqual((v["proof"], v["why"], w["commit"]), ("unverified", "stopped", "ok"), w)
+        self.assertEqual(v["commands"][0]["cut"], "stopped")
+        self.assertEqual(self.log(), ["c1: s1"])
+        self.assertEqual(_sleepers(tag), [])
+        self.assertEqual(res.rc, 1)
+
+
+class BoundTest(Checks):
+    def test_a_job_passing_its_bound_at_run_time_is_ended(self):
+        w, v, res = self.one({"commands": [sh("sleep 32.5")]}, ok_txt, bound_sec=1)
+        self.assertEqual((v["why"], w["commit"]), ("bound", "ok"), w)
+        self.assertEqual(res.shards[0].reason, "signal:bound")
+        self.assertEqual(_sleepers("sleep 32.5"), [])
+
+    def test_a_job_with_no_check_has_no_run_time_bound(self):
+        res = self.fan(self.job(), writes=ok_txt, bound_sec=0.001)
+        self.assertEqual((res.rc, self.writes_of(res)[0]["commit"]), (0, "ok"))
+
+
+class GitTest(Checks):
+    def test_a_held_lock_is_waited_for_then_refused_with_gits_line(self):
+        tree = os.path.join(self.root, "t")
+        self.git("worktree", "add", "-q", "-b", "t", tree)
+        put(tree, "n.txt")
+        lock = os.path.join(self.repo, ".git", "worktrees", "t", "index.lock")
+        open(lock, "w").close()
+        threading.Timer(1.0, os.unlink, (lock,)).start()
+        self.assertEqual(W.commit_paths(tree, ["n.txt"], ("m", "b")), (True, None))
+        put(tree, "o.txt")
+        open(lock, "w").close()
+        with mock.patch.object(W, "LOCK_RETRY_SEC", 0.5):
+            ok, line = W.commit_paths(tree, ["o.txt"], ("m", "b"))
+        self.assertFalse(ok)
+        self.assertIn("index.lock", line)
+
+    def test_a_worktree_removed_under_a_helper_fails_it_and_the_others_go_on(self):
+        def writes(tree, n, k):
+            put(tree, "f%d.txt" % n)
+            if n == 1:
+                self.git("worktree", "remove", "--force", tree)
+        res = self.fan(self.cjob({"commands": [["true"]]}, shards=2), writes=writes)
+        ws = self.writes_of(res)
+        self.assertEqual((res.shards[0].state, ws[0]["commit"]), ("failed", "refused:git"), ws[0])
+        self.assertEqual((res.shards[1].state, ws[1]["verify"]["proof"]), ("ok", "verified"))
+        self.assertEqual(res.rc, 1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
