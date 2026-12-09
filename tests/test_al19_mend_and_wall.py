@@ -177,7 +177,7 @@ class MendMessagesTest(unittest.TestCase):
 def writer_rec(kind, version="9.9.9"):
     t = T.TYPES[kind]
     return {"writer": {"version": version, "type": t.name, "tools": sorted(t.tools), "ok": True,
-                       "checks": [{"name": n, "ok": True} for n in P.WRITER_CHECKS]}}
+                       "format": "stream-json", "checks": [{"name": n, "ok": True} for n in P.WRITER_CHECKS]}}
 
 
 class MendProbeTest(unittest.TestCase):

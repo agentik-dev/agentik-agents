@@ -216,6 +216,7 @@ TEXTS = {
         "                             [--max-shard-usd N] [--timeout-sec N] [--id ID] [--tag TAG] PROMPT...\n"
         "       agentik agents fanout wait [ID] [--timeout SEC] [--json]\n"
         "       agentik agents fanout status [ID | --all] [--json]\n"
+        "       agentik agents fanout watch [ID] [--since N] [--json]\n"
         "       agentik agents fanout stop [ID]\n"
         "       agentik agents fanout diff [ID] [--json]\n"
         "JOB is a JSON file, or - for stdin: {{\"schema\": \"agentik.fanout.job/1\", \"id\", \"tag\", \"budget_usd\", \"dirs\": [],\n"

@@ -280,7 +280,11 @@ class ArgvTest(unittest.TestCase):
 
     def test_read_argv_is_the_pins(self):
         for name, (argv, _row) in PIN.items():
-            self.assertEqual(sha(self.build(name)), argv, name)
+            # al24 R2: the pins were taken in the `json` format; the stream's two words read as it
+            a = self.build(name)
+            i = a.index("--output-format")
+            self.assertEqual(a[i:i + 3], ["--output-format", "stream-json", "--verbose"])
+            self.assertEqual(sha(a[:i] + ["--output-format", "json"] + a[i + 3:]), argv, name)
 
 
 # -- 2, 4: the key ------------------------------------------------------------------------------
@@ -759,16 +763,18 @@ class DoctorProbeRowTest(World):
         return got[0][len(head):]
 
     def rec(self, writer=None, ok=True):
-        r = {"schema": "agentik.api.probe/1", "cli_version": "9.9.9", "ok": ok, "checks": []}
+        r = {"schema": "agentik.api.probe/1", "cli_version": "9.9.9", "ok": ok, "checks": [],
+             "format": "stream-json"}     # al24 R4: a pass made in the format the lane reads
         if writer is not None:
             r["writer"] = writer
         return r
 
     def writer(self, failed=(), version="9.9.9"):
-        names = ("key", "tools", "walled", "restricted", "write", "edit", "writewalled", "inert")
+        names = ("key", "tools", "walled", "restricted", "write", "edit", "writewalled", "inert",
+                 "stream")     # al24 R4
         checks = [{"name": n, "ok": n not in failed, "detail": ""} for n in names]
         return {"version": version, "ok": not failed, "type": "implement",
-                "tools": ["Edit", "Read"], "checks": checks}
+                "tools": ["Edit", "Read"], "checks": checks, "format": "stream-json"}
 
     def test_passed(self):
         self.assertEqual(self.row(self.rec(self.writer())), "ok at CLI 9.9.9; writer ok")

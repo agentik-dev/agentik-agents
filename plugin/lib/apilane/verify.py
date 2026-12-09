@@ -20,6 +20,7 @@ import json
 import os
 import stat
 import threading
+import time
 import types as _pytypes
 
 WHYS = ("no-check", "empty", "refused", "failed", "cut:wall", "cut:memory", "rounds", "budget",
@@ -116,12 +117,15 @@ class Context(object):
     """What every shard's steps share: the job's check, the run's stop, the lock, the key."""
 
     def __init__(self, *, job, lane, roots, key, wrap, lock, stop, run_shard, kwargs, settle,
-                 bounded=None, emit=None, check_run=None):
+                 bounded=None, emit=None, check_run=None, progress=None, events=None):
         from apilane import runs as _runs
         self.job, self.lane, self.roots, self.key, self.wrap = job, lane, roots, key, wrap
         self.lock, self.stop, self.run_shard, self.kwargs = lock, stop, run_shard, kwargs
         self.settle, self.emit = settle, emit or (lambda *a, **k: None)
         self.bounded = bounded or (lambda: False)
+        # al24 R5, R6: the helper's phase in the live record, and the job's events
+        self.progress = progress or (lambda *a, **k: None)
+        self.event = events or (lambda *a, **k: None)
         c = getattr(job, "check", None) or {}
         self.rounds, self.wall_sec, self.memory_mb, cjobs = _runs.check_caps(job, lane)
         self.env = dict(c.get("env") or {})
@@ -215,6 +219,14 @@ def _steps(ctx, slot, state, box):
     box["end"] = end
 
     def settle(st, label=None, own=False):
+        ctx.progress(slot, phase="screen")
+        rec = _settle(st, label, own)
+        if rec.get("commit") == "ok":
+            ctx.progress(slot, phase="commit", head=rec.get("head"))
+            ctx.event("commit", run=slot.run, head=rec.get("head"), paths=rec.get("paths") or [])
+        return rec
+
+    def _settle(st, label=None, own=False):
         # review 2 B2: each commit is made onto the lane's last one, the first onto `from_sha`;
         # al22 review 2 B3: the helper's own settle leaves out what the tool's calls made
         made = getattr(slot, "check_made", None) if own else None
@@ -315,11 +327,19 @@ def _steps(ctx, slot, state, box):
             return done(dict(rec, commit="refused:git"), None)
         if not _acquire(ctx):
             return done(settle("ok"), "stopped")
+        round_no = end["made"] + 1      # the events' round: the lane's own after-turn runs
+        run_round = _round(slot, run_dir)   # the runner's round, shared with the tool's calls
+        ctx.progress(slot, phase="check", check=_shown(commands[0])[:200] if commands else None)
+        started, told = teller(ctx, run_dir, run_round,
+                               lambda argv: ctx.progress(slot, phase="check",
+                                                         check=_shown(argv)[:200]),
+                               run=slot.run, round=round_no)
         try:
-            results, code = _check_once(ctx, slot, commands, tree, run_dir,
-                                        _round(slot, run_dir))
+            results, code = _check_once(ctx, slot, commands, tree, run_dir, run_round,
+                                        started=started)
         finally:
             _release(ctx)
+        told(results)
         end["made"] += 1
         end["last"] = results
         if any(r.get("cut") == "leak" for r in results):
@@ -372,9 +392,13 @@ def _steps(ctx, slot, state, box):
                              turn=end["turns"], left=ctx.rounds - end["fails"],
                              paths=[_write.shown(p) for p in paths], rec=bad)
         kwargs = dict(ctx.kwargs, write=w)
+        if getattr(slot, "note", None) is not None:
+            kwargs["note"] = slot.note
         ctx.emit("shard.mend", run=slot.run, turn=end["turns"])
         if serve is not None:       # al22: the tool's folder cleared, its server named
             kwargs.update(tool_turn(serve))
+        ctx.progress(slot, phase="turn", round=end["turns"])
+        ctx.event("turn.start", run=slot.run, round=end["turns"])
         try:
             # N8: the turn reads the stop once its process is recorded, and ends its group
             raw2 = ctx.run_shard(slot.shard._replace(prompt=prompt), grant_usd=left,
@@ -386,6 +410,10 @@ def _steps(ctx, slot, state, box):
             if serve is not None:
                 serve.close()
         c2, e2 = _cost(raw2, left)
+        ctx.progress(slot, cost_usd=round(spent + c2, 6))
+        ctx.event("turn.end", run=slot.run, round=end["turns"], state=getattr(
+            raw2, "state", None) or "failed", cost_usd=c2, turns=getattr(slot, "view", {}).get(
+            "turns"))
         spent += c2
         est = est or e2
         end["raw"] = raw2
@@ -434,7 +462,8 @@ def _round(slot, run_dir):
     return getattr(slot, "check_runs", 0) + 1
 
 
-def _check_once(ctx, slot, commands, tree, run_dir, round_no, wall_sec=None, stop=None):
+def _check_once(ctx, slot, commands, tree, run_dir, round_no, wall_sec=None, stop=None,
+                started=None):
     """(records, code): one run of the commands, and the code of the lane's refusal where the
     runner refused (B2), else None. A refusal keeps the records of the commands that ran (N4)
     and is the round's last record, under the refused command's own argv (B3). A run that made
@@ -446,7 +475,7 @@ def _check_once(ctx, slot, commands, tree, run_dir, round_no, wall_sec=None, sto
                              wall_sec=wall_sec or ctx.wall_sec, memory_mb=ctx.memory_mb,
                              round_no=round_no, key=ctx.key, wrap=ctx.wrap,
                              stop=stop if stop is not None else ctx.stop,
-                             home=ctx.roots.home), None
+                             home=ctx.roots.home, started=started), None
     except _check.CheckError as e:
         n = e.fields.get("number")
         if isinstance(n, int) and 0 < n <= len(commands):
@@ -551,6 +580,41 @@ def _screen_only(tree, paths, message):
     return False, SCREEN_ONLY
 
 
+def teller(ctx, run_dir, log_round, view, first=1, **marks):
+    """(started, told): the `check.start` and `check.end` events of one `_check_once` (al24 R6),
+    each with `marks` and `command`, its number (`first` for the run's first). `started` is the
+    runner's callback: the view names the one command running and counts its seconds from its
+    start (`view(argv)`), and the command before it, which a check runs past only on exit 0 and
+    no cut, has its `check.end` first (review 1 B6); `told(results)` says, from the records,
+    what the callback did not."""
+    from apilane import check as _check
+    box = {"start": 0, "end": 0, "t0": None, "argv": None}
+
+    def started(n, argv):
+        now = time.monotonic()
+        if n > 1 and box["start"] == n - 1 and box["end"] == n - 2:
+            ctx.event("check.end", command=first + n - 2, argv=box["argv"], exit=0, cut=None,
+                      seconds=round(now - box["t0"], 3),
+                      log=os.path.join(os.path.realpath(run_dir), _check.LOG,
+                                       "round-%d-%d.log" % (log_round, n - 1)), **marks)
+            box["end"] = n - 1
+        view(argv)
+        ctx.event("check.start", command=first + n - 1, argv=list(argv), **marks)
+        box.update(start=n, t0=now, argv=list(argv))
+
+    def told(results):
+        for i, r in enumerate(results, 1):
+            if i > box["start"]:
+                ctx.event("check.start", command=first + i - 1, argv=r.get("argv"), **marks)
+                box["start"] = i
+            if i > box["end"]:
+                ctx.event("check.end", command=first + i - 1, argv=r.get("argv"),
+                          exit=r.get("exit"), cut=r.get("cut"), seconds=r.get("seconds"),
+                          log=r.get("log"), **marks)
+                box["end"] = i
+    return started, told
+
+
 def _tool_work(ctx, slot, serve, idx, stop, n, deadline=None):
     """One call of the tool, on a thread of its own while the turn runs: a place among the
     job's checks, the screen of al21b's ruling 5 (`settle` with `split`, its commit step one
@@ -596,7 +660,8 @@ def _tool_work(ctx, slot, serve, idx, stop, n, deadline=None):
         results, code, short = [], None, False
         pre = _made_listing(w["worktree"])
         try:
-            got = _tool_cmds(ctx, slot, serve, cmds, w, run_dir, deadline, stop, results)
+            got = _tool_cmds(ctx, slot, serve, cmds, w, run_dir, deadline, stop, results, n,
+                             nums=[k + 1 for k in idx])
         finally:
             post = _made_listing(w["worktree"]) if pre is not None else None
             if post is not None:     # al22 review 2 B3: kept for the turn's after-turn step
@@ -619,20 +684,34 @@ def _made_listing(tree):
     return set(changed) | set(ignored)
 
 
-def _tool_cmds(ctx, slot, serve, cmds, w, run_dir, deadline, stop, results):
+def _tool_cmds(ctx, slot, serve, cmds, w, run_dir, deadline, stop, results, call=None,
+               nums=None):
     """The commands of one call, in order, into `results`: (the lane's refusal code or None,
-    whether the call's time ran out), or None where the call was ended."""
+    whether the call's time ran out), or None where the call was ended. Each command's events
+    carry the shard's run and `call` (al24, phase 2), and `command`, its number in the job's
+    own commands (`nums`, the call's indexes + 1), the number the after-turn check gives it
+    (review 3 B1); the helper's view names the command running and its seconds while its
+    phase stays `turn`."""
     import time
     code, short = None, False
-    for argv in cmds:
+    nums = list(nums) if nums is not None else list(range(1, len(cmds) + 1))
+    for i, argv in zip(nums, cmds):
         left = deadline - _kept_sec() - time.monotonic()
         if left < 1:
             short = True
             break
         by_time = left < serve.cap_sec     # review 2 B1: the wall is what is left
-        got, code = _check_once(ctx, slot, [argv], w["worktree"], run_dir,
-                                _round(slot, run_dir), stop=stop,
-                                wall_sec=max(1, int(min(serve.cap_sec, left))))
+        log_round = _round(slot, run_dir)
+        started, told = teller(ctx, run_dir, log_round,
+                               lambda a: ctx.progress(slot, check=_shown(a)[:200]), first=i,
+                               run=slot.run, call=call)
+        try:
+            got, code = _check_once(ctx, slot, [argv], w["worktree"], run_dir, log_round,
+                                    stop=stop, wall_sec=max(1, int(min(serve.cap_sec, left))),
+                                    started=started)
+        finally:
+            ctx.progress(slot, check=None)
+        told(got)
         results += got
         if stop.is_set():
             return None

@@ -18,8 +18,10 @@ import signal
 import threading
 import time
 
+from apilane import job as _job
 from apilane import ledger
 from apilane import pool as pools
+from apilane import progress as _progress
 from apilane import runs as _runs
 
 LIVE_SCHEMA = "agentik.api.live/1"
@@ -319,6 +321,11 @@ class _Slot(object):
         self.roots_state = None
         self.cmds = None        # its check's commands (al21b)
         self.turn = None        # (raw, error) of its turns so far
+        self.check_t0 = None    # when its check began (al24 R5)
+        self.view = {"label": shard.label, "type": shard.type, "run": run, "phase": "queued",
+                     "round": 0, "rounds": None, "check": None, "check_sec": None, "turns": 0,
+                     "cost_usd": 0.0, "last": None, "branch": None, "head": None,
+                     "changed": ledger.stamp(ledger.utcnow())}
 
 
 class _Run(object):
@@ -345,6 +352,10 @@ class _Run(object):
         self.t0 = time.monotonic()
         self.prepare = None     # a writing job's worktree step: None when made, else a reason
         self.settle_one = None  # a writing shard's screen and commit, on its own thread (al20 R5)
+        self.events = None      # the job's events file (al24 R6)
+        self.job_view = None    # the job's own phase while the trial runs (al24, phase 2)
+        self.job_t0 = None      # when the trial's check command started
+        self.slots = []
         folder = os.path.join(roots.state, "live", session)
         self.live = os.path.join(folder, job.id + ".json")
 
@@ -363,7 +374,67 @@ class _Run(object):
                           and s.result.state == "ok"),
                 "failed": sum(1 for s in slots if s.state == "done"
                               and s.result.state != "ok"),
-                "beat": ledger.stamp(ledger.utcnow()), "ended": ended}
+                "beat": ledger.stamp(ledger.utcnow()), "ended": ended,
+                "shards": [self._view(s) for s in slots], **self._job_view()}
+
+    def _job_view(self):
+        """The job-level phase, only while the trial merge runs: `phase` `trial`, the trial's
+        check command running (`check`) and its seconds (`check_sec`), else no key."""
+        if not self.job_view:
+            return {}
+        v = dict(self.job_view)
+        if self.job_t0 is not None:
+            v["check_sec"] = round(time.monotonic() - self.job_t0, 1)
+        return v
+
+    def trial_phase(self, phase, check=None):
+        """al24, phase 2: the job's own phase, `trial` while al23's trial merge and its check
+        run (`check` the command running), None once it ended; the live record rewritten."""
+        with self.cond:
+            self.job_view = ({"phase": phase, "check": check, "check_sec": None}
+                             if phase else None)
+            self.job_t0 = time.monotonic() if phase and check else None
+            self.write_live()
+
+    def _view(self, slot):
+        v = dict(slot.view)
+        if slot.check_t0 is not None and v.get("check"):
+            v["check_sec"] = round(time.monotonic() - slot.check_t0, 1)
+        return v
+
+    def phase(self, slot, **fields):
+        """al24 R5: the helper's view moved, and the live record rewritten by one rename. A
+        `check` with no `phase` is a tool call's command, its seconds counted while the phase
+        stays; `slot` None is the job's own view, the trial's (phase 2)."""
+        if slot is None:
+            return self.trial_phase(fields.get("phase") or "trial", check=fields.get("check"))
+        with self.cond:
+            if fields.get("phase") == "check" or ("phase" not in fields and fields.get("check")):
+                slot.check_t0 = time.monotonic()
+            elif "phase" not in fields and "check" in fields:
+                slot.check_t0 = None
+                fields.setdefault("check_sec", None)
+            elif "phase" in fields:
+                slot.check_t0 = None
+                fields.setdefault("check", None)
+                fields.setdefault("check_sec", None)
+            slot.view.update(fields)
+            slot.view["changed"] = ledger.stamp(ledger.utcnow())
+            self.write_live()
+
+    def event(self, name, **fields):
+        _progress.add(self.events, name, **fields)
+
+    def shard_end(self, slot):
+        """The shard's `shard.end` event, once: its result and, for a writer, its record."""
+        with self.cond:
+            if getattr(slot, "ended_event", False) or slot.result is None:
+                return
+            slot.ended_event = True
+        rec = dict(slot.result._asdict())
+        if slot.wrec is not None:
+            rec["write"] = slot.wrec
+        self.event("shard.end", run=slot.run, record=rec)
 
     def write_live(self, ended=None):
         """One rename; the caller holds self.cond."""
@@ -410,9 +481,14 @@ class _Run(object):
         with self.cond:
             slot.result = result
             slot.state = "done"
+            slot.view.update(phase="done", check=None, check_sec=None,
+                             changed=ledger.stamp(ledger.utcnow()))
+            slot.check_t0 = None
             self.write_live()
             self.cond.notify_all()
         self.emit("shard.end", run=slot.run, **result._asdict())
+        if slot.thread is None:     # never started: its end is here (al24 R6)
+            self.shard_end(slot)
 
     def finish(self, slot, raw, error):
         """A shard's own end, on its worker thread."""
@@ -588,6 +664,7 @@ class _Run(object):
                 continue
             slot.grant = grant
             if self.prepare is not None:
+                self.phase(slot, phase="worktree")
                 why = self.prepare(slot)
                 if why:
                     self.pool.settle(grant, 0.0)
@@ -597,9 +674,11 @@ class _Run(object):
                     continue
             with self.cond:
                 slot.state = "running"
-                self.write_live()
+            self.phase(slot, phase="turn", round=1)
             self.emit("shard.start", run=slot.run, type=slot.shard.type,
                       label=slot.shard.label)
+            self.event("shard.start", run=slot.run, type=slot.shard.type,
+                       label=slot.shard.label)
             t = threading.Thread(target=self._work, args=(slot, run_shard, kwargs),
                                  name="shard-" + slot.run)
             t.daemon = True
@@ -625,7 +704,25 @@ class _Run(object):
                                                 "stopped", slot.model))
 
     def _work(self, slot, run_shard, kwargs):
+        try:
+            self._work_steps(slot, run_shard, kwargs)
+        finally:
+            self.shard_end(slot)
+
+    def turn_end(self, slot, raw, turn=1):
+        """The turn's end: its event and the view's cost."""
+        cost = getattr(raw, "cost_usd", None)
+        cost = cost if isinstance(cost, (int, float)) and not isinstance(cost, bool) \
+            and math.isfinite(cost) else 0.0
+        self.phase(slot, cost_usd=round(float(slot.view.get("cost_usd") or 0.0) + cost, 6))
+        self.event("turn.end", run=slot.run, round=turn,
+                   state=getattr(raw, "state", None) or "failed", cost_usd=cost,
+                   turns=slot.view.get("turns"))
+
+    def _work_steps(self, slot, run_shard, kwargs):
         raw = error = None
+        slot.note = lambda **f: self.phase(slot, **f)
+        kwargs = dict(kwargs, note=slot.note)
         if slot.w is not None:
             kwargs = dict(kwargs, write=slot.w)
         serve = getattr(slot, "serve", None)
@@ -636,6 +733,7 @@ class _Run(object):
             if not got:     # review 1 N8: no tool set up, so the prompt names the lane's run alone
                 slot.shard = slot.shard._replace(prompt=_verify.first_prompt(
                     slot.prompt0, slot.cmds, self.ctx.rounds, tool=False))
+        self.event("turn.start", run=slot.run, round=1)
         try:
             raw = run_shard(slot.shard, grant_usd=slot.grant, fanout=self.job.id,
                             number=slot.number, **kwargs)
@@ -644,6 +742,7 @@ class _Run(object):
         finally:
             if serve is not None:   # a call still running when the turn ended is ended
                 serve.close()
+        self.turn_end(slot, raw)
         with self.cond:
             stopped = slot.booked           # a stop booked it failed, as a single stop does
         if slot.w is not None and self.settle_one is not None and slot.cmds:
@@ -658,7 +757,16 @@ class _Run(object):
         if slot.w is not None and self.settle_one is not None:
             # al20 R5: the screen and the commit on this shard's own thread, once its process
             # has ended; the record's `empty` or `leak` reaches the result at the job's end
-            self.settle_one(slot, "failed" if stopped else _state(raw, error))
+            self.phase(slot, phase="screen")
+            try:
+                self.settle_one(slot, "failed" if stopped else _state(raw, error))
+                rec = slot.wrec or {}
+                if rec.get("commit") == "ok":
+                    self.phase(slot, head=rec.get("head"))
+                    self.event("commit", run=slot.run, head=rec.get("head"),
+                               paths=rec.get("paths") or [])
+            finally:    # review 3 note 1: the helper's last word is `done`, its head kept
+                self.phase(slot, phase="done")
 
     def on_signal(self, signum, _frame):
         try:
@@ -725,8 +833,16 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
         models=None, settle_write=None, mark=True, check_probe=None, bound_sec=None):
     """Plan, probe, key, reserve, then the shards; settle at the end. `mark` False leaves the
     month's notices unmarked, for a caller that marks them once it has shown them (review 1 F4)."""
-    emit = emit or _quiet
+    told = emit or _quiet
     session = session_name(session)
+    events = _progress.open_for(_runs.folder(roots, job.id)) if _job.ID_RE.match(
+        str(getattr(job, "id", ""))) else None
+
+    def emit(event, **fields):
+        """al24 R6: the events a harness follows are written down, then told as before."""
+        if event in ("plan", "reserved", "done"):
+            _progress.add(events, event, **fields)
+        told(event, **fields)
     p = plan(job, lane=lane, roots=roots, models=models, check_dirs=check_dirs, now=now)
     job = floored(job)[0]       # the plan's job, raised to its floors (al17 B1)
     emit("plan", plan=p)
@@ -794,6 +910,7 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
         cwd = _runs.cwd_for((ws or [{}])[0].get("repo") or getattr(job, "repo", None),
                             p.get("dirs") or getattr(job, "dirs", None))
         state = _Run(job, lane, roots, session, emit, now, started, pid_started, cwd=cwd)
+        state.events = events
         if p.get("check") is not None:
             state.bound_sec = _runs.BOUND_SEC if bound_sec is None else bound_sec
         booked[0], halt[0] = state.floor, state.halt
@@ -813,13 +930,16 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
             from apilane import job as _jobmod, verify as _verify
             ctx = _verify.Context(job=job, lane=lane, roots=roots, key=value, wrap=wrap,
                                   lock=lock, stop=state.stop, run_shard=run_shard, kwargs=kwargs,
-                                  settle=settle_write, bounded=lambda: state.bound_hit, emit=emit)
+                                  settle=settle_write, bounded=lambda: state.bound_hit, emit=emit,
+                                  progress=state.phase, events=state.event)
             state.ctx = ctx
             from apilane import probe as _probe
             ctx.tool = _probe.checktool_verdict(record) is True     # al22 R7
             for slot, w in zip(slots, ws):
                 slot.w, slot.roots_state = w, roots.state
+                slot.view.update(branch=w.get("branch"), head=w.get("from_sha"))
                 slot.cmds = _jobmod.shard_check(job, slot.shard)
+                slot.view["rounds"] = ctx.rounds if slot.cmds else None
                 if slot.cmds:   # R4 a: the first turn's prompt names the commands
                     slot.prompt0 = slot.shard.prompt
                     slot.shard = slot.shard._replace(prompt=_verify.first_prompt(
@@ -904,8 +1024,14 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
                 done = [(s, r) for s, r in zip(slots, wrecs) if r.get("commit") == "ok"]
                 if len(done) >= 2:
                     over = _overlap_of(ws[0], done)
-                    tried = _trial_of(job, ws[0], done, ctx, lock, roots, value, state,
-                                      p.get("check") is not None)
+                    _progress.overlap(events, over)     # al24 R6, phase 2: each its event
+                    state.trial_phase("trial")
+                    try:
+                        tried = _trial_of(job, ws[0], done, ctx, lock, roots, value, state,
+                                          p.get("check") is not None)
+                    finally:
+                        state.trial_phase(None)
+                    _progress.trial(events, tried)
             spent = round(state.pool.settled, 6)
             booked[0] = None     # the settle below is the one; a raise in it is not settled twice
             ledger.settle(roots, fanout=job.id, spent_usd=spent, now=now,

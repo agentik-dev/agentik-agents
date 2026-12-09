@@ -2,7 +2,7 @@
 
     fanout JOB | <the short form> [--dry-run] [--yes] [--detach] [--json]
     fanout wait [ID] [--timeout SEC] [--json] | fanout status [ID | --all] [--json] | fanout stop [ID]
-    fanout diff [ID] [--json]
+    fanout diff [ID] [--json] | fanout watch [ID] [--since N] [--json]
     api status [--json] | api probe | api key set [--recipient R] | api key remove
 
 and three the dispatcher alone calls: `unwalled` (exit 2 with one line where the file says on or
@@ -41,7 +41,27 @@ SESSION = re.compile(r"[A-Za-z0-9-]{1,128}\Z")
 SESSION_ENV = ("CLAUDE_CODE_SESSION_ID", "AGENTIK_PARENT_SID", "ANTIGRAVITY_CONVERSATION_ID")
 VERB_FLAGS = ("--dry-run", "--yes", "--json")
 DETACH = "--detach"
-RUN_VERBS = ("wait", "status", "stop", "diff")
+RUN_VERBS = ("wait", "status", "stop", "diff", "watch")
+ERROR_SCHEMA = "agentik.fanout.error/1"
+FIXES = {"run.unknown": "agentik agents fanout status --all",
+         "run.none": "agentik agents fanout status --all",
+         "run.two": "agentik agents fanout status",
+         "yes.need": "add --yes to run the job"}
+
+
+def fanout_error(stdout, code, fields=None, text=None, fix=None):
+    """al24 R9: a fan-out verb's refusal under `--json`, one object on stdout."""
+    from apilane import messages
+    fields = {k: v if isinstance(v, (str, int, float, bool)) or v is None else str(v)
+              for k, v in (fields or {}).items()}
+    try:
+        stdout.write(json.dumps({"schema": ERROR_SCHEMA, "code": code, "fields": fields,
+                                 "text": text if text is not None else messages.say(code, **fields),
+                                 "fix": fix or FIXES.get(code, "agentik agents fanout --help")},
+                                sort_keys=True) + "\n")
+        stdout.flush()
+    except (OSError, ValueError):
+        pass
 RUNS_SCHEMA = "agentik.agents.fanout/1"
 PARTS = {
     "parse": ("job", "parse"), "plan": ("fanout", "plan"), "run": ("fanout", "run"),
@@ -182,10 +202,13 @@ def main(argv, *, roots=None, parts=None, stdin=None, stdout=None, stderr=None, 
             err(messages.say(e.code, **e.fields))
             return 2
     picked = run_verb(argv[1:]) if verb == "fanout" else None
+    fan_json = verb == "fanout" and "--json" in argv
     if picked is not None:
         try:
             return run_verbs(picked, roots, Parts() if parts is None else parts, stdout, err)
         except Usage:
+            if fan_json:
+                fanout_error(stdout, "lane.usage")
             _refuse_usage(thing="agentik agents fanout", why=messages.say("lane.usage"))
             return 2
     try:
@@ -207,6 +230,10 @@ def main(argv, *, roots=None, parts=None, stdin=None, stdout=None, stderr=None, 
         err(messages.say("wall.platform", platform=platform.system()))
         return 2
     if not lane.enabled:
+        if fan_json:
+            fanout_error(stdout, "off", {"verb": verb_words(argv),
+                                         "config": paths.tilde(roots.config, roots.home)},
+                         fix="agentik agents api status")
         err(messages.say("off", verb=verb_words(argv), config=paths.tilde(roots.config, roots.home)))
         if argv == ["api", "status"]:
             _live_rows(roots, Parts() if parts is None else parts, stdout)
@@ -224,6 +251,8 @@ def main(argv, *, roots=None, parts=None, stdin=None, stdout=None, stderr=None, 
             return fanout(argv[1:], roots, lane, parts, stdin, stdout, err, child, t=t)
         return api(argv[1:], roots, lane, parts, stdin, stdout, err, t=t)
     except Usage:
+        if fan_json:
+            fanout_error(stdout, "lane.usage")
         _refuse_usage(thing="agentik agents " + verb, why=messages.say("lane.usage"))
         return 2
     except ImportError as e:
@@ -233,6 +262,8 @@ def main(argv, *, roots=None, parts=None, stdin=None, stdout=None, stderr=None, 
         code = getattr(e, "code", None)
         if not isinstance(code, str):
             raise
+        if fan_json:
+            fanout_error(stdout, code, getattr(e, "fields", None) or {})
         err(messages.say(code, **(getattr(e, "fields", None) or {})))
         return 1 if code == "probe.fail" and argv[:2] == ["api", "probe"] else 2
 
@@ -312,6 +343,8 @@ def fanout(rest, roots, lane, parts, stdin, stdout, err, child=None, t=None):
         return 0
     if not yes:
         if not (hasattr(stdin, "isatty") and stdin.isatty()):
+            if as_json:
+                fanout_error(stdout, "yes.need")
             err(messages.say("yes.need"))
             return 2
         err(messages.say("ask").rstrip("\n"))
@@ -645,7 +678,7 @@ def run_verbs(picked, roots, parts, stdout, err):
     lane's file says."""
     from apilane import messages, runs
     verb, args, as_json = picked
-    word, timeout, every = None, float(runs.WAIT_SEC), False
+    word, timeout, every, since = None, float(runs.WAIT_SEC), False, 0
     i = 0
     while i < len(args):
         a = args[i]
@@ -665,6 +698,16 @@ def run_verbs(picked, roots, parts, stdout, err):
                 raise Usage()
         elif verb == "status" and a == "--all" and not every:
             every = True
+        elif verb == "watch" and (a == "--since" or a.startswith("--since=")):
+            if a == "--since":
+                if i >= len(args):
+                    raise Usage()
+                value, i = args[i], i + 1
+            else:
+                value = a.split("=", 1)[1]
+            if not (value.isascii() and value.isdigit()):   # review 1 B5
+                raise Usage()
+            since = int(value)
         elif a.startswith("--") or word is not None:
             raise Usage()
         else:
@@ -674,9 +717,17 @@ def run_verbs(picked, roots, parts, stdout, err):
     session = session_id()
     if verb == "diff":
         return show_diff(roots, word, session, as_json, stdout, err)
+    if verb == "watch":
+        return watch(roots, word, since, session, as_json, parts, stdout, err)
     try:
         if verb == "status":
             rows = runs.status(roots, word, every_run=every, session=session, alive=parts.alive)
+            if word is not None:    # al24 R5, R8: each helper of the job named
+                for r in rows:
+                    r["helpers"] = runs.helpers_of(roots, r["id"])
+                    # phase 2: an ended job's `overlap` and `trial` (al23), where it holds them
+                    end = (runs.read(roots, r["id"]) or {}).get("end") or {}
+                    r.update((k, end[k]) for k in ("overlap", "trial") if k in end)
             if as_json:
                 stdout.write(json.dumps({"schema": RUNS_SCHEMA, "ok": True, "tool": "agents",
                                          "running": sum(len(r["running"]) for r in rows),
@@ -684,6 +735,11 @@ def run_verbs(picked, roots, parts, stdout, err):
             else:
                 for r in rows:
                     stdout.write(status_line(r) + "\n")
+                    if word is not None and r["state"] != "ended":
+                        for h in r.get("helpers") or []:
+                            stdout.write("  " + helper_line(h) + "\n")
+                        if r.get("phase") == "trial":
+                            stdout.write("  " + trial_line(r) + "\n")
                     if word is not None:
                         run_rec = runs.read(roots, r["id"])
                         for s in (runs.failed_shards(roots, run_rec) if run_rec else []):
@@ -696,15 +752,68 @@ def run_verbs(picked, roots, parts, stdout, err):
             res = runs.stop(roots, word, session=session, alive=parts.alive)
     except runs.RunError as e:
         text = messages.say(e.code, **e.fields)
-        if verb == "status" and as_json:
-            stdout.write(json.dumps({"schema": RUNS_SCHEMA, "ok": False, "tool": "agents",
-                                     "error": {"code": e.code, "message": text,
-                                               "remedy": "agentik agents fanout status --all"}})
-                         + "\n")
-        else:
+        if as_json:     # al24 R9: one object, a refusal included
+            fanout_error(stdout, e.code, e.fields, text)
+        if not (verb == "status" and as_json):
             err(text)
         return 124 if e.code == "run.starting" else 2
-    return show(verb, res, as_json, timeout, stdout, err)
+    return show(verb, res, as_json, timeout, stdout, err, roots=roots)
+
+
+def helper_line(h):
+    """`fanout status <id>`'s line of one helper (al24 R5)."""
+    bits = ["%s (%s): %s" % (h.get("label"), h.get("type"), h.get("phase") or h.get("state"))]
+    if h.get("rounds"):
+        bits.append("round %s of %s" % (h.get("round"), h.get("rounds")))
+    if h.get("check"):
+        bits.append("check %s, %ss" % (h.get("check"), h.get("check_sec")))
+    bits.append("%s turns, $%.4f" % (h.get("turns") or 0, float(h.get("cost_usd") or 0.0)))
+    if h.get("last"):
+        bits.append("last %s" % h["last"])
+    if h.get("head"):
+        bits.append("head %s" % str(h["head"])[:12])
+    return ", ".join(bits)
+
+
+def trial_line(row):
+    """`fanout status <id>`'s line of the job's trial merge while it runs (al24, phase 2)."""
+    if row.get("check"):
+        return "trial merge: check %s, %ss" % (row["check"], row.get("check_sec"))
+    return "trial merge: running"
+
+
+def watch(roots, word, since, session, as_json, parts, stdout, err):
+    """`fanout watch` (al24 R7): one line an event, flushed; `wait`'s exit codes at the end."""
+    from apilane import messages, progress, runs
+    try:
+        for kind, obj in runs.watch(roots, word, session=session, since=since,
+                                    alive=parts.alive):
+            if kind == "event":
+                stdout.write((json.dumps(obj, sort_keys=True) if as_json
+                              else progress.brief(obj)) + "\n")
+                stdout.flush()
+                continue
+            run, end_kind, row = obj["run"], obj["kind"], obj["row"]
+            if end_kind == "ended":
+                rc = run["end"].get("rc")
+                return rc if rc in (0, 1) else 1
+            if end_kind == "lost":
+                err(messages.say("run.lost", id=run["id"], budget_usd=row["budget_usd"],
+                                 log_text="; its log: %s" % run["log"] if run["log"] else ""))
+            elif end_kind == "gone":
+                err(messages.say("run.gone", id=run["id"], spent_usd=obj.get("spent_usd"),
+                                 budget_usd=row["budget_usd"]))
+            elif end_kind == "never":
+                err(messages.say("run.never", id=run["id"],
+                                 log_text="; its log: %s" % run["log"] if run["log"] else ""))
+            return 1
+    except runs.RunError as e:
+        text = messages.say(e.code, **e.fields)
+        if as_json:
+            fanout_error(stdout, e.code, e.fields, text)
+        err(text)
+        return 124 if e.code == "run.starting" else 2
+    return 1
 
 
 def show_diff(roots, word, session, as_json, stdout, err):
@@ -715,6 +824,8 @@ def show_diff(roots, word, session, as_json, stdout, err):
     try:
         fid, shards = runs.diff(roots, word, session=session)
     except runs.RunError as e:
+        if as_json:
+            fanout_error(stdout, e.code, e.fields)
         err(messages.say(e.code, **e.fields))
         return 1 if e.code == "diff.commit" else 2
     rc = 0 if all(s["commit"] == "ok" for s in shards) else 1
@@ -755,7 +866,7 @@ def _live_rows(roots, parts, stdout):
     stdout.flush()
 
 
-def show(verb, res, as_json, timeout, stdout, err):
+def show(verb, res, as_json, timeout, stdout, err, roots=None):
     """What `wait` and `stop` print: the id first, then the run's end or its state."""
     from apilane import messages, runs
     run, kind, row = res["run"], res["kind"], res["row"]
@@ -764,8 +875,9 @@ def show(verb, res, as_json, timeout, stdout, err):
         err(messages.say("run.sent", id=fid, pid=res["sent"]))
     if kind == "ended":
         end = run["end"]
-        if as_json:
-            stdout.write(json.dumps(end) + "\n")
+        if as_json:     # al24 R8: each helper as a harness reads it, beside the record's keys
+            stdout.write(json.dumps(dict(end, helpers=runs.helpers(roots, end)) if roots is not None
+                                    and verb == "wait" else end) + "\n")
         else:
             stdout.write(fid + "\n")
             for s in end.get("shards") or []:
@@ -932,7 +1044,10 @@ def status(roots, lane, parts, *, as_json=False):
     gated, gates = _gated(roots)
     running = len(report.rows(roots, alive=parts.alive))
     live = _live(roots)
-    probe_ok = bool(probe and probe.get("ok"))
+    from apilane import probe as _probe
+    # al24 R4: a record of a pass made in another output format than the lane reads is owed
+    old_format = bool(probe and probe.get("ok") and probe.get("format") != _probe.FORMAT)
+    probe_ok = bool(probe and probe.get("ok")) and not old_format
     steps = []
     if lane.console_limit_usd is None:
         steps.append(messages.say("step.limit", config=roots.config))
@@ -966,6 +1081,10 @@ def status(roots, lane, parts, *, as_json=False):
             "key:       " + ("set" if key else "not set")]
     if probe_ok:
         out.append("probe:     ok at CLI %s" % probe.get("cli_version"))
+    elif old_format:
+        out.append("probe:     owed again: the record at CLI %s is of the %s format, the lane "
+                   "reads %s; owed: agentik agents api probe" % (
+                       probe.get("cli_version"), probe.get("format") or "json", _probe.FORMAT))
     elif probe:
         out.append("probe:     failed at CLI %s; owed: agentik agents api probe" % probe.get("cli_version"))
     else:

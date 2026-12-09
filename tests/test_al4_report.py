@@ -720,7 +720,8 @@ class StatusVerbTest(Home):
             fh.write(self.roots.config + "\n")
         out = self.status("api:\n  enabled: true\n  console_limit_usd: 25\n",
                           on_parts(day=day, key_present=lambda roots: True,
-                                   probe_read=lambda roots: {"ok": True, "cli_version": "9.9.9"}))
+                                   probe_read=lambda roots: {"ok": True, "cli_version": "9.9.9",
+                                                               "format": "stream-json"}))
         self.assertFalse(out.startswith(FIRST_RUN))
         self.assertIn("Console limit: $25 by your word in the file\n", out)
         self.assertIn("$2.00 of $50.00 today", out)

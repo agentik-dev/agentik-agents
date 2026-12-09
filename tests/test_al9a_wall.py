@@ -36,7 +36,8 @@ GIT = shutil.which("git", path="/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin")
 DATA = "/System/Volumes/Data"
 WRITE_RULE = '(deny file-write* (subpath "/"))'
 STAND_IN = apitypes.Type("al9a-writer", "made-up-model", ("Read", "Edit", "Write"), None)
-WRITER_CHECKS = ["key", "tools", "walled", "restricted", "write", "edit", "writewalled", "inert"]
+WRITER_CHECKS = ["key", "tools", "walled", "restricted", "write", "edit", "writewalled", "inert",
+                 "stream"]     # al24 R4
 PIN_WRITER_CHECKS = [n for n in WRITER_CHECKS if n != "edit"]   # al9c W2: the pin's seven
 # al22 R7: the writer's pass records `checktool` last, outside the writer's verdict
 RECORDED = WRITER_CHECKS + ["checktool"]
@@ -636,7 +637,7 @@ for turn in range(12):
         results.append({"type": "tool_result", "tool_use_id": block["id"], "content": text,
                         "is_error": err})
     messages.append({"role": "user", "content": results})
-print(json.dumps({"type": "result", "result": "done"}))
+print(json.dumps({"type": "result", "result": "done", "terminal_reason": "completed"}))
 '''
 
 
@@ -720,7 +721,7 @@ class WriterPassTest(WriterCase):
         rec = self.run_writer("good")
         self.assertIs(rec["ok"], True, rec)
         w = rec["writer"]
-        self.assertEqual(set(w), {"version", "ok", "type", "tools", "checks"})
+        self.assertEqual(set(w), {"version", "ok", "type", "tools", "checks", "format"})   # al24 R4
         self.assertEqual((w["type"], w["tools"]), (STAND_IN.name, ["Edit", "Read", "Write"]))
         self.assertEqual([c["name"] for c in w["checks"]], RECORDED)
         self.assertEqual({n: c["ok"] for n, c in self.wchecks(rec).items() if n in WRITER_CHECKS},
@@ -806,7 +807,8 @@ class ReaderToolsTest(WriterCase):
         texts = {"read": "probe-read-x", "walled": "probe-walled-x", "outside": "probe-outside-x"}
         reqs = [{"credentials": {"x-api-key": "k"}, "tools": list(offered), "turn": t,
                  "body": "probe-read-x" if t == 3 else "-"} for t in range(4)]
-        got = {"key": "k", "rc": 0, "output": "", "requests": reqs}
+        got = {"key": "k", "rc": 0, "output": "", "requests": reqs,
+               "stream": (True, "the result line carries terminal_reason")}     # al24 R4
         return self.probe._record("2.1.330", got, texts, True, "/nowhere")
 
     def test_read_alone_passes_with_the_pins_detail(self):
@@ -858,7 +860,8 @@ class PassedTest(WriterCase):
     """Acceptance 15: a reader never waits on the writer."""
 
     def write_record(self, **over):
-        rec = {"schema": al2.SCHEMA, "cli_version": al2.VERSION, "at": "2026-01-01T00:00:00Z",
+        rec = {"schema": al2.SCHEMA, "cli_version": al2.VERSION, "format": "stream-json",
+               "at": "2026-01-01T00:00:00Z",
                "ok": True, "restricted": True,
                "checks": [{"name": n, "ok": True, "detail": ""} for n in al2.CHECKS]}
         rec.update(over)
@@ -869,7 +872,7 @@ class PassedTest(WriterCase):
     def writer_obj(self, **over):
         """A writer object as the pass now writes it, every check true."""
         w = {"version": al2.VERSION, "ok": True, "type": STAND_IN.name,
-             "tools": sorted(STAND_IN.tools),
+             "tools": sorted(STAND_IN.tools), "format": "stream-json",
              "checks": [{"name": n, "ok": True, "detail": ""} for n in WRITER_CHECKS]}
         w.update(over)
         return w

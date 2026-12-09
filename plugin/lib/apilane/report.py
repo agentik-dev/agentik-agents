@@ -91,14 +91,34 @@ def _running(roots, rec, alive, starting=None):
     return found
 
 
-def _types(names):
+def _types(names, phases=None):
+    """`2 explore, 1 review`; al24 R5: a writing helper's phase after its type, `1 implement:
+    check`, several joined by `/` in the order they run."""
     counts = {}
     for n in names:
         counts[n] = counts.get(n, 0) + 1
     order = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    phases = list(phases or []) + [None] * len(names)
+
+    def ph(kind):
+        got = [p for n, p in zip(names, phases) if n == kind and isinstance(p, str) and p]
+        return ": " + "/".join(got) if got else ""
     if len(names) == 1:
-        return order[0][0]
-    return ", ".join("%d %s" % (c, n) for n, c in order)
+        return order[0][0] + ph(order[0][0])
+    return ", ".join("%d %s%s" % (c, n, ph(n)) for n, c in order)
+
+
+PHASES = ("queued", "worktree", "turn", "screen", "check", "commit", "done")
+
+
+def view(rec, run_id):
+    """A writing helper's view in the live record (al24 R5), else None: a reading helper's line
+    is main's (al24 R10)."""
+    for v in rec.get("shards") or [] if isinstance(rec, dict) else []:
+        if isinstance(v, dict) and v.get("run") == run_id and v.get("branch") \
+                and v.get("phase") in PHASES:
+            return v
+    return None
 
 
 def _money(v):
@@ -135,11 +155,13 @@ def line(session, roots, *, consume=False, alive=None, now=None, starting=None):
             closed.append((path, rec, "lost"))
     out = []
     if live:
-        names = [t for rec in live for _r, t, _j in _running(roots, rec, alive, starting)]
+        held = [(t, (view(rec, r) or {}).get("phase")) for rec in live
+                for r, t, _j in _running(roots, rec, alive, starting)]
+        names = [t for t, _p in held]
         n = len(names)
         text = "api lane: %d agent%s running" % (n, "" if n == 1 else "s")
         if n:
-            text += " (%s)" % _types(names)
+            text += " (%s)" % _types(names, [p for _t, p in held])
         queued = sum(_count(rec.get("queued")) for rec in live if not any(rec is g for g in gone))
         if queued:
             text += ", %d queued" % queued
@@ -254,5 +276,11 @@ def rows(roots, *, alive=None, now=None):
                          elapsed_s=int(now - started) if started is not None else None,
                          state="orphan" if gone else "running",
                          what="api %s: %s" % (kind, run.get("label") or ""))
+                v = view(rec, run_id)
+                if v is not None:   # al24 R5: a writing helper's row gains its phase
+                    r.update(what="%s (%s)" % (r["what"], v["phase"]),
+                             turns=v.get("turns") if isinstance(v.get("turns"), int) else None,
+                             cost_usd=_usd(v.get("cost_usd")), last_tool=v.get("last"),
+                             last_tool_at=v.get("changed"))
                 found.append(r)
     return found

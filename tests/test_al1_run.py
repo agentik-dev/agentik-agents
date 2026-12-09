@@ -316,7 +316,9 @@ class ArgvTest(World):
     def test_output_format_json_once(self):
         argv = self.build()
         self.assertEqual(argv.count("--output-format"), 1)
-        self.assertEqual(self.value(argv, "--output-format"), "json")
+        # al24 R2: the turn is read as a stream
+        self.assertEqual(self.value(argv, "--output-format"), "stream-json")
+        self.assertEqual(argv.count("--verbose"), 1)
 
     # B4: "profile ceiling present on a normal run"
     def test_ceiling_present(self):
@@ -411,7 +413,7 @@ class FindClaudeTest(World):
 class EnvTest(World):
     # al10-probe-tmp: this list gains one name, CLAUDE_CODE_TMPDIR, and no other.
     BASE = {"PATH", "HOME", "LANG", "TERM", "TMPDIR", "CLAUDE_CODE_TMPDIR", "CLAUDE_CONFIG_DIR",
-            "ANTHROPIC_API_KEY"}
+            "ANTHROPIC_API_KEY", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"}    # al24, carried
 
     def build(self, **kw):
         args = dict(key=KEY, run_dir=os.path.join(self.root, "run"), home=self.home,
@@ -751,9 +753,10 @@ class OrphanTest(World):
 
     def test_a_normal_end_signals_no_one(self):
         sh = ["/bin/sh", "-c", "%s -c 'import time; time.sleep(300)' al14-made-up-stand-in"
-              " </dev/null >&- 2>&- & echo $!" % sys.executable]
+              " </dev/null >&- 2>&- & printf '{\"type\": \"result\", \"result\": \"%%s\"}\\n' $!"
+              % sys.executable]
         r = self.run_mode("cost", wrap=lambda a, **k: sh)
-        pid = pathlib.Path(r.result_path).read_text().strip()
+        pid = json.loads(pathlib.Path(r.result_path).read_text())["result"]   # al24: a result line
         self.addCleanup(subprocess.run, ["kill", "-9", pid])
         time.sleep(1)
         self.assertEqual(os.getpgid(int(pid)), self.run_json()["pid"], "alive, in the group")
@@ -799,7 +802,7 @@ class SecretsTest(World):
 class RecordTest(World):
     START = {"schema", "id", "pid", "pid_started", "type", "model", "label", "session",
              "fanout", "cwd", "grant_usd", "started", "state"}
-    END = START | {"rc", "ended", "cost_usd", "reason"}
+    END = START | {"rc", "ended", "cost_usd", "reason", "stream"}     # al24: the stream's counts
 
     def test_run_json_at_the_start_and_at_the_end(self):
         box = {}

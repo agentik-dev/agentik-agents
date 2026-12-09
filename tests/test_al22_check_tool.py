@@ -35,10 +35,12 @@ from apilane import types as T  # noqa: E402
 FAKE = os.path.join(HERE, "fake-claude")
 PY = P._launch_python()
 sh, ok_txt, put = al21b.sh, al21b.ok_txt, al21b.put
-TOOLREC = {"ok": True, "restricted": None,
-           "writer": {"checks": [{"name": "checktool", "ok": True, "detail": "made up"}]}}
-NOTOOL = {"ok": True, "restricted": None,
-          "writer": {"checks": [{"name": "checktool", "ok": False, "detail": "made up"}]}}
+TOOLREC = {"ok": True, "restricted": None, "format": "stream-json",     # al24 R4
+           "writer": {"checks": [{"name": "checktool", "ok": True, "detail": "made up"}],
+                      "format": "stream-json"}}
+NOTOOL = {"ok": True, "restricted": None, "format": "stream-json",
+          "writer": {"checks": [{"name": "checktool", "ok": False, "detail": "made up"}],
+                     "format": "stream-json"}}
 
 
 def request(folder, n, commands="all", nonce="n0", name=None):
@@ -299,11 +301,29 @@ class ServeTest(unittest.TestCase):
 
 
 # -- 3: the turn: the seam, the lane's steps, the fake CLI ---------------------------------------
+def read_turn(args, data, timeout_sec, tick=None, **popen):
+    """(stdout, stderr, cut) of a turn read by the lane's one loop, `run._read_turn` (al24): its
+    stdout read back whole from the events file the loop writes, its stderr from the file the
+    lane gives the process, as `run_shard` does."""
+    folder = tempfile.mkdtemp(prefix="al22-turn-")
+    try:
+        events = os.path.join(folder, "events.jsonl")
+        with open(os.path.join(folder, "stderr"), "w+b") as err:
+            child = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=err, start_new_session=True, **popen)
+            fd = os.open(events, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            got = RUN._read_turn(child, data, None, timeout_sec, fd, tick=tick)
+            err.seek(0)
+            text = err.read()
+        with open(events, "rb") as f:
+            return f.read(), text, got["timed_out"]
+    finally:
+        shutil.rmtree(folder, True)
+
+
 class WaitTest(unittest.TestCase):
     def child(self, text):
-        return subprocess.Popen(["/bin/sh", "-c", text], stdin=subprocess.PIPE,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                start_new_session=True)
+        return ["/bin/sh", "-c", text]
 
     def test_the_ticks_seconds_move_the_deadline(self):
         got = []
@@ -311,16 +331,16 @@ class WaitTest(unittest.TestCase):
         def tick():
             got.append(1)
             return 0.3 if len(got) < 8 else 0.0
-        out, err, cut = RUN._wait(self.child("cat >/dev/null; sleep 1.2; echo done"),
-                                  b"x" * 200000, 1, tick)
+        out, err, cut = read_turn(self.child("cat >/dev/null; sleep 1.2; echo done"),
+                                   b"x" * 200000, 1, tick)
         self.assertEqual((out, cut), (b"done\n", False))
 
     def test_with_no_tick_a_turn_ends_at_its_timeout_as_before(self):
         t0 = time.monotonic()
-        out, err, cut = RUN._wait(self.child("echo a; echo b >&2; sleep 30"), b"", 0.5)
+        out, err, cut = read_turn(self.child("echo a; echo b >&2; sleep 30"), b"", 0.5)
         self.assertEqual((out, err, cut), (b"a\n", b"b\n", True))
         self.assertLess(time.monotonic() - t0, 8)
-        out, err, cut = RUN._wait(self.child("cat; echo e >&2"), b"in", 5)
+        out, err, cut = read_turn(self.child("cat; echo e >&2"), b"in", 5)
         self.assertEqual((out, err, cut), (b"in", b"e\n", False))
 
 
@@ -627,10 +647,7 @@ class EndToEndTest(unittest.TestCase):
                 dirs=[self.root], ceiling_usd=1.0, run_dir=run_dir), k["mcp"])
             env = ENV.build(key=al9b.KEY, run_dir=run_dir, home=self.root,
                             path="/usr/bin:/bin", base_url=url)
-            child = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE, env=env, cwd=self.root,
-                                     start_new_session=True)
-            out, err, cut = RUN._wait(child, b"go", 60, serve.tick)
+            out, err, cut = read_turn(argv, b"go", 60, serve.tick, env=env, cwd=self.root)
         finally:
             stub.stop()
             serve.close()
@@ -644,7 +661,8 @@ class ProbeTest(unittest.TestCase):
     def test_the_writers_verdict_does_not_read_checktool(self):
         t = T.TYPES["implement"]
         checks = [{"name": n, "ok": True} for n in P.WRITER_CHECKS]
-        w = {"version": "9", "ok": True, "type": t.name, "tools": sorted(t.tools), "checks": checks}
+        w = {"version": "9", "ok": True, "type": t.name, "tools": sorted(t.tools), "checks": checks,
+             "format": "stream-json"}     # al24 R4: a pass made in the format the lane reads
         self.assertIs(P.writer_verdict({"writer": w}, "9", t), True)
         self.assertFalse(P.checktool_verdict({"writer": w}))
         w["checks"] = checks + [{"name": "checktool", "ok": False}]

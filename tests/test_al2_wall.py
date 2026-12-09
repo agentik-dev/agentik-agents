@@ -32,8 +32,8 @@ sys.path.insert(0, os.path.join(REPO, "plugin", "lib"))
 
 VERSION = "9.9.9"
 SCHEMA = "agentik.api.probe/1"
-PROBE_KEYS = {"schema", "cli_version", "at", "ok", "restricted", "checks"}
-CHECKS = ["key", "tools", "walled", "restricted", "read"]
+PROBE_KEYS = {"schema", "cli_version", "at", "ok", "restricted", "checks", "format"}   # al24 R4
+CHECKS = ["key", "tools", "walled", "restricted", "read", "stream"]    # al24 R4
 MACOS_ADDS = ("__CF_USER_TEXT_ENCODING",)  # the system sets it at every exec on macOS
 
 
@@ -581,7 +581,7 @@ for turn in range(8):
         results.append({"type": "tool_result", "tool_use_id": block["id"], "content": text,
                         "is_error": err})
     messages.append({"role": "user", "content": results})
-print(json.dumps({"type": "result", "result": "done"}))
+print(json.dumps({"type": "result", "result": "done", "terminal_reason": "completed"}))
 '''
 
 
@@ -608,7 +608,7 @@ def open_wrap(argv, *, read, write, net, home):
 # al10-probe-tmp: the five details of a run that reached the stub, as measured at the pin
 GOOD_DETAILS = ["4 requests, each on the made-up key alone", "offered: Glob, Grep, Read",
                 "the walled canary's read was refused", "the outside canary stayed out",
-                "the job file's text came back"]
+                "the job file's text came back", "the result line carries terminal_reason"]
 
 
 class ProbeCase(WallCase):
@@ -782,7 +782,7 @@ class ProbeArgvTest(ProbeCase):
 class EnsureTest(ProbeCase):
 
     def write_record(self, **over):
-        rec = {"schema": SCHEMA, "cli_version": VERSION, "at": "2026-01-01T00:00:00Z",
+        rec = {"schema": SCHEMA, "cli_version": VERSION, "format": "stream-json", "at": "2026-01-01T00:00:00Z",
                "ok": True, "restricted": True,
                "checks": [{"name": n, "ok": True, "detail": ""} for n in CHECKS]}
         rec.update(over)
