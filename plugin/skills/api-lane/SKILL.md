@@ -84,6 +84,12 @@ own committed tree, inside the sandbox; else `unverified` with a `why`. It does 
   pass on `from`;
 - a hard memory cap (it is sampled) or any disk cap; on macOS no check runs in this build.
 
+A `why` of `check-no-start:<exit>` says a check command exited 126 or 127 before it had
+ever started: the sandbox reads only the job's `dirs` and the command's own folder, so a
+shim under the home whose tool is elsewhere cannot run. No mend turn is spent on it.
+Name an absolute path to a self-contained binary, or add the tool's folders to the job's
+`dirs`. A check's own script that exits 126 or 127 on its first run reads the same.
+
 ## Before a branch is used
 
 A lane-written branch is reviewed before any check runs outside the sandbox. `fanout diff`

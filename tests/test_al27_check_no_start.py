@@ -195,5 +195,23 @@ class LineTest(al21b.Checks):
         self.assertNotIn("no_start", text)
 
 
+class DocsTest(unittest.TestCase):
+    """Ruling 6: the README's list of `why` values and the api-lane skill name the reason, the
+    two ways through, and a check's own script on its first run."""
+
+    def read(self, *rel):
+        with open(os.path.join(os.path.dirname(HERE), *rel)) as fh:
+            return fh.read()
+
+    def test_the_readme_and_the_skill(self):
+        for rel in (("README.md",), ("plugin", "skills", "api-lane", "SKILL.md")):
+            text = " ".join(self.read(*rel).split())
+            for words in ("`check-no-start:<exit>`", "absolute path to a self-contained binary",
+                          "add the tool's folders to the job's `dirs`",
+                          "A check's own script that exits 126 or 127 on its first run reads "
+                          "the same"):
+                self.assertIn(words, text, rel)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
