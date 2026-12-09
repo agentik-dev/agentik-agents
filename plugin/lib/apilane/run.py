@@ -12,9 +12,13 @@ import datetime
 import json
 import math
 import os
+import queue
 import signal
 import subprocess
 import sys
+import threading
+import time
+import unicodedata
 
 from . import argv as _argv
 from . import classify as _classify
@@ -47,6 +51,16 @@ SYSTEM_PATH = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
 WATCHER = ("import os,sys,time\ng,s=int(sys.argv[1]),float(sys.argv[2])\nif not os.read(0,1):\n"
            " try:\n  os.killpg(g,15);t=time.time()+s\n  while time.time()<t:os.killpg(g,0)"
            ";time.sleep(.1)\n  os.killpg(g,9)\n except OSError:pass\n")
+
+
+# al24: the shard's thread wakes at least this often while a turn runs (the `tick` seam, al22)
+WAKE_SEC = 0.2
+# a turn's events file holds at most this; later lines are scanned, counted and dropped (N1)
+STREAM_CAP = 64 * 1024 * 1024
+# a line longer than this reaches the reader in pieces; it is scanned and kept, never parsed
+PIECE = 8 * 1024 * 1024
+# a tool call's `last`, in bytes (al24 R5)
+LAST_MAX = 120
 
 
 def _now():
@@ -123,11 +137,14 @@ def _seconds(n):
 
 def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude, dirs,
               timeout_sec, restricted=True, wrap=None, key=None, write=None, turn=None,
-              stop=None, keep=None):
+              stop=None, keep=None, tick=None, note=None):
     """Run one shard to its end and return its ShardResult (seams §4). `turn`, 2 on, is a mend
     turn of a writing shard (al21b R6): its result and stderr files take the turn's number;
     `keep`, the record's keys of round 1 it keeps (`started`, `grant_usd`, review 1 N6); and
-    `stop`, the run's stop, read once the turn's process is recorded (N8)."""
+    `stop`, the run's stop, read once the turn's process is recorded (N8) and at each wake.
+    al24: the turn is read as a stream (`_read_turn`); `tick`, called at least every WAKE_SEC
+    while the turn's process runs, returns the seconds added to its deadline; `note(turns=,
+    last=)` is told each tool call as its line arrives."""
     suffix = "-%d" % turn if isinstance(turn, int) and turn > 1 else ""
     if wrap is None:
         from apilane import wall
@@ -189,49 +206,54 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
                            path=os.pathsep.join((os.path.dirname(claude),) + SYSTEM_PATH),
                            proxy=getattr(lane, "proxy", None),
                            ca_file=getattr(lane, "ca_file", None))
+    # al24 R2, N16: stderr goes to a file, so no pipe the lane does not read can stall the turn
+    err_part = os.path.join(run_dir, ".stderr-%d.part" % (turn if suffix else 1))
+    err_fd = os.open(err_part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
         child = subprocess.Popen(walled, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                 stderr=subprocess.PIPE, env=child_env, cwd=tree or run_dir,
+                                 stderr=err_fd, env=child_env, cwd=tree or run_dir,
                                  start_new_session=True, close_fds=True)
     except OSError:
+        os.close(err_fd)
+        _unlink(err_part)
         # Nothing was executed, so no request was made: zero is a measurement here.
         return finish("wall", "wall:127", 127, 0.0, False, None)
     finally:
         child_env = None
+    os.close(err_fd)
     record["pid"] = child.pid
     record["pid_started"] = _proc.started(child.pid)
     try:   # outside the wall; it gets the group id and the grace alone (O3)
-        watch, note = subprocess.Popen([sys.executable, "-I", "-c", WATCHER, str(child.pid),
+        watch, note_text = subprocess.Popen([sys.executable, "-I", "-c", WATCHER, str(child.pid),
                                         _seconds(GRACE_SEC)], stdin=subprocess.PIPE, env={},
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                        start_new_session=True), ""
     except OSError as e:   # a soft fault (O3): the shard runs as before, said in stderr.txt
-        watch, note = None, "apilane: no watcher on the shard's group: %s\n" % e
+        watch, note_text = None, "apilane: no watcher on the shard's group: %s\n" % e
     _write_json(run_json, record)
     if stop is not None and stop.is_set():
         # al21b N8: a stop that came before this process was recorded ends its group now
         _end_group(child)
 
-    timed_out = False
-    try:
-        out, err = child.communicate(input=shard.prompt.encode(), timeout=timeout_sec)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        _end_group(child)
-        out, err = child.communicate()
+    events_path = os.path.join(run_dir, "events-%d.jsonl" % (turn if suffix else 1))
+    got = _read_turn(child, shard.prompt.encode(), secret, timeout_sec, events_path,
+                     tree=tree, tick=tick, note=note, stop=stop)
+    timed_out = got["timed_out"]
     rc = child.returncode
     if watch:   # the child is reaped: one byte, and the watcher signals no one (O2)
         watch.communicate(b"x")
-    text = (out or b"").decode("utf-8", "replace")
-    errtext = note + (err or b"").decode("utf-8", "replace")
-    envelope = None if timed_out else _envelope(text)
+    text = got["result"]
+    errtext = note_text + _take(err_part)
+    envelope = None if timed_out else got["envelope"]
     billed = _cost(envelope)
+    record["stream"] = {"lines": got["lines"], "bad": got["bad"], "dropped": got["dropped"],
+                        "turns": got["turns"]}
 
-    if _classify.holds_secret(text + "\n" + errtext, secret):
+    if got["leak"] or _classify.holds_secret(text + "\n" + errtext, secret):
         state, reason = "leak", None
     elif timed_out:
         state, reason = "timeout", "timeout:%s" % _seconds(timeout_sec)
-    elif not text.strip() and rc in WALL_EXITS:
+    elif not got["seen"] and rc in WALL_EXITS:
         state, reason = "wall", "wall:%d" % rc
     else:
         state, reason = _classify.verdict(envelope, rc, dirs, t.schema is not None,
@@ -246,9 +268,219 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
         cost_usd, estimated = billed, False
 
     result_path = None
-    if state != "leak":
+    if state == "leak":
+        # N1: a stream that held the key, or a result line or stderr that held a secret, leaves
+        # no events file
+        _unlink(events_path)
+    else:
         _write(os.path.join(run_dir, "stderr%s.txt" % suffix), errtext.encode())
         if state != "ceiling" and text:
             result_path = os.path.join(run_dir, "result%s.json" % suffix)
             _write(result_path, text.encode())
     return finish(state, reason, rc, cost_usd, estimated, result_path)
+
+
+def _unlink(path):
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _take(path):
+    """The stderr file's text, then the file removed."""
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read()
+    except OSError:
+        data = b""
+    _unlink(path)
+    return data.decode("utf-8", "replace")
+
+
+def shown(text):
+    """`text` with each control character as `\\xNN`, cut to LAST_MAX bytes on a character's
+    bound (al24 R5)."""
+    out = "".join("\\x%02x" % ord(c) if unicodedata.category(c) == "Cc" else c
+                  for c in str(text))
+    return out.encode("utf-8")[:LAST_MAX].decode("utf-8", "ignore")
+
+
+def last_of(block, tree=None):
+    """A tool call's `last`: its name and the path it names, relative to the worktree where it
+    is inside it."""
+    name = block.get("name")
+    name = name if isinstance(name, str) and name else "?"
+    inp = block.get("input") if isinstance(block.get("input"), dict) else {}
+    path = next((inp[k] for k in ("file_path", "path", "notebook_path", "pattern")
+                 if isinstance(inp.get(k), str) and inp[k]), None)
+    if path and tree and os.path.isabs(path):
+        root = os.path.realpath(tree)
+        real = os.path.normpath(path)
+        for base in (root, os.path.normpath(tree)):
+            if real == base or real.startswith(base.rstrip("/") + "/"):
+                path = os.path.relpath(real, base)
+                break
+    return shown(name + (" " + path if path else ""))
+
+
+def read_line(data, box, tree=None):
+    """One whole stream line, already scanned: parsed, its top-level `type` tested. A `result`
+    line is kept as the envelope; an `assistant` line's tool calls update `turns` and `last`.
+    True where `turns` or `last` moved."""
+    try:
+        obj = json.loads(data.decode("utf-8"), strict=False)
+    except ValueError:
+        box["bad"] += 1
+        return False
+    if not isinstance(obj, dict):
+        box["bad"] += 1
+        return False
+    kind = obj.get("type")
+    if kind == "result":
+        box["envelope"], box["result"] = obj, data.decode("utf-8").strip() + "\n"
+        return False
+    if kind != "assistant":
+        return False
+    msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
+    moved = False
+    mid = msg.get("id")
+    key = mid if isinstance(mid, str) and mid else "line-%d" % box["lines"]
+    if key not in box["ids"]:
+        box["ids"].add(key)
+        box["turns"] += 1
+        moved = True
+    for block in msg.get("content") if isinstance(msg.get("content"), list) else []:
+        if isinstance(block, dict) and block.get("type") == "tool_use":
+            box["last"] = last_of(block, tree)
+            moved = True
+    return moved
+
+
+def _pump(fd, q):
+    """The reader thread: stdout's bytes cut at each newline; a line past PIECE is handed on in
+    pieces, each marked not whole."""
+    held = b""
+    try:
+        while True:
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError:
+                chunk = b""
+            if not chunk:
+                break
+            held += chunk
+            while True:
+                i = held.find(b"\n")
+                if i < 0:
+                    break
+                q.put((held[:i + 1], True))
+                held = held[i + 1:]
+            if len(held) > PIECE:
+                q.put((held, False))
+                held = b""
+    finally:
+        if held:
+            q.put((held, True))
+        q.put(None)
+
+
+def _feed(stdin, data):
+    try:
+        stdin.write(data)
+    except (BrokenPipeError, OSError, ValueError):
+        pass
+    try:
+        stdin.close()
+    except (BrokenPipeError, OSError, ValueError):
+        pass
+
+
+def _read_turn(child, prompt, secret, timeout_sec, events_path, *, tree=None, tick=None,
+               note=None, stop=None):
+    """The turn read as it runs (al24 R2, R3, N1, N16): each stdout line scanned for the key,
+    then appended to the events file (0600, past STREAM_CAP counted and dropped), then parsed.
+    The shard's thread wakes on a line or each WAKE_SEC, calls `tick` (the seconds it returns
+    move the deadline), and ends the group at the deadline, on a stop or on the key."""
+    q = queue.Queue()
+    reader = threading.Thread(target=_pump, args=(child.stdout.fileno(), q), daemon=True)
+    reader.start()
+    feeder = threading.Thread(target=_feed, args=(child.stdin, prompt), daemon=True)
+    feeder.start()
+    needle = secret.encode() if secret else None
+    box = {"lines": 0, "bad": 0, "dropped": 0, "turns": 0, "last": None, "ids": set(),
+           "envelope": None, "result": "", "leak": False, "timed_out": False, "seen": False}
+    fd = os.open(events_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_APPEND, 0o600)
+    os.fchmod(fd, 0o600)
+    size, carry, part, ended = 0, b"", b"", False
+    deadline = time.monotonic() + timeout_sec
+    last_tick = time.monotonic()
+    try:
+        while True:
+            try:
+                item = q.get(timeout=WAKE_SEC)
+            except queue.Empty:
+                item = False
+            if item is None:
+                break
+            if item and not box["leak"]:
+                data, whole = item
+                if data.strip():
+                    box["seen"] = True
+                if needle and needle in carry + data:
+                    box["leak"] = True      # N1: the line is not written, the turn ends
+                    if not ended:
+                        _end_group(child)
+                        ended = True
+                    continue
+                carry = data[-len(needle):] if needle else b""
+                box["lines"] += 1 if whole else 0
+                if size + len(data) <= STREAM_CAP:
+                    os.write(fd, data)
+                    size += len(data)
+                elif whole:
+                    box["dropped"] += 1
+                if not whole:
+                    part += data if len(part) < PIECE else b""
+                    continue
+                line, part = (part + data if part else data), b""
+                if len(line) > PIECE * 2:
+                    box["bad"] += 1
+                elif line.strip() and read_line(line.strip(), box, tree) and note is not None:
+                    try:
+                        note(turns=box["turns"], last=box["last"])
+                    except Exception:   # noqa: BLE001 -- a view's fault never ends a turn
+                        pass
+            now = time.monotonic()
+            if tick is not None and now - last_tick >= WAKE_SEC:
+                try:
+                    extra = tick()
+                except Exception:   # noqa: BLE001
+                    extra = 0.0
+                if isinstance(extra, (int, float)) and not isinstance(extra, bool) \
+                        and math.isfinite(extra) and extra > 0:
+                    deadline += extra
+                last_tick = time.monotonic()
+            if ended:
+                continue
+            if stop is not None and stop.is_set():
+                _end_group(child)
+                ended = True
+            elif time.monotonic() > deadline:
+                box["timed_out"] = True
+                _end_group(child)
+                ended = True
+    finally:
+        os.close(fd)
+        try:
+            child.wait(None if ended else timeout_sec)
+        except subprocess.TimeoutExpired:
+            _end_group(child)
+            child.wait()
+        reader.join(GRACE_SEC)
+        feeder.join(GRACE_SEC)
+        try:
+            child.stdout.close()
+        except OSError:
+            pass
+    return box

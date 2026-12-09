@@ -280,7 +280,11 @@ class ArgvTest(unittest.TestCase):
 
     def test_read_argv_is_the_pins(self):
         for name, (argv, _row) in PIN.items():
-            self.assertEqual(sha(self.build(name)), argv, name)
+            # al24 R2: the pins were taken in the `json` format; the stream's two words read as it
+            a = self.build(name)
+            i = a.index("--output-format")
+            self.assertEqual(a[i:i + 3], ["--output-format", "stream-json", "--verbose"])
+            self.assertEqual(sha(a[:i] + ["--output-format", "json"] + a[i + 3:]), argv, name)
 
 
 # -- 2, 4: the key ------------------------------------------------------------------------------

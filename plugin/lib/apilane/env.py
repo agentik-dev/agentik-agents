@@ -13,6 +13,7 @@ both.
 import os
 
 LANG = "en_US.UTF-8"
+NO_TRAFFIC = "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"
 TERM = "dumb"
 
 
@@ -28,6 +29,8 @@ def build(*, key, run_dir, home, path, proxy=None, ca_file=None, base_url=None):
         "CLAUDE_CODE_TMPDIR": run_dir,
         "CLAUDE_CONFIG_DIR": os.path.join(run_dir, "config"),
         "ANTHROPIC_API_KEY": key,
+        # al24, carried: the CLI's own usage events stay on this machine
+        NO_TRAFFIC: "1",
     }
     if proxy:
         env["HTTPS_PROXY"] = proxy

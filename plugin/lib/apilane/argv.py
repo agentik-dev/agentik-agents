@@ -103,7 +103,7 @@ def build(shard, *, claude, dirs, ceiling_usd, run_dir, restricted=True):
             "--permission-prompts", "none",
             "--max-budget-usd", _ceiling(ceiling_usd),
             "--exclude-dynamic-system-prompt-sections",
-            "--output-format", "json",
+            "--output-format", "stream-json", "--verbose",
             "--no-session-persistence"]
     if restricted:
         argv.append("--restricted")
