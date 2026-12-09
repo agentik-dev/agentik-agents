@@ -211,6 +211,17 @@ class ResolveTest(Case):
         rec = self.check_run([["/bin/sh", "-c", 'echo ${#1}', "x", "u" * 100000]])
         self.assertEqual((rec[0]["exit"], rec[0]["tail"]), (0, "100000\n"))
 
+    def test_inputs_of_another_kind(self):
+        # review 2's N3: each a `check.*` refusal with a true reason, before anything runs
+        f = self.refused_whole("check.command", ["/bin/echo ok"])
+        self.assertIn("no list", f["why"])
+        f = self.refused_whole("check.command", "/bin/echo ok")
+        self.assertIn("no list", f["why"])
+        for dirs in ([5], "/usr", [None], 5):
+            with self.subTest(dirs=dirs):
+                f = self.refused_whole("check.folder", [["/bin/echo", "ok"]], dirs=dirs)
+                self.assertIn("read folder", f["why"])
+
     def test_bare_name_on_absolute_entries_only(self):
         tools = self.home.mkdir("rel-tools")
         with open(os.path.join(tools, "al21tool"), "w") as fh:
@@ -540,6 +551,63 @@ class SpellingTest(Case):
                 self.assertIn("absolute", f["why"])
         # refused before the commands are read
         self.refused("check.folder", [], worktree=self.wt + "/")
+
+
+class StartTest(Case):
+    """Review 2's B2: after a command has run, `check.run` raises nothing but `CheckError`; a
+    command that leaves the worktree unenterable or the wall unbuildable gets the next command
+    refused with `command`, and the round's next call refused before anything runs."""
+
+    def restore(self, path, mode=0o700):
+        self.addCleanup(lambda: os.path.lexists(path) and os.chmod(path, mode))
+
+    def test_a_command_that_makes_the_worktree_unenterable(self):
+        self.restore(self.wt)
+        with self.assertRaises(check.CheckError) as cm:
+            self.check_run([["/bin/sh", "-c", 'chmod 000 "$PWD"; echo did'], ["/bin/echo", "two"]])
+        self.assertEqual((cm.exception.code, cm.exception.fields.get("command")),
+                         ("check.folder", 2), cm.exception.fields)
+        self.assertIn("entered", cm.exception.fields["why"])
+        self.assertEqual(os.listdir(os.path.join(self.run_dir, "log")), ["round-1-1.log"])
+        self.assertEqual(os.stat(self.wt).st_mode & 0o777, 0)
+        with self.assertRaises(check.CheckError) as cm:
+            self.check_run([["/bin/echo", "r2"]], round_no=2)
+        self.assertEqual(cm.exception.code, "check.folder")
+        self.assertEqual(os.listdir(os.path.join(self.run_dir, "log")), ["round-1-1.log"])
+
+    def test_a_git_link_the_wall_cannot_name(self):
+        if BACKEND != "sandbox-exec":
+            self.skipTest("the quote is refused by the macOS profile's literal")
+        rec = self.check_run([["/bin/sh", "-c", 'ln -s "a\\"b" .git; echo made']])
+        self.assertEqual((rec[0]["exit"], rec[0]["tail"]), (0, "made\n"), rec)
+        with self.assertRaises(check.CheckError) as cm:
+            self.check_run([["/bin/echo", "r2"]], round_no=2)
+        self.assertEqual(cm.exception.code, "check.folder", cm.exception.fields)
+        self.assertIn("wall", cm.exception.fields["why"])
+        self.assertEqual(os.listdir(os.path.join(self.run_dir, "log")), ["round-1-1.log"])
+        # the same link made by command 1 refuses command 2 of the same round
+        os.unlink(os.path.join(self.wt, ".git"))
+        with self.assertRaises(check.CheckError) as cm:
+            self.check_run([["/bin/sh", "-c", 'ln -s "a\\"b" .git'], ["/bin/echo", "two"]],
+                           round_no=3)
+        self.assertEqual((cm.exception.code, cm.exception.fields.get("command")),
+                         ("check.folder", 2))
+
+    def test_an_oserror_from_popen_carries_the_command(self):
+        real = subprocess.Popen
+        calls = []
+
+        def popen(*a, **kw):
+            calls.append(1)
+            if len(calls) == 2:
+                raise OSError(errno.E2BIG, "Argument list too long", check.NICE)
+            return real(*a, **kw)
+
+        with mock.patch.object(check.subprocess, "Popen", popen):
+            with self.assertRaises(check.CheckError) as cm:
+                self.check_run([["/bin/echo", "one"], ["/bin/echo", "two"]])
+        self.assertEqual((cm.exception.code, cm.exception.fields.get("command")),
+                         ("check.command", 2), cm.exception.fields)
 
 
 class CapTest(Case):

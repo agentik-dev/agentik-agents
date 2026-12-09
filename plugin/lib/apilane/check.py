@@ -2,22 +2,26 @@
 """The API lane's check runner: one named command at a time, inside the sandbox, capped (row al21).
 
 `run(commands, ...)` runs a writing job's check commands in a helper's worktree and returns one
-record a command, `{argv, exit, seconds, cut, tail, log}`; the list stops at the first command
-that exits other than 0 or is cut. Every refusal is raised before anything runs, as
-`CheckError`: `check.command` (an empty argv, an argument that is no string, a relative
-`argv[0]` that holds a slash, a miss on the lane's `PATH`, a file that is no executable regular
-file, a command whose folder the wall cannot guard, an argument the file system's encoding
-cannot encode or of more than `WORD_MAX` bytes, a command whose argv and variables pass the
-system's `ARG_MAX`), `check.env` (a name that is not `[A-Za-z_][A-Za-z0-9_]*`, a value that is
-no string, holds a NUL, cannot be encoded or is more than `WORD_MAX` bytes) and `check.folder`
-(the worktree or the run's folder is not an absolute path in its `normpath` spelling;
-the worktree, the run's folder or its log folder is a link or no real folder, read by `lstat` as
-given before any real path is taken; the run's folder is in the worktree, or the worktree in
-`<run>/check` or `<run>/log`; the check's folder is there at round 1, or is no real folder at a
-later round). The one refusal raised after a command has run is `check.folder` with `command`,
-the number of the next command: before each command the worktree, as given and as its real path,
-`<run>/check` and `<run>/log` are read again, since a check may rename the worktree and
-`<run>/check` and put a link in their place.
+record a command, `{argv, exit, seconds, cut, tail, log}`; the list stops at the first command that
+exits other than 0 or is cut. Every refusal of the call's inputs is raised before anything runs, as
+`CheckError`: `check.command` (an empty argv, an argument that is no string, a relative `argv[0]`
+that holds a slash, a miss on the lane's `PATH`, a file that is no executable regular file, a
+command whose folder the wall cannot guard, an argument the file system's encoding cannot encode or
+of more than `WORD_MAX` bytes, a command whose argv and variables pass the system's `ARG_MAX`),
+`check.env` (a name that is not `[A-Za-z_][A-Za-z0-9_]*`, a value that is no string, holds a NUL,
+cannot be encoded or is more than `WORD_MAX` bytes) and `check.folder` (the job's `dirs` is no
+list of strings; the worktree or the run's folder is not an absolute path in its `normpath` spelling; the worktree, the run's folder or its
+log folder is a link or no real folder, read by `lstat` as given before any real path is taken; the
+run's folder is in the worktree, or the worktree in `<run>/check` or `<run>/log`; the check's
+folder is there at round 1, or is no real folder at a later round). After a command has run,
+`check.run` raises nothing but `CheckError`: `check.folder` or `check.command` with `command`, the
+number of the command that was not started (review 2's B2). Before each command the worktree, as
+given and as its real path, `<run>/check` and `<run>/log` are read again and the worktree must be
+enterable, since a check may rename the worktree and `<run>/check`, put a link in their place, or
+chmod the worktree; an `OSError` or `ValueError` from building the wall or starting the process is
+`check.folder` where the worktree's state caused it (it cannot be entered, a `.git` link the wall
+cannot name) and `check.command` otherwise. A command that cannot be started is refused, never
+given a record of its own.
 
 The resolution, outside the sandbox: an absolute `argv[0]` is taken by its real path; a bare name
 is searched on the lane's own `PATH`, absolute entries only. The process is `nice -n 10` (by
@@ -159,9 +163,11 @@ def _runnable(real):
 
 def resolve(argv, path, home):
     """`argv` with its first word resolved, and the folder that joins `read`; `check.command`."""
-    if not isinstance(argv, (list, tuple)) or not argv:
-        raise CheckError("check.command", command=_shown(argv) if argv else "[]",
-                         why="an empty command")
+    if not isinstance(argv, (list, tuple)):
+        raise CheckError("check.command", command=repr(argv)[:200],
+                         why="a command that is no list of words")
+    if not argv:
+        raise CheckError("check.command", command="[]", why="an empty command")
     for a in argv:
         if not isinstance(a, str):
             raise CheckError("check.command", command=_shown(argv),
@@ -293,6 +299,8 @@ def _folders_hold(given, worktree, check_dir, log_dir, n):
         if os.path.realpath(given) != worktree:
             raise CheckError("check.folder", path=given, why="the worktree, and its real path moved")
         _real_folder(worktree, "the worktree")
+        if not os.access(worktree, os.X_OK):
+            raise CheckError("check.folder", path=given, why="the worktree cannot be entered")
         _real_folder(check_dir, "the check's folder")
         _real_folder(log_dir, "the log folder")
     except CheckError as e:
@@ -542,9 +550,17 @@ def _one(argv, *, cmd, worktree, log_path, wall_sec, memory_mb, key, stop, grace
          popen_env):
     from apilane import classify
     t0 = time.monotonic()
-    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, cwd=worktree, env=popen_env,
-                            start_new_session=True, close_fds=True)
+    try:
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, cwd=worktree, env=popen_env,
+                                start_new_session=True, close_fds=True)
+    except (OSError, ValueError) as e:
+        # nothing started: the worktree's state, or the command's (review 2's B2)
+        if getattr(e, "filename", None) == worktree:
+            raise CheckError("check.folder", path=worktree,
+                             why="the worktree cannot be entered: %s" % (e.strerror or e))
+        raise CheckError("check.command", command=_shown(argv)[:200],
+                         why="it could not be started: %s" % (getattr(e, "strerror", None) or e))
     pg = proc.pid
     sink, quit_, done, over = _Sink(key), threading.Event(), threading.Event(), threading.Event()
     reader = threading.Thread(target=_drain, args=(proc.stdout.fileno(), sink, quit_), daemon=True)
@@ -614,7 +630,10 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
         if isinstance(v, bool) or not isinstance(v, (int, float)) or not v > 0:
             raise ValueError("check.run: %s is a number above 0, not %r" % (name, v))
     entries = lane_path(path)
-    if not isinstance(commands, (list, tuple)) or not commands:
+    if not isinstance(commands, (list, tuple)):
+        raise CheckError("check.command", command=repr(commands)[:200],
+                         why="commands that are no list of commands")
+    if not commands:
         raise CheckError("check.command", command="[]", why="no command")
     plan = [resolve(argv, entries, home) for argv in commands]
     extra = pairs(env)
@@ -622,6 +641,12 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
     # each folder is read by `lstat` as given before its real path is taken (review 1's B1)
     worktree = _folder(given, "the worktree")
     run_dir = _folder(run_dir, "the run's folder")
+    if dirs is not None and not isinstance(dirs, (list, tuple)):
+        raise CheckError("check.folder", path=repr(dirs)[:200],
+                         why="the read folders are no list of paths")
+    for d in dirs or ():
+        if not isinstance(d, str):
+            raise CheckError("check.folder", path=repr(d)[:200], why="a read folder that is no string")
     reads = wall.check_dirs(list(dirs or ()), home=home)
     check_dir = os.path.join(run_dir, CHECK)
     log_dir = os.path.join(run_dir, LOG)
@@ -645,19 +670,26 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
     py = python or probe._launch_python()
     popen_env = {"PATH": ":".join(entries) or "/usr/bin:/bin"}
     env_bytes = sum(len(os.fsencode(k)) + len(os.fsencode(v)) + 2 + 8 for k, v in popen_env.items())
-    cmds = []
-    for argv, folder in plan:
+
+    def build(argv, folder, n):
         inner = [py, "-I", "-S", "-B", "-c", BODY, str(len(words) // 2)] + words + argv
         rd = list(reads) + ([folder] if folder not in reads else [])
-        cmd = [NICE, "-n", NICENESS] + list(wrap(inner, read=rd, write=[worktree, check_dir],
-                                                 net="none", home=home))
+        try:
+            cmd = [NICE, "-n", NICENESS] + list(wrap(inner, read=rd, write=[worktree, check_dir],
+                                                     net="none", home=home))
+        except (OSError, ValueError, wall.WallError) as e:
+            # the wall reads the worktree's `.git`, which a command may have made a link
+            raise CheckError("check.folder", path=worktree, command=n,
+                             why="the wall cannot be built: %s" % e)
         # the argv `exec` gets, held under the kernel's bound before anything runs (B3)
         size = env_bytes + sum(len(os.fsencode(w)) + 1 + 8 for w in cmd)
         if size > ARG_ROOM:
             raise CheckError("check.command", command=_shown(argv)[:200],
                              why="%d bytes of argv and variables, past the system's limit of %d"
                              % (size, ARG_ROOM))
-        cmds.append(cmd)
+        return cmd
+
+    cmds = [build(argv, folder, n) for n, (argv, folder) in enumerate(plan, 1)]
     # every refusal is above, but a swapped folder's; the lane makes folders only from here
     if int(round_no) == 1:
         _make_folders(check_dir)
@@ -667,12 +699,18 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
         pass
     _real_folder(log_dir, "the log folder")
     out = []
-    for n, (argv, _dir) in enumerate(plan, 1):
+    for n, (argv, folder) in enumerate(plan, 1):
         _folders_hold(given, worktree, check_dir, log_dir, n)
-        rec = _one(argv, cmd=cmds[n - 1], worktree=worktree,
-                   log_path=os.path.join(log_dir, "round-%d-%d.log" % (int(round_no), n)),
-                   wall_sec=wall_sec, memory_mb=memory_mb, key=key, stop=stop, grace=grace,
-                   sample_sec=sample_sec, popen_env=popen_env)
+        # a later command's wall is built again, from the folders as the earlier left them
+        cmd = cmds[n - 1] if n == 1 else build(argv, folder, n)
+        try:
+            rec = _one(argv, cmd=cmd, worktree=worktree,
+                       log_path=os.path.join(log_dir, "round-%d-%d.log" % (int(round_no), n)),
+                       wall_sec=wall_sec, memory_mb=memory_mb, key=key, stop=stop, grace=grace,
+                       sample_sec=sample_sec, popen_env=popen_env)
+        except CheckError as e:
+            e.fields["command"] = n
+            raise
         out.append(rec)
         if rec["cut"] or rec["exit"] != 0:
             break
