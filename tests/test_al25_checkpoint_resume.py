@@ -388,6 +388,32 @@ class ResumeTest(Resume):
         self.assertTrue(new["shards"][0]["prompt"].startswith("the next step\n\n---\n"))
         self.assertEqual(new["shards"][0]["from"], self.sha("c1-01"))
 
+    def test_paths_left_uncommitted_are_named_whatever_the_records_state(self):
+        """Review 1 note 2: a kill after the turn and before its commit leaves `run.json` past
+        `running`; the paths in the old worktree are named all the same, by name only."""
+        self.first()
+        self.assertNotEqual(self.run_json("c1-02").get("state"), "running")
+        put(self.trees[2], "left.txt")
+        new, info = self.plan()
+        self.assertEqual(info["notes"][0]["cut"], ["left.txt"])
+        self.assertIn("uncommitted in its old worktree; none of that is here: left.txt.",
+                      new["shards"][0]["prompt"])
+
+    def test_only_of_a_label_two_helpers_share_is_refused(self):
+        """Review 1 note 4: `--only` names one helper (ruling 4's "that helper alone")."""
+        self.first()
+        path = os.path.join(RUNS.folder(self.roots, "c1"), "job.json")
+        with open(path) as fh:
+            o = json.load(fh)
+        o["shards"][1]["label"] = "s1"
+        RUNS.write(self.roots, "c1", "job.json", o)
+        with self.assertRaises(RES.ResumeError) as e:
+            self.plan(only="s1", prompt="the next step")
+        self.assertEqual(e.exception.code, "resume.only")
+        from apilane import messages
+        self.assertIn("2 helpers of job c1 share the label s1", messages.say(
+            e.exception.code, **e.exception.fields))
+
     def test_a_budget_replaces_the_default(self):
         self.first()
         self.assertEqual(self.plan(budget_usd=1.5)[0]["budget_usd"], 1.5)
@@ -615,6 +641,18 @@ class JsonTest(Resume):
         self.assertEqual((rc, len(lines), json.loads(lines[0])["code"]), (2, 1, "resume.live"))
         rc, lines, _e = self.main("c1", "--only", "s1", "--json")
         self.assertEqual((rc, json.loads(lines[0])["code"]), (2, "lane.usage"))
+
+    def test_only_of_a_shared_label_answers_one_object(self):
+        """Review 1 note 4, under `--json`."""
+        self.first()
+        o = RUNS._read_own(os.path.join(RUNS.folder(self.roots, "c1"), "job.json"))
+        o["shards"][1]["label"] = "s1"
+        RUNS.write(self.roots, "c1", "job.json", o)
+        brief = os.path.join(self.roots.home, "brief.txt")
+        with open(brief, "w") as fh:
+            fh.write("the next step\n")
+        rc, lines, _e = self.main("c1", "--only", "s1", "--prompt-file", brief, "--json")
+        self.assertEqual((rc, len(lines), json.loads(lines[0])["code"]), (2, 1, "resume.only"))
 
 
 def bounded(test, fn, unblock, sec=1.0):

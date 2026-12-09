@@ -180,7 +180,7 @@ def _start(repo, branch, since, from_branch):
     return tip, "from branch %s at %s" % (branch, tip[:12])
 
 
-def section(old_id, repo, since, tip, cut, rounds, bad):
+def section(old_id, repo, since, tip, cut, rounds, bad, turn=True):
     """The lane's section in its resumed form (H29): rounds made, paths changed, the cut turn's
     paths by name, the last check's failure (`bad`: argv, exit, tail) fenced as a mend turn's."""
     from apilane import messages, verify as _verify, write as _write
@@ -197,9 +197,12 @@ def section(old_id, repo, since, tip, cut, rounds, bad):
                      tip[:12], rounds, "" if rounds == 1 else "s", ", ".join(paths) or "none"))
     else:
         text += " Your branch starts at the job's base; nothing of the earlier run is on it."
-    if cut:
+    if cut and turn:
         text += (" The earlier run was cut in the middle of a turn, which had touched these "
                  "paths in its old worktree; none of that is here: %s." % ", ".join(cut))
+    elif cut:   # review 1 note 2: a kill after the turn, before its commit
+        text += (" The earlier run left these paths uncommitted in its old worktree; none of "
+                 "that is here: %s." % ", ".join(cut))
     if bad:
         tail = messages.control_text(bad.get("tail") or "")
         f = _verify.fence(tail)
@@ -210,10 +213,10 @@ def section(old_id, repo, since, tip, cut, rounds, bad):
 
 
 def _cut(tree, rec):
-    """The paths a cut turn left uncommitted in the old worktree (the job's own, `write.names`),
-    by name; nothing is read."""
+    """The paths a kill left uncommitted in the old worktree (the job's own, `write.names`), by
+    name, whatever `rec`'s state; nothing is read."""
     from apilane import write as _write
-    if rec.get("state") != "running" or not os.path.isdir(tree) or os.path.islink(tree):
+    if not os.path.isdir(tree) or os.path.islink(tree):     # review 1 note 2: any state
         return []
     try:
         changed, ignored, _d = _write.listing(tree)
@@ -266,6 +269,9 @@ def plan(roots, fid, *, alive, budget_usd=None, only=None, prompt=None):
             if _sha(w.get("base_sha")) or w.get("from") in (None, old.from_branch)]
     base = _sha(res.get("base")) or next((b for b in said if b), None) or \
         _write._local_branch(repo, old.from_branch)
+    same = [s for s in old.shards if s.label == only] if only is not None else []
+    if len(same) > 1:   # review 1 note 4: `--only` names one helper
+        raise ResumeError("resume.only", id=old.id, label=only, count=len(same))
     keep, shards, notes, spent = [], [], [], 0.0
     for i, (s, run_id) in enumerate(zip(old.shards, run_ids)):
         rec, end, w = _rec(roots, run_id), end_of[i], wrec[i]
@@ -280,6 +286,7 @@ def plan(roots, fid, *, alive, budget_usd=None, only=None, prompt=None):
         since = _sha(w.get("from_sha")) or _sha(planned[i].get("from_sha")) or base
         tip, note = _start(repo, names[i], since, old.from_branch)
         cut = _cut(os.path.join(trees, names[i]), rec)
+        turn = rec.get("state") == "running"
         v = w.get("verify") if isinstance(w.get("verify"), dict) else {}
         cp = rec.get("checkpoint") if isinstance(rec.get("checkpoint"), dict) else {}
         # review 1 B4: a cut turn's round (or one cut before its commit) is no round made
@@ -287,7 +294,7 @@ def plan(roots, fid, *, alive, budget_usd=None, only=None, prompt=None):
             1 if cp.get("phase") in ("turn", "screen") else 0), 0)
         bad = failed_check(roots, evs, run_id, v)
         text = (prompt if prompt is not None else s.prompt) + section(
-            old.id, repo, since, tip, cut, rounds, bad)
+            old.id, repo, since, tip, cut, rounds, bad, turn=turn)
         shard = {k: v for k, v in _job.to_obj(old._replace(shards=(s,)))["shards"][0].items()
                  if k != "from"}
         shard["prompt"] = text

@@ -80,6 +80,8 @@ TEXTS = {
                      "--budget-usd." % DOOR,
     "resume.done": "%s fanout resume: every helper of job {id} is kept ({kept}). Nothing to "
                    "resume." % DOOR,
+    "resume.only": "%s fanout resume: {count} helpers of job {id} share the label {label}, and "
+                   "--only names one helper. Nothing ran; resume the job without --only." % DOOR,
     "write.from": "%s: {from} is not a local branch of {repo}. Nothing ran; name one in the "
                   "job's from." % DOOR,
     "write.short": "%s: --profile {profile} writes, and the short form starts no writing job. "
