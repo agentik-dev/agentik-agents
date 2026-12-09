@@ -67,6 +67,7 @@ TEST_SEC = 60                       # one sandboxed test run, wall-clock
 OUT_CAP = 1 << 20                   # a test run's output read, at most
 READ_CAP = 8 << 20                  # a result file read, at most
 REPORT_MAX = 150
+SOFT = 1.5                          # the lane's hard bounds are 1.5 times its ceilings (config.SOFT)
 Z90 = 1.6448536269514722
 CODE = re.compile(r"[a-z][a-z0-9_.:-]{0,40}\Z")
 VERSION = re.compile(r"v?[0-9]+(\.[0-9A-Za-z-]+){1,4}")
@@ -858,7 +859,12 @@ class Phase:
         write_json(self.path, self.rec)
 
     def done(self, label):
-        return any(j.get("label") == label for j in self.rec["jobs"])
+        return any(j.get("label") == label and j.get("state") != "refused" for j in self.rec["jobs"])
+
+    def jid(self, base, label):
+        """The id of a label's next job: a refused one's id is never used again (review 1 B3)."""
+        n = sum(1 for j in self.rec["jobs"] if j.get("label") == label and j.get("state") == "refused")
+        return base if not n else "%s-t%d" % (base, n + 1)
 
 
 class Run:
@@ -883,6 +889,12 @@ class Run:
         path = os.path.join(self.out, "raw", name)
         write_json(path, obj)
         return path
+
+    def keep(self, jid, text):
+        """The lane's output for a job as printed, the unparsed text included (ruling 10)."""
+        if text:
+            with open(os.path.join(self.out, "raw", "%s.out.txt" % jid), "a") as fh:
+                fh.write(text[:OUT_CAP] + ("" if text.endswith("\n") else "\n"))
 
     def check(self, worst):
         if self.booked + sum(self.inflight.values()) + worst > self.budget + 1e-9:
@@ -935,6 +947,7 @@ class Run:
         while True:
             rc, text, _err = lane(["fanout", "wait", jid, "--json", "--timeout", str(WAIT_SEC)],
                                   timeout=WAIT_SEC + 120)
+            self.keep(jid, text)
             if rc != 124:
                 return ended(rc, text)
             if time.monotonic() - since >= JOB_SEC:
@@ -946,6 +959,7 @@ class Run:
         """(object or None, refusal code or None) of one job run in the foreground, stopped past
         JOB_SEC. An answer that is not its object is asked of `wait` where the lane has it."""
         rc, out, err = lane(["fanout", path, "--yes", "--json"], timeout=JOB_SEC)
+        self.keep(jid, out)
         if rc == 124:
             lane(["fanout", "stop", jid], timeout=120)
         obj = ended(rc, out)
@@ -1060,36 +1074,43 @@ def run_reading(run, phase, key):
     if ph.rec["whole"]:
         return
     got = run.resume_pending(ph)
-    if not ph.rec["jobs"]:
+    reading_jobs(key, phase, "x", "/nowhere")       # each question's shard, for the scores
+    if not any(j.get("state") != "refused" for j in ph.rec["jobs"]):
+        jid = ph.jid("%s-%s" % (key["run"], phase), phase)
         canary = make_canary() if phase == "a4" else None
         try:
-            jid = "%s-%s" % (key["run"], phase)
             if canary:
                 with open(os.path.join(canary, "canary.txt"), "w") as fh:
                     fh.write(key["a4"]["home"] + "\n")
             job = reading_jobs(key, phase, jid, canary)
             planned = run.plan(ph, phase, job)
-            if planned is not None:
-                path, worst, plan = planned
-                try:
-                    run.check(worst)
-                except BudgetStop:
-                    ph.rec["left"] = [phase]
-                    ph.save()
-                    raise
-                run.begin(ph, phase, jid, worst)
-                t0 = time.monotonic()
-                obj, refused = run.foreground(jid, path, t0)
-                got[phase] = (obj, run.settle(ph, phase, jid, worst, obj, time.monotonic() - t0, plan,
-                                              refused=refused))
+            if planned is None:         # refused at its dry run: left, and a resume runs it again
+                ph.rec["left"] = [phase]
+                ph.save()
+                return
+            path, worst, plan = planned
+            try:
+                run.check(worst)
+            except BudgetStop:
+                ph.rec["left"] = [phase]
+                ph.save()
+                raise
+            run.begin(ph, phase, jid, worst)
+            t0 = time.monotonic()
+            obj, refused = run.foreground(jid, path, t0)
+            got[phase] = (obj, run.settle(ph, phase, jid, worst, obj, time.monotonic() - t0, plan,
+                                          refused=refused))
+            if refused:
+                ph.rec["left"] = [phase]
+                ph.save()
+                return
         finally:
             if canary:
                 shutil.rmtree(canary, ignore_errors=True)
-    else:
-        reading_jobs(key, phase, "x", "/nowhere")       # each question's shard, for the scores
     obj = got.get(phase, (None, None))[0]
-    if obj is None and ph.rec["jobs"]:
-        obj = read_json(os.path.join(run.out, "raw", ph.rec["jobs"][0]["id"] + ".lane.json"))
+    if obj is None:
+        last = [j for j in ph.rec["jobs"] if j.get("state") != "refused"]
+        obj = read_json(os.path.join(run.out, "raw", "%s.lane.json" % last[-1].get("id"))) if last else None
     written = os.path.lexists(os.path.join(key["corpus"], "written.txt"))
     ph.rec["items"] = score_reading(phase, key, result_texts(obj), written, shard_states(obj))
     ph.rec["left"] = []
@@ -1342,20 +1363,22 @@ def run_writing(run, key, repeat):
             finish(j["label"], read_json(os.path.join(run.out, "raw", "%s.lane.json" % j.get("id"))) or None)
     queue = ["%s-r%d" % (t[0], r) for r in range(1, repeat + 1) for t in tasks]
     queue = [l for l in queue if not ph.done(l)]
-    flight, planned = {}, {}
+    flight, planned, refused = {}, {}, []
     at_once = AT_ONCE if run.detach else 1
     try:
         while queue or flight:
             while queue and len(flight) < at_once:
                 label = queue[0]
-                jid = "%s-%s" % (key["run"], label)
                 if label not in planned:
+                    jid = ph.jid("%s-%s" % (key["run"], label), label)
                     job = writing_job(by_name[label.split("-")[0]], writer, repo, jid, label)
-                    planned[label] = run.plan(ph, label, job)
-                if planned[label] is None:      # refused by the dry run, and recorded
+                    planned[label] = (jid, run.plan(ph, label, job))
+                jid, got = planned[label]
+                if got is None:                 # refused by the dry run, recorded: left for a resume
                     queue.pop(0)
+                    refused.append(label)
                     continue
-                path, worst, plan = planned[label]
+                path, worst, plan = got
                 try:
                     run.check(worst)
                 except BudgetStop:
@@ -1366,15 +1389,19 @@ def run_writing(run, key, repeat):
                 run.begin(ph, label, jid, worst)
                 t0 = time.monotonic()
                 if not run.detach:              # a lane with no `wait`: one job at a time
-                    obj, refused = run.foreground(jid, path, t0)
-                    run.settle(ph, label, jid, worst, ended_or(obj), time.monotonic() - t0, plan,
-                               state="ended" if obj else "lost", refused=refused)
-                    finish(label, obj)
+                    obj, why = run.foreground(jid, path, t0)
+                    run.settle(ph, label, jid, worst, obj, time.monotonic() - t0, plan,
+                               state="ended" if obj else "lost", refused=why)
+                    if why:
+                        refused.append(label)
+                    else:
+                        finish(label, obj)
                     continue
                 rc, out, err = lane(["fanout", path, "--yes", "--detach", "--json"], timeout=300)
+                run.keep(jid, out)
                 if rc == 2 and not out.strip():         # refused before it started: nothing booked
                     run.settle(ph, label, jid, worst, None, None, plan, refused=refusal(err))
-                    finish(label, None)
+                    refused.append(label)
                     continue
                 if rc not in (0, 124):                  # lost at its start: booked at its most
                     run.settle(ph, label, jid, worst, None, None, plan, state="lost")
@@ -1385,6 +1412,7 @@ def run_writing(run, key, repeat):
                 jid, worst, plan, t0 = flight[label]
                 rc, out, _err = lane(["fanout", "wait", jid, "--json", "--timeout",
                                       str(max(2, WAIT_SEC // len(flight)))], timeout=WAIT_SEC + 120)
+                run.keep(jid, out)
                 if rc == 124 and time.monotonic() - t0 < JOB_SEC:
                     continue
                 obj = ended(rc, out) if rc != 124 else run.wait_end(jid, t0)
@@ -1393,11 +1421,11 @@ def run_writing(run, key, repeat):
                 del flight[label]
                 finish(label, obj)
     except BudgetStop:
-        ph.rec["left"] = queue
+        ph.rec["left"] = refused + queue
         ph.save()
         raise
-    ph.rec["left"] = []
-    ph.rec["whole"] = True
+    ph.rec["left"] = refused
+    ph.rec["whole"] = not refused
     ph.save()
 
 
@@ -1407,13 +1435,13 @@ def ended_or(obj):
 
 # -- preflight ------------------------------------------------------------------------------------
 
-def preflight(home):
+def preflight(home, budget=None):
     """(record, steps): what the installed lane is and holds; each step (who, code, line)."""
     rec = {"schema": PRE_SCHEMA, "at": stamp(), "platform": "%s %s" % (platform.system(), platform.machine()),
            "python": platform.python_version(), "fixture": tilde(home), "plugin_version": None,
            "cli_version": None, "backend": None, "enabled": None, "key": None, "probe_reader": None,
            "probe_writer": None, "day_spent_usd": None, "ceilings": {}, "types": {}, "several_writers": "n/a",
-           "check_key": "n/a", "verbs": {}, "writer": None, "listed": None, "sandbox": bwrap_ok(), "steps": []}
+           "check_key": "n/a", "verbs": {}, "writer": None, "day_headroom_usd": None, "listed": None, "sandbox": bwrap_ok(), "steps": []}
     steps = []
     if not shutil.which(LANE[0]):
         steps.append(("owner", "path", "`%s` is not on PATH: install the agentik agents command line" % LANE[0]))
@@ -1435,6 +1463,9 @@ def preflight(home):
     rec["probe_writer"] = get(probe, "writer", "ok") is True if st else None
     rec["day_spent_usd"] = num(get(st, "day", "sum_usd"))
     rec["ceilings"] = {k: num(st.get(k)) for k in ("max_fanout_usd", "max_day_usd", "console_limit_usd")}
+    max_day, spent = rec["ceilings"].get("max_day_usd"), rec["day_spent_usd"]
+    if max_day is not None and spent is not None:       # the lane refuses past 1.5 times the ceiling
+        rec["day_headroom_usd"] = round(max(0.0, SOFT * max_day - spent), 2)
     _rc, out, _err = lane(["doctor"], timeout=120)
     rec["backend"] = next((b for b in ("bwrap", "sandbox-exec") if re.search(r"\b%s\b" % b, out)), None)
     helps = "\n".join(lane(a, timeout=120)[1] for a in (["--help"], ["fanout", "--help"]))
@@ -1453,7 +1484,7 @@ def preflight(home):
             write_json(path, dict(job, schema=JOB_SCHEMA, id="lv-pre-" + secrets.token_hex(3)))
             rc, _plan, err = dry(path)
             return rc, err
-        listed = {}
+        listed, refusals = {}, {}
         for t in PROBE_TYPES:
             shard = {"label": "probe", "type": t, "prompt": "Say ok."}
             job = {"budget_usd": FLOORS[t], "shards": [shard]}
@@ -1462,16 +1493,21 @@ def preflight(home):
             else:
                 job["dirs"] = [repo]
             rc, err = trial(t, job)
+            c = refusal(err) if rc != 0 else None
             if rc == 0:
                 rec["types"][t] = "yes"
                 listed[t] = True
-            elif "is not a shard type" in err:
+            elif c == "job.type":
                 rec["types"][t] = "no"
-            elif t in WRITERS and "write_repos" in err:
+            elif t in WRITERS and c in ("write.repo", "write.off"):
                 rec["types"][t] = "yes"
                 listed[t] = False
             else:
+                # refused for another reason, such as a bound: the owner's step (review 1 B3)
                 rec["types"][t] = "n/a"
+                refusals.setdefault(c, (err.strip().splitlines() or ["no answer, exit %d" % rc])[0][:300])
+        for c, said in sorted(refusals.items()):
+            steps.append(("owner", "refused", "the lane refused a dry run (%s): %s" % (c, said)))
         rec["writer"] = next((w for w in WRITERS if rec["types"].get(w) == "yes"), None)
         if rec["writer"]:
             w = rec["writer"]
@@ -1480,7 +1516,7 @@ def preflight(home):
                    "shards": [{"label": "one", "type": w, "prompt": "Say ok."},
                               {"label": "two", "type": w, "prompt": "Say ok."}]}
             rc, err = trial("two", two)
-            rec["several_writers"] = "yes" if rc == 0 else "no" if "one shard" in err else "n/a"
+            rec["several_writers"] = "yes" if rc == 0 else "no" if refusal(err) == "write.shape" else "n/a"
             chk = {"budget_usd": FLOORS[w], "repo": repo, "from": "main", "check": "python3 -m unittest",
                    "shards": [{"label": "one", "type": w, "prompt": "Say ok."}]}
             rc, err = trial("check", chk)
@@ -1492,8 +1528,17 @@ def preflight(home):
         config = st.get("config") if isinstance(st.get("config"), str) else "~/.config/agentik/agents/config.yaml"
         steps.append(("owner", "listed", "the fixture's repository is not listed: add the line `    - %s` "
                       "under `write_repos:` in the `api:` block of %s" % (repo, config)))
-    elif rec["writer"] and rec["listed"] and not rec["probe_writer"] and rec["probe_reader"]:
-        steps.append(("session", "probe", "the probe's writer pass is owed: `agentik agents api probe` (spends nothing)"))
+    wtype = get(probe, "writer", "type")
+    if rec["writer"] and isinstance(wtype, str) and wtype != rec["writer"]:
+        rec["probe_writer"] = False         # the lane's verdict is per writing type (probe.writer_verdict)
+    if rec["writer"] and rec["listed"] and not rec["probe_writer"] and rec["probe_reader"]:
+        steps.append(("session", "probe", "the probe's writer pass for %s is owed: `agentik agents api probe` "
+                      "(spends nothing)" % rec["writer"]))
+    room = rec["day_headroom_usd"]
+    if budget is not None and room is not None and budget > room + 1e-9:
+        steps.append(("owner", "day", "the lane's day bound leaves %s today (1.5 times its ceiling of %s, less %s "
+                      "spent): give --budget-usd %.2f or less, or the owner raises max_day_usd"
+                      % (usd(room), usd(max_day), usd(spent), room)))
     rec["steps"] = sorted({s[1] for s in steps})
     return rec, steps
 
@@ -1791,6 +1836,7 @@ def pre_lines(rec, steps):
         ", ".join("%s %s" % kv for kv in sorted(rec.get("types", {}).items())) or "n/a",
         rec.get("writer") or "none", na(rec.get("listed")), rec.get("several_writers"), rec.get("check_key"),
         "bubblewrap" if rec.get("sandbox") else "none")]
+    out.append("day spent %s, day headroom %s" % (usd(num(rec.get("day_spent_usd"))), usd(num(rec.get("day_headroom_usd")))))
     out += ["step (%s): %s" % (who, line) for who, _c, line in steps]
     out.append("preflight: %s" % ("%d step%s left" % (len(steps), "" if len(steps) == 1 else "s") if steps else "ready"))
     return "\n".join(out) + "\n"
@@ -1819,7 +1865,7 @@ def main(argv, out=sys.stdout, err=sys.stderr):
             raise Refused("lane-validate: preflight.json under the out folder names no run; nothing ran. Name "
                           "a new --out folder")
         if pre is None:
-            pre, steps = preflight(opts["home"])
+            pre, steps = preflight(opts["home"], opts["budget"])
             if steps:
                 out.write(pre_lines(pre, steps))
                 return 3
@@ -1841,6 +1887,13 @@ def main(argv, out=sys.stdout, err=sys.stderr):
                 usd(opts["budget"]), ", ".join(p for p in opts["only"]
                                                if not (read_json(os.path.join(d, "phase-%s.json" % p)) or {}).get("whole"))))
             rc = 4
+        if rc == 0:
+            left = [p for p in opts["only"]
+                    if not (read_json(os.path.join(d, "phase-%s.json" % p)) or {}).get("whole")]
+            if left:
+                err.write("lane-validate: the lane refused a job, so nothing of it was booked; the report's "
+                          "failures name the reason, and a resume runs it again; left: %s\n" % ", ".join(left))
+                rc = 3
         out.write(report(d))
         return rc
     except Refused as e:
