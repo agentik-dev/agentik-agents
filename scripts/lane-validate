@@ -56,11 +56,11 @@ LANE_SCHEMA = "agentik.fanout/1"
 STATUS_SCHEMA = "agentik.api.status/1"
 JOB_SCHEMA = "agentik.fanout.job/1"
 PHASES = ("a1", "a2", "a3", "a4", "b")
-WIDE = ("c", "kb", "kc", "d")                       # this row's phase records; each in the report only where it ran
+WIDE = ("c", "kb", "kc", "d", "e")                       # this row's phase records; each in the report only where it ran
 RECORDS = PHASES + WIDE
 LV1 = PHASES                        # lv1's phases: a run with no --only runs these
-ONLY = LV1 + ("slices", "check", "opus", "all")                  # the words of --only; `all` is every phase the run may take
-RECORDS_OF = {"slices": ("c",), "check": ("kb", "kc"), "opus": ("d",)}                 # an --only word and the phase records it runs
+ONLY = LV1 + ("slices", "check", "opus", "ops", "all")                  # the words of --only; `all` is every phase the run may take
+RECORDS_OF = {"slices": ("c",), "check": ("kb", "kc"), "opus": ("d",), "ops": ("e",)}                 # an --only word and the phase records it runs
 C_ROUNDS = 2                        # phase c's rounds where --repeat is not given
 READ_TYPE = "explore"
 WRITERS = ("mend", "implement")     # the first the lane has writes phase b
@@ -2025,6 +2025,154 @@ def opus_lines(recs):
     return L
 
 
+OPS_TIMEOUT = 5                     # phase e's timeout_sec, which no shard can meet
+OPS_ASK = ("Read README.md in your working folder and say in one sentence what the package is for. "
+           "Change no file.")
+OPS_LONG = ("Read every file of your working folder, one at a time, and for each write a paragraph on what it "
+            "does; then list every function with its arguments and what it returns. Change no file.")
+OPS_STEPS = ("wait before its end", "status while it runs", "wait after its end, twice",
+             "stop in the middle of a turn", "a timeout it cannot meet")
+
+
+def procs_left(jid, pid):
+    """The pids of a job still alive: the detached process the lane named, and each process whose
+    command line holds the job's id."""
+    left = set()
+    if isinstance(pid, int) and pid > 1:
+        try:
+            os.kill(pid, 0)
+            left.add(pid)
+        except PermissionError:
+            left.add(pid)
+        except OSError:
+            pass
+    try:
+        out = subprocess.run(["ps", "-A", "-o", "pid=,args="], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             timeout=30).stdout.decode("utf-8", "replace")
+    except (OSError, subprocess.TimeoutExpired):
+        out = ""
+    for line in out.splitlines():
+        p, _, args = line.strip().partition(" ")
+        if p.isdigit() and int(p) != os.getpid() and re.search(r"(?<![A-Za-z0-9-])%s(?![A-Za-z0-9-])" % re.escape(jid), args):
+            left.add(int(p))
+    return sorted(left)
+
+
+def run_ops(run, key):
+    """Phase e (ruling 4), on mend where the lane has it, else explore: a detached job waited for
+    before and after its end, its status while it runs; a stop in a turn; a timeout it cannot meet.
+    Each is a line: what was expected, what was seen."""
+    pre = run.pre
+    typ = "mend" if (pre.get("types") or {}).get("mend") == "yes" and pre.get("listed") else "explore"
+    ph = Phase(run, "e", typ)
+    if ph.rec["whole"]:
+        return
+    run.resume_pending(ph)
+    if not isinstance(ph.rec.get("lines"), list):
+        ph.rec["lines"] = []
+    lines = ph.rec["lines"]
+    if not run.detach:
+        ph.rec.update(whole=True, note="n/a: the lane has no fanout wait, so no detached job runs")
+        ph.save()
+        return
+    repo = make_repo(run.home) if typ == "mend" else None
+
+    def line(what, expected, seen, ok):
+        lines.append({"what": what, "expected": expected, "seen": seen, "ok": ok})
+        ph.save()
+
+    def start(label, prompt, timeout=None):
+        jid = ph.jid("%s-%s" % (key["run"], label), label)
+        if typ == "mend":
+            job = writing_job(("e", "ops", prompt, (), None), "mend", repo, jid, label)
+        else:
+            job = {"schema": JOB_SCHEMA, "id": jid, "budget_usd": FLOORS["explore"], "dirs": [key["corpus"]],
+                   "shards": [{"label": label, "type": "explore", "prompt": prompt}]}
+        if timeout:
+            job["timeout_sec"] = timeout
+        got = run.plan(ph, label, job)
+        if got is None:
+            return None
+        path, worst, plan = got
+        run.check(worst)
+        run.begin(ph, label, jid, worst)
+        t0 = time.monotonic()
+        rc, out, err = lane(["fanout", path, "--yes", "--detach", "--json"], timeout=300)
+        run.keep(jid, out)
+        if rc not in (0, 124):
+            why = (refusal(err), said(err)) if rc == 2 and not out.strip() else None
+            run.settle(ph, label, jid, worst, None, None, plan, state="lost", refused=why)
+            return None
+        pid = num(get(last_obj(out), "pid"))
+        return jid, worst, plan, None if pid is None else int(pid), t0
+
+    def wait(jid, sec):
+        rc, out, _err = lane(["fanout", "wait", jid, "--json", "--timeout", str(sec)], timeout=sec + 120)
+        run.keep(jid, out)
+        return rc, out
+
+    def finish(label, j):
+        jid, worst, plan, _pid, t0 = j
+        obj = run.wait_end(jid, t0)
+        return obj, run.settle(ph, label, jid, worst, obj, time.monotonic() - t0, plan, state="ended" if obj else "lost")
+
+    def states(entry):
+        return ", ".join(sorted({"%s %s" % (s.get("state") or "n/a", s.get("reason") or "-")
+                                 for s in entry.get("shards") or []})) or "no shard"
+    done = {str(l.get("what")).split(" (")[0] for l in lines if isinstance(l, dict)}
+    if OPS_STEPS[0] not in done:
+        j = start("e-run", OPS_ASK)
+        if j:
+            rc, _out = wait(j[0], 1)
+            line(OPS_STEPS[0], "exit 124, still running", "exit %d" % rc,
+                 True if rc == 124 else None if rc in (0, 1) else False)
+            rc, out, _err = lane(["fanout", "status", j[0]], timeout=120)
+            running = bool(re.search(r"\brunning\b", out))
+            line(OPS_STEPS[1], "exit 0, the job named running", "exit %d%s" % (rc, ", running" if running else ""),
+                 rc == 0 and running)
+            finish("e-run", j)
+            (rc1, out1), (rc2, out2) = wait(j[0], 5), wait(j[0], 5)
+            same = rc1 == rc2 and ended(rc1, out1) is not None and ended(rc2, out2) is not None
+            line(OPS_STEPS[2], "the same exit, 0 or 1, and the ended object each time",
+                 "exit %d then %d%s" % (rc1, rc2, "" if same else ", not the ended object"), same)
+    if OPS_STEPS[3] not in done:
+        j = start("e-stop", OPS_LONG)
+        if j:
+            rc0, _out = wait(j[0], 2)
+            lane(["fanout", "stop", j[0]], timeout=120)
+            obj, entry = finish("e-stop", j)
+            left = procs_left(j[0], j[3])
+            seen = "%s%s; booked %s of %s; %s" % (
+                "" if rc0 == 124 else "it ended before the stop; ", states(entry), usd(entry.get("booked_usd")), usd(j[1]),
+                "no process left" if not left else "a process of the job is left (pid %s)" % ", ".join(map(str, left)))
+            ok = bool(obj) and not left and (entry.get("booked_usd") or 0.0) <= j[1] + 1e-9 and \
+                any(s.get("state") == "stopped" for s in entry.get("shards") or [])
+            line(OPS_STEPS[3], "the shard stopped, booked at most its grant, no process of the job left", seen,
+                 False if left else ok if rc0 == 124 else None)
+    if OPS_STEPS[4] not in done:
+        j = start("e-time", OPS_LONG, OPS_TIMEOUT)
+        if j:
+            obj, entry = finish("e-time", j)
+            timed = any("time" in "%s %s" % (s.get("state"), s.get("reason")) for s in entry.get("shards") or [])
+            line("%s (timeout_sec %d)" % (OPS_STEPS[4], OPS_TIMEOUT), "the shard ended by its timeout, booked at most its grant",
+                 "%s; booked %s of %s" % (states(entry), usd(entry.get("booked_usd")), usd(j[1])),
+                 bool(obj) and timed and (entry.get("booked_usd") or 0.0) <= j[1] + 1e-9)
+    ph.rec["whole"] = True
+    ph.save()
+
+
+def ops_lines(rec):
+    if not rec:
+        return ["- not run"]
+    L = ["- " + rec["note"]] if rec.get("note") else []
+    for l in rec.get("lines") or []:
+        if isinstance(l, dict):
+            L.append("- %s: expected %s; seen %s; %s" % (l.get("what"), l.get("expected"), l.get("seen"),
+                                                         "ok" if l.get("ok") is True else "FAILED" if l.get("ok") is False
+                                                         else "not judged"))
+    return L or ["- no step ended"]
+
+
 def overlap_lines(item):
     """Each difference between the lane's overlap report and the script's own merge (ruling 2)."""
     lane_files = item.get("lane_overlap")
@@ -2395,6 +2543,7 @@ def report(d):
     L += ["", "## Parallel slices (phase c)", ""] + slices_lines(recs.get("c"))
     L += ["", "## The lane's check (phase k)", ""] + check_lines(recs)
     L += ["", "## Opus sample (phase d)", ""] + opus_lines(recs)
+    L += ["", "## Operations (phase e)", ""] + ops_lines(recs.get("e"))
     L += ["", "## Efficiency", ""]
     for p, f in figs.items():
         tk = f["tokens"]
@@ -2450,6 +2599,9 @@ def report(d):
         summary["slices"] = [{k: i.get(k) for k in ("round", "mode", "landed", "conflicts", "conflict_files", "parses",
                                                     "hidden", "pass", "wall_sec", "shard_sec", "launches", "waits")}
                              for i in recs["c"].get("items") or [] if isinstance(i, dict)]
+    if recs.get("e"):
+        summary["operations"] = [{"what": l.get("what"), "ok": l.get("ok")} for l in recs["e"].get("lines") or []
+                                 if isinstance(l, dict)]
     if recs.get("d"):
         summary["opus"] = {"cap_usd": num(recs["d"].get("cap_usd")), "left": recs["d"].get("left"),
                            "items": [{k: i.get(k) for k in ("label", "task", "pass", "hidden", "found", "missed",
@@ -2501,7 +2653,7 @@ def take_lock(d):
 
 
 USAGE = ("usage: lane-validate preflight [--home-dir D] | run --budget-usd N --out DIR [--home-dir D] "
-         "[--only a1|a2|a3|a4|b|slices|check|opus|all]... [--repeat K] [--opus-usd N] [--new-budget] | report DIR")
+         "[--only a1|a2|a3|a4|b|slices|check|opus|ops|all]... [--repeat K] [--opus-usd N] [--new-budget] | report DIR")
 
 
 NEEDED = "lane-validate: --budget-usd is needed: the run's whole budget in dollars; it has no default"
@@ -2668,6 +2820,8 @@ def main(argv, out=sys.stdout, err=sys.stderr):
                     no_check(run, [p])
                 elif p == "d":
                     run_opus(run, key, opus)
+                elif p == "e":
+                    run_ops(run, key)
                 elif p == "kb":
                     run_writing(run, key, 1, name="kb", check=True)
                 elif p == "kc":

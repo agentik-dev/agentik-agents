@@ -54,7 +54,30 @@ FAKE2 = patched(T1.FAKE, (
      r'''    obj = {"schema": "agentik.fanout/1", "id": job["id"], "rc": 0, "shards": shards}
     if SCEN.get("overlap") is not None and len(job["shards"]) > 1:
         obj["overlap"] = {"files": SCEN["overlap"]}'''),
+    (r'''        if not os.path.exists(end):
+            store(jid,''', r'''        if not os.path.exists(end) or SCEN.get("stops"):
+            store(jid,'''),
+    (r'''        sys.exit(0)
+    count = os.path.join(STATE, "waits-%s" % jid)''', r'''        sys.exit(0)
+    if verb == "status":
+        print(json.dumps({"id": jid, "state": "running"}))
+        sys.exit(0)
+    count = os.path.join(STATE, "waits-%s" % jid)'''),
+    (r'''        print(json.dumps({"schema": "agentik.fanout/1", "id": job["id"], "pid": 4242}))''',
+     r'''        if SCEN.get("leave"):     # a process of the job, named by its id, that no stop ends
+            p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", job["id"]],
+                                 start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            open(os.path.join(STATE, "sleepers"), "a").write("%d\n" % p.pid)
+        else:
+            p = subprocess.Popen(["/usr/bin/true"])
+            p.wait()
+        print(json.dumps({"schema": "agentik.fanout/1", "id": job["id"], "pid": p.pid}))'''),
+    (r'''        failed = ends(job["id"], "shard_state")''',
+     r'''        failed = ends(job["id"], "shard_state") or (["timeout"] if job.get("timeout_sec") else [])'''),
+    (r'''"state": failed[0], "reason": "api.error",''', r'''"state": failed[0],
+                           "reason": "time:limit" if failed[0] == "timeout" else "api.error",'''),
 ))
+OPS = {"verbs": ["wait", "stop", "diff", "status"], "wait_running": 1, "stops": True}
 CHECKED = {"check": True, "status": {"probe": {"ok": True, "cli_version": "2.1.0", "writer": {"ok": True},
                                                "check": {"ok": True, "checks": []}}}}
 
@@ -285,6 +308,54 @@ class OpusTest(Bench):
         self.assertEqual((s["found"], s["missed"], s["clean_findings"], s["pass"]), (5, 0, 0, True))
         s = LV.score_review("")
         self.assertEqual((s["found"], s["missed"], s["clean_findings"]), (0, 5, 0))
+
+
+class OperationsTest(Bench):
+    """Acceptance: each line of phase e against a scripted lane; a stop that leaves a process is a failure."""
+
+    def tearDown(self):
+        path = os.path.join(self.state, "sleepers")
+        if os.path.exists(path):
+            for pid in open(path).read().split():
+                try:
+                    os.kill(int(pid), 9)
+                except OSError:
+                    pass
+        super().tearDown()
+
+    def ops(self):
+        rc, out, err = self.run_lv("--budget-usd", "50", "--only", "ops")
+        self.assertEqual(rc, 0, err + out[-600:])
+        return {l["what"].split(" (")[0]: l for l in self.phase("e")["lines"]}, \
+            out.split("## Operations (phase e)")[1].split("\n## ")[0]
+
+    def test_each_line(self):
+        self.scenario(OPS)
+        lines, sec = self.ops()
+        self.assertEqual(sorted(lines), ["a timeout it cannot meet", "status while it runs",
+                                         "stop in the middle of a turn", "wait after its end, twice",
+                                         "wait before its end"])
+        self.assertTrue(all(l["ok"] is True for l in lines.values()), lines)
+        self.assertIn("exit 124", lines["wait before its end"]["seen"])
+        self.assertIn("stopped", lines["stop in the middle of a turn"]["seen"])
+        self.assertIn("timeout", lines["a timeout it cannot meet"]["seen"])
+        self.assertEqual(sec.count("expected"), 5)
+        self.assertNotIn("FAILED", sec)
+        self.assertEqual(len(self.starts()), 3)
+
+    def test_a_process_left_is_a_failure(self):
+        self.scenario(dict(OPS, leave=True))
+        lines, sec = self.ops()
+        stop = lines["stop in the middle of a turn"]
+        self.assertIs(stop["ok"], False)
+        self.assertIn("a process of the job is left", stop["seen"])
+        self.assertIn("FAILED", sec)
+
+    def test_no_wait_reads_na(self):
+        self.scenario({"verbs": ["stop"]})
+        lines, sec = self.ops()
+        self.assertEqual(lines, {})
+        self.assertIn("n/a", sec)
 
 
 if __name__ == "__main__":
