@@ -41,6 +41,7 @@ HELP = (
     "                             [--max-shard-usd N] [--timeout-sec N] [--id ID] [--tag TAG] PROMPT...\n"
     "       agentik agents fanout wait [ID] [--timeout SEC] [--json]\n"
     "       agentik agents fanout status [ID | --all] [--json]\n"
+    "       agentik agents fanout watch [ID] [--since N] [--json]\n"
     "       agentik agents fanout stop [ID]\n"
     "       agentik agents fanout diff [ID] [--json]\n"
     'JOB is a JSON file, or - for stdin: {"schema": "agentik.fanout.job/1", "id", "tag", '
@@ -685,7 +686,9 @@ class StatusTest(Det):
                                   "st4": "lost"})
         rc, out, err = self.verb("status", "nosuch", "--json")
         self.assertEqual(rc, 2)
-        self.assertEqual(json.loads(out)["ok"], False)
+        # al24 R9: a refusal under --json is the fan-out's one error object
+        self.assertEqual((json.loads(out)["schema"], json.loads(out)["code"]),
+                         ("agentik.fanout.error/1", "run.unknown"))
         self.write_config("api:\n  enabled: false\n")
         rc, out, err = self.verb("status", "--all")
         self.assertEqual(rc, 0, err)

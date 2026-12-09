@@ -2,7 +2,7 @@
 
     fanout JOB | <the short form> [--dry-run] [--yes] [--detach] [--json]
     fanout wait [ID] [--timeout SEC] [--json] | fanout status [ID | --all] [--json] | fanout stop [ID]
-    fanout diff [ID] [--json]
+    fanout diff [ID] [--json] | fanout watch [ID] [--since N] [--json]
     api status [--json] | api probe | api key set [--recipient R] | api key remove
 
 and three the dispatcher alone calls: `unwalled` (exit 2 with one line where the file says on or
