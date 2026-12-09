@@ -396,7 +396,7 @@ def row(roots, run, alive):
             "budget_usd": _money(start.get("budget_usd", end.get("budget_usd"))),
             "spent_usd": spent,
             "queued": report._count(live.get("queued")) if st == "running" else 0,
-            "running": [{"run": r, "type": t} for r, t, _j in shards],
+            "running": [dict({"run": r, "type": t}, **_phase(live, r)) for r, t, _j in shards],
             "shards_ok": ok, "shards_failed": failed,
             "shards_done": None if total is None else ok + failed, "shards_total": total}
     if st == "lost":
@@ -836,3 +836,128 @@ def _unlink(path):
         os.unlink(path)
     except OSError:
         pass
+
+
+# -- al24: the job's events followed (R7), and the result a harness reads (R8) -------------------
+
+def watch(roots, word, *, session, since=0, alive=None, clock=time.monotonic, sleep=time.sleep):
+    """Yield ("event", obj) for each event of the job after `since`, whole lines alone, until
+    the job ends; then ("end", what `wait` gives at that moment). A job that ended yields its
+    events and ends; a lost one ends when `state` reads it lost."""
+    from apilane import progress as _progress
+    alive = _alive(alive)
+    run = resolve(roots, word, session, alive, "watch")
+    fid = run["id"]
+    path = os.path.join(run["folder"], _progress.NAME)
+    offset = 0
+    while True:
+        run = read(roots, fid) or run
+        st = state(run, alive)
+        got, offset = _progress.read(path, offset)
+        for obj in got:
+            n = obj.get("n")
+            if isinstance(n, int) and not isinstance(n, bool) and n > since:
+                yield "event", obj
+        if st in ("ended", "lost", "never"):
+            yield "end", wait(roots, fid, session=session, timeout=0, alive=alive)
+            return
+        sleep(0.2)
+
+
+RESULT_MAX = 16 * 1024
+
+
+def _cut(text, limit=RESULT_MAX):
+    raw = text.encode("utf-8")
+    return raw[:limit].decode("utf-8", "ignore") if len(raw) > limit else text
+
+
+def _result_text(path):
+    """The helper's last message: the result object's `result`, or None."""
+    obj = _read(path) if isinstance(path, str) else None
+    text = (obj or {}).get("result")
+    return text if isinstance(text, str) else None
+
+
+def _secs(a, b):
+    from apilane import report
+    try:
+        x, y = report._epoch(a), report._epoch(b)
+    except (OverflowError, ValueError, TypeError):
+        return None
+    return round(y - x, 1) if x is not None and y is not None and y >= x else None
+
+
+def helper(roots, shard, repo=None):
+    """One helper's object for a harness (al24 R8): every key the record holds, carried, then
+    `state`, `verify`, `commit`, `branch`, `head`, `from_sha`, `paths`, `rounds`, `turns`,
+    `cost_usd`, `seconds`, `result` (cut to 16 KB on a byte bound), `result_path`,
+    `events_path`, `logs` and `next`."""
+    s = dict(shard) if isinstance(shard, dict) else {}
+    w = s.get("write") if isinstance(s.get("write"), dict) else {}
+    run_id = s.get("run") or w.get("id")
+    rec = {}
+    if not run_id:
+        rec = {}
+    run_dir = None
+    for d in ([os.path.join(roots.state, "runs", run_id)] if isinstance(run_id, str)
+              and "/" not in run_id else []):
+        run_dir, rec = d, _read(os.path.join(d, "run.json")) or {}
+    out = dict(w)
+    out.update({k: v for k, v in s.items() if k != "write"})
+    v = w.get("verify") if isinstance(w.get("verify"), dict) else None
+    text = _result_text(s.get("result_path"))
+    events = sorted(n for n in (os.listdir(run_dir) if run_dir and os.path.isdir(run_dir)
+                                else []) if n.startswith("events-") and n.endswith(".jsonl"))
+    out.update({
+        "state": s.get("state", w.get("state")), "verify": v, "commit": w.get("commit"),
+        "branch": w.get("branch"), "head": w.get("head"), "from_sha": w.get("from_sha"),
+        "paths": w.get("paths"), "rounds": (v or {}).get("rounds"),
+        "turns": rec.get("turns", (rec.get("stream") or {}).get("turns")),
+        "cost_usd": s.get("cost_usd", rec.get("cost_usd")),
+        "seconds": _secs(rec.get("started"), rec.get("ended")),
+        "result": None if text is None else _cut(text), "result_path": s.get("result_path"),
+        "events_path": [os.path.join(run_dir, n) for n in events] if events else None,
+        "logs": [c.get("log") for c in (v or {}).get("commands") or []
+                 if isinstance(c, dict) and c.get("log")]})
+    nxt = []
+    repo = w.get("repo") or repo
+    if w.get("branch") and repo and w.get("commit") == "ok":
+        nxt.append("git -C %s merge --no-ff %s" % (shlex.quote(repo), shlex.quote(w["branch"])))
+    if w.get("worktree") and repo:
+        nxt.append("git -C %s worktree remove %s" % (shlex.quote(repo),
+                                                     shlex.quote(w["worktree"])))
+    if w.get("branch") and repo:
+        nxt.append("git -C %s branch -D %s" % (shlex.quote(repo), shlex.quote(w["branch"])))
+    out["next"] = nxt
+    return out
+
+
+def helpers(roots, end):
+    """Each shard of an ended job's record as `helper` gives it."""
+    shards = end.get("shards") if isinstance(end, dict) else None
+    out = []
+    for n, s in enumerate(shards if isinstance(shards, list) else [], start=1):
+        if isinstance(s, dict):
+            s = dict(s)
+            s.setdefault("run", "%s-%02d" % (end.get("id"), n))
+            out.append(helper(roots, s))
+    return out
+
+
+def _phase(live, run_id):
+    """al24 R5: a running helper's phase from the live record, where it says one."""
+    for v in live.get("shards") or [] if isinstance(live, dict) else []:
+        if isinstance(v, dict) and v.get("run") == run_id and isinstance(v.get("phase"), str):
+            return {"phase": v["phase"]}
+    return {}
+
+
+def helpers_of(roots, fid):
+    """Each helper of a job: `helper`'s objects once it ended, else the live record's views."""
+    run = read(roots, fid)
+    if run is None:
+        return []
+    if run["end"]:
+        return helpers(roots, run["end"])
+    return [v for v in _live(roots, run).get("shards") or [] if isinstance(v, dict)]

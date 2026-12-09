@@ -69,7 +69,7 @@ class Stream(al1.World):
     def run_dir(self):
         return os.path.join(self.roots.state, "runs", "f1-01")
 
-    def events(self):
+    def job_events(self):     # the turn's events file, as lines
         with open(os.path.join(self.run_dir, "events-1.jsonl"), "rb") as fh:
             return fh.read().splitlines()
 
@@ -97,13 +97,13 @@ class StreamTest(Stream):
     def test_a_stream_with_no_result_line_is_a_missing_envelope(self):
         r = self.turn([tool("Read", "a.py", "m1")])
         self.assertEqual((r.state, r.reason, r.result_path), ("failed", "invalid:envelope", None))
-        self.assertEqual(len(self.events()), 2)
+        self.assertEqual(len(self.job_events()), 2)
 
     def test_a_line_that_is_no_json_is_kept_and_counted(self):
         r = self.turn(["not json {", "[1, 2]", result()])
         self.assertEqual(r.state, "ok")
         self.assertEqual(self.run_rec()["stream"]["bad"], 2)
-        self.assertIn(b"not json {", self.events())
+        self.assertIn(b"not json {", self.job_events())
 
     def test_last_shows_control_characters_and_is_cut_to_120_bytes(self):
         self.assertEqual(RUN.last_of({"name": "Read", "input": {"file_path": "a\x1bb\nc\x7f"}}),
@@ -150,7 +150,7 @@ class LeakTest(Stream):
     def test_the_age_prefix_in_a_tool_result_is_no_leak(self):
         r = self.turn([tool("Read", "write.py", "m1"), user("AGE = %r" % AGE), result()])
         self.assertEqual(r.state, "ok")
-        self.assertIn(AGE.encode(), b"\n".join(self.events()))
+        self.assertIn(AGE.encode(), b"\n".join(self.job_events()))
 
     def test_the_age_prefix_in_the_result_line_is_a_leak(self):
         r = self.turn([result(result="found " + AGE)])
@@ -162,7 +162,7 @@ class LeakTest(Stream):
             r = self.turn(["repeat 40 " + user("x" * 60), result()])
         self.assertEqual(r.state, "ok")
         rec = self.run_rec()["stream"]
-        self.assertLessEqual(sum(len(l) + 1 for l in self.events()), 2000)
+        self.assertLessEqual(sum(len(l) + 1 for l in self.job_events()), 2000)
         self.assertGreater(rec["dropped"], 0)
         self.assertEqual(rec["lines"], 42)
 
@@ -191,7 +191,7 @@ class PipeTest(Stream):
         r = self.turn(["repeat 3000 " + user("y" * 200), result()], tick=tick)
         self.assertEqual(r.state, "ok")
         self.assertEqual(self.run_rec()["stream"]["lines"], 3002)
-        self.assertEqual(len(self.events()), 3002)
+        self.assertEqual(len(self.job_events()), 3002)
 
     def test_the_tick_is_called_and_moves_the_deadline(self):
         calls = []
@@ -225,6 +225,207 @@ class EnvTest(Stream):
         with open(self.rec) as fh:
             self.assertEqual(json.load(fh)["env"]["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"], "1")
         self.assertFalse(os.path.exists(os.path.join(self.run_dir, "config", "telemetry")))
+
+
+# -- rulings 5 to 9: the phase, the job's events, watch, the harness's result, one object ------
+import test_al21b_check_step as al21b  # noqa: E402
+from apilane import cli as CLI  # noqa: E402
+from apilane import progress as PROG  # noqa: E402
+from apilane import runs as RUNS  # noqa: E402
+
+
+class Job(al21b.Checks):
+    """al21b's writers' world, the job's folder made as the verb makes it, the turn a stand-in
+    that tells the lane its tool calls."""
+
+    def setUp(self):
+        super().setUp()
+        os.makedirs(RUNS.folder(self.roots, "c1"), mode=0o700)
+        self.lives = []
+
+    def go(self, shards=2, fail_first=False):
+        def run_shard(shard, **k):
+            n, turn = k["number"], k.get("turn") or 1
+            run = "%s-%02d" % (k["fanout"], n)
+            run_dir = os.path.join(self.roots.state, "runs", run)
+            os.makedirs(run_dir, exist_ok=True)
+            RUN._write_json(os.path.join(run_dir, "run.json"), {"id": run, "type": shard.type})
+            k["note"](turns=1, last="Read a.py")
+            self.lives.append(self.live())
+            k["note"](turns=2, last="Edit ok.txt")
+            al21b.put(k["write"]["worktree"], "ok%d.txt" % turn)
+            bad = fail_first and turn == 1
+            if not bad:
+                al21b.put(k["write"]["worktree"], "ok.txt")
+            return al1.pytypes.SimpleNamespace(state="ok", cost_usd=0.01, estimated=False,
+                                               result_path=None, reason=None, model="m")
+        return self.fan(self.cjob({"commands": [al21b.sh("test -f ok.txt")]}, shards=shards),
+                        run_shard=run_shard)
+
+    def live(self):
+        with open(os.path.join(self.roots.state, "live", "sess-1", "c1.json")) as fh:
+            return json.load(fh)
+
+    def job_events(self):
+        got, _ = PROG.read(os.path.join(RUNS.folder(self.roots, "c1"), PROG.NAME))
+        return got
+
+
+class EventsTest(Job):
+    def test_the_live_record_holds_each_helpers_phase_as_its_turn_runs(self):
+        self.go()
+        v = [s for s in self.lives[0]["shards"] if s["run"] == "c1-01"][0]
+        self.assertEqual((v["phase"], v["turns"], v["last"], v["round"], v["rounds"]),
+                         ("turn", 1, "Read a.py", 1, 3))     # the check's rounds, 3 by default
+        self.assertEqual(v["branch"], "c1-01" if v["branch"] == "c1-01" else v["branch"])
+        for key in ("label", "type", "run", "check", "check_sec", "cost_usd", "head", "changed"):
+            self.assertIn(key, v)
+        done = self.live()["shards"]
+        self.assertEqual([s["phase"] for s in done], ["done", "done"])
+        self.assertTrue(all(s["head"] and s["turns"] == 2 for s in done), done)
+
+    def test_a_job_of_two_helpers_with_a_check_writes_each_event_once_in_order(self):
+        self.go()
+        ev = self.job_events()
+        self.assertEqual([e["n"] for e in ev], list(range(1, len(ev) + 1)))
+        names = [e["event"] for e in ev]
+        self.assertEqual((names[0], names[1], names[-1]), ("plan", "reserved", "done"))
+        for run in ("c1-01", "c1-02"):
+            mine = [e["event"] for e in ev if e.get("run") == run]
+            self.assertEqual(mine, ["shard.start", "turn.start", "turn.end", "commit",
+                                    "check.start", "check.end", "shard.end"], run)
+        end = [e for e in ev if e["event"] == "check.end"][0]
+        self.assertEqual((end["exit"], end["cut"], end["argv"][0]), (0, None, "/bin/sh"))
+        rec = [e for e in ev if e["event"] == "shard.end"][0]["record"]
+        self.assertEqual(rec["write"]["verify"]["proof"], "verified")
+        text = open(os.path.join(RUNS.folder(self.roots, "c1"), PROG.NAME)).read()
+        self.assertNotIn("do it", text)         # no prompt
+        self.assertNotIn('"tail"', text)        # no check's tail
+        self.assertEqual(os.stat(os.path.join(RUNS.folder(self.roots, "c1"), PROG.NAME))
+                         .st_mode & 0o777, 0o600)
+
+    def test_a_mend_turn_is_its_own_turn_and_round(self):
+        self.go(shards=1, fail_first=True)
+        names = [(e["event"], e.get("round")) for e in self.job_events() if e.get("run")]
+        self.assertIn(("turn.start", 2), names)
+        self.assertIn(("turn.end", 2), names)
+
+    def test_overlap_and_trial_are_lines_of_the_writer(self):
+        path = os.path.join(self.root, "e.jsonl")
+        ev = PROG.Events(path)
+        PROG.overlap(ev, {"files": [{"path": "a.py", "helpers": ["s1", "s2"], "meet": True}]})
+        PROG.trial(ev, {"branch": "c1-trial", "verify": {"proof": "verified"}})
+        got, _ = PROG.read(path)
+        self.assertEqual([(e["n"], e["event"]) for e in got], [(1, "overlap"), (2, "trial")])
+        self.assertEqual(got[1]["trial"]["branch"], "c1-trial")
+        self.assertIsNone(PROG.overlap(None, {}))
+
+
+class WatchTest(Job):
+    def watch(self, since=0, alive=True, as_json=True):
+        out, err = io.StringIO(), []
+        rc = CLI.watch(self.roots, "c1", since, "sess-1", as_json,
+                       al1.pytypes.SimpleNamespace(alive=lambda pid, started: alive), out,
+                       err.append)
+        return rc, [json.loads(l) if as_json else l for l in out.getvalue().splitlines()], err
+
+    def start(self):
+        RUNS.write(self.roots, "c1", "start.json", {"id": "c1", "pid": 1, "pid_started": "x",
+                                                    "session": "sess-1"})
+
+    def test_a_watch_of_an_ended_job_prints_its_events_and_ends_with_its_code(self):
+        res = self.go()
+        RUNS.write(self.roots, "c1", "fanout.json", {"id": "c1", "rc": res.rc, "shards": []})
+        rc, got, _ = self.watch()
+        self.assertEqual((rc, [e["n"] for e in got]), (res.rc, list(range(1, len(got) + 1))))
+        self.assertEqual(got, self.job_events())
+
+    def test_since_starts_after_event_n(self):
+        self.go()
+        RUNS.write(self.roots, "c1", "fanout.json", {"id": "c1", "rc": 0, "shards": []})
+        _rc, got, _ = self.watch(since=3)
+        self.assertEqual(got[0]["n"], 4)
+        _rc, plain, _ = self.watch(since=3, as_json=False)
+        self.assertTrue(plain[0].startswith("4 "), plain[0])
+
+    def test_a_watch_that_starts_before_the_first_event_waits_for_it(self):
+        self.start()
+        path = os.path.join(RUNS.folder(self.roots, "c1"), PROG.NAME)
+
+        def later():
+            time.sleep(0.5)
+            ev = PROG.Events(path)
+            ev.add("plan", plan={})
+            with open(path, "ab") as fh:
+                fh.write(b'{"n": 2, "at": "x", "ev')     # a line half written
+            time.sleep(0.5)
+            with open(path, "ab") as fh:
+                fh.write(b'ent": "done"}\n')
+            RUNS.write(self.roots, "c1", "fanout.json", {"id": "c1", "rc": 0, "shards": []})
+        threading.Thread(target=later).start()
+        rc, got, _ = self.watch()
+        self.assertEqual((rc, [(e["n"], e["event"]) for e in got]), (0, [(1, "plan"), (2, "done")]))
+
+    def test_a_watch_of_a_lost_job_ends_with_waits_code(self):
+        self.start()
+        ev = PROG.Events(os.path.join(RUNS.folder(self.roots, "c1"), PROG.NAME))
+        ev.add("plan", plan={})
+        rc, got, err = self.watch(alive=False)
+        self.assertEqual((rc, len(got)), (1, 1))
+        self.assertIn("c1", "".join(err))
+
+
+class JsonTest(Job):
+    def main(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        parts = al1.pytypes.SimpleNamespace(alive=lambda pid, started: False)
+        with mock.patch.object(CLI, "agents_cli", None):
+            rc = CLI.main(["fanout"] + list(argv), roots=self.roots, parts=parts, stdout=out,
+                          stderr=err)
+        return rc, out.getvalue().splitlines(), err.getvalue()
+
+    def test_each_verbs_refusal_is_one_object_with_its_exit_code(self):
+        for argv in (["wait", "nope9", "--json"], ["status", "nope9", "--json"],
+                     ["stop", "nope9", "--json"], ["diff", "nope9", "--json"],
+                     ["watch", "nope9", "--json"]):
+            rc, lines, err = self.main(*argv)
+            self.assertEqual(len(lines), 1, argv)
+            obj = json.loads(lines[0])
+            self.assertEqual((rc, obj["schema"], obj["code"]),
+                             (2, "agentik.fanout.error/1", "run.unknown"), argv)
+            self.assertEqual(sorted(obj), ["code", "fields", "fix", "schema", "text"])
+            if argv[0] != "status":
+                self.assertIn(obj["text"], err)
+        rc, lines, err = self.main("watch", "--since", "x", "--json")
+        self.assertEqual((rc, json.loads(lines[0])["code"]), (2, "lane.usage"))
+        rc, lines, err = self.main("job.json", "--json")
+        self.assertEqual((rc, len(lines), json.loads(lines[0])["schema"]),
+                         (2, 1, "agentik.fanout.error/1"))
+
+    def test_wait_json_gives_each_helper_as_a_harness_reads_it(self):
+        res = self.go(shards=1)
+        obj = CLI.result_obj(res, "sess-1")
+        run_dir = os.path.join(self.roots.state, "runs", "c1-01")
+        with open(os.path.join(run_dir, "result.json"), "w") as fh:
+            json.dump({"type": "result", "result": "\u00e9" * 9000}, fh)
+        obj["shards"][0]["result_path"] = os.path.join(run_dir, "result.json")
+        obj["shards"][0]["write"]["trial_key_of_another_row"] = {"kept": True}
+        RUNS.write(self.roots, "c1", "start.json", {"id": "c1", "pid": 1, "session": "sess-1"})
+        time.sleep(0.01)
+        RUNS.write(self.roots, "c1", "fanout.json", dict(obj, overlap=[], trial=None))
+        rc, lines, _ = self.main("wait", "c1", "--json")
+        got = json.loads(lines[0])
+        self.assertEqual((rc, "overlap" in got, "trial" in got), (0, True, True))
+        h = got["helpers"][0]
+        for key in ("state", "verify", "commit", "branch", "head", "from_sha", "paths", "rounds",
+                    "turns", "cost_usd", "seconds", "result", "result_path", "events_path",
+                    "logs", "next"):
+            self.assertIn(key, h)
+        self.assertEqual(h["trial_key_of_another_row"], {"kept": True})
+        self.assertLessEqual(len(h["result"].encode()), 16 * 1024)
+        self.assertTrue(h["result"].startswith("\u00e9"))
+        self.assertTrue(h["next"][0].startswith("git -C ") and " merge --no-ff " in h["next"][0], h["next"])
+        self.assertEqual(len(h["next"]), 3)
 
 
 if __name__ == "__main__":

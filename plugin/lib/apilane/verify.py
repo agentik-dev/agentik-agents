@@ -103,12 +103,15 @@ class Context(object):
     """What every shard's steps share: the job's check, the run's stop, the lock, the key."""
 
     def __init__(self, *, job, lane, roots, key, wrap, lock, stop, run_shard, kwargs, settle,
-                 bounded=None, emit=None, check_run=None):
+                 bounded=None, emit=None, check_run=None, progress=None, events=None):
         from apilane import runs as _runs
         self.job, self.lane, self.roots, self.key, self.wrap = job, lane, roots, key, wrap
         self.lock, self.stop, self.run_shard, self.kwargs = lock, stop, run_shard, kwargs
         self.settle, self.emit = settle, emit or (lambda *a, **k: None)
         self.bounded = bounded or (lambda: False)
+        # al24 R5, R6: the helper's phase in the live record, and the job's events
+        self.progress = progress or (lambda *a, **k: None)
+        self.event = events or (lambda *a, **k: None)
         c = getattr(job, "check", None) or {}
         self.rounds, self.wall_sec, self.memory_mb, cjobs = _runs.check_caps(job, lane)
         self.env = dict(c.get("env") or {})
@@ -198,6 +201,14 @@ def _steps(ctx, slot, state, box):
     box["end"] = end
 
     def settle(st, label=None):
+        ctx.progress(slot, phase="screen")
+        rec = _settle(st, label)
+        if rec.get("commit") == "ok":
+            ctx.progress(slot, phase="commit", head=rec.get("head"))
+            ctx.event("commit", run=slot.run, head=rec.get("head"), paths=rec.get("paths") or [])
+        return rec
+
+    def _settle(st, label=None):
         # review 2 B2: each commit is made onto the lane's last one, the first onto `from_sha`
         rec = ctx.settle(w, state=st, label=label or slot.shard.label, run=slot.run, key=ctx.key,
                          home=ctx.roots.home, kind=slot.shard.type, lock=ctx.lock, split=True,
@@ -287,10 +298,17 @@ def _steps(ctx, slot, state, box):
             return done(dict(rec, commit="refused:git"), None)
         if not _acquire(ctx):
             return done(settle("ok"), "stopped")
+        ctx.progress(slot, phase="check", check=" ".join(_shown(a) for a in commands)[:200])
+        ctx.event("check.start", run=slot.run, round=end["made"] + 1,
+                  argv=[list(a) for a in commands])
         try:
             results, code = _check_once(ctx, slot, commands, tree, run_dir, end["made"] + 1)
         finally:
             _release(ctx)
+        for r in results:
+            ctx.event("check.end", run=slot.run, round=end["made"] + 1, argv=r.get("argv"),
+                      exit=r.get("exit"), cut=r.get("cut"), seconds=r.get("seconds"),
+                      log=r.get("log"))
         end["made"] += 1
         end["last"] = results
         if any(r.get("cut") == "leak" for r in results):
@@ -343,7 +361,11 @@ def _steps(ctx, slot, state, box):
                              turn=end["turns"], left=ctx.rounds - end["fails"],
                              paths=[_write.shown(p) for p in paths], rec=bad)
         kwargs = dict(ctx.kwargs, write=w)
+        if getattr(slot, "note", None) is not None:
+            kwargs["note"] = slot.note
         ctx.emit("shard.mend", run=slot.run, turn=end["turns"])
+        ctx.progress(slot, phase="turn", round=end["turns"])
+        ctx.event("turn.start", run=slot.run, round=end["turns"])
         try:
             # N8: the turn reads the stop once its process is recorded, and ends its group
             raw2 = ctx.run_shard(slot.shard._replace(prompt=prompt), grant_usd=left,
@@ -352,6 +374,10 @@ def _steps(ctx, slot, state, box):
         except Exception:   # noqa: BLE001 -- a turn that raises is a failed turn
             raw2 = _pytypes.SimpleNamespace(state="failed", cost_usd=None, estimated=True)
         c2, e2 = _cost(raw2, left)
+        ctx.progress(slot, cost_usd=round(spent + c2, 6))
+        ctx.event("turn.end", run=slot.run, round=end["turns"], state=getattr(
+            raw2, "state", None) or "failed", cost_usd=c2, turns=getattr(slot, "view", {}).get(
+            "turns"))
         spent += c2
         est = est or e2
         end["raw"] = raw2
