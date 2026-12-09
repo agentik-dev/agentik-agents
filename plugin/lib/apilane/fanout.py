@@ -782,6 +782,9 @@ class _Run(object):
         kwargs = dict(kwargs, note=slot.note)
         if slot.w is not None:
             kwargs = dict(kwargs, write=slot.w)
+            if slot.cmds and getattr(getattr(self, "ctx", None), "resume", False):
+                # al25 R8: a writer with a check keeps its session for a mend turn's resume
+                kwargs["keep_session"] = True
         serve = getattr(slot, "serve", None)
         if serve is not None:   # al22: the first turn's check tool
             from apilane import verify as _verify
@@ -1001,6 +1004,7 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
             state.ctx = ctx
             from apilane import probe as _probe
             ctx.tool = _probe.checktool_verdict(record) is True     # al22 R7
+            ctx.resume = _probe.resume_verdict(record) is True      # al25 R8
             for slot, w in zip(slots, ws):
                 slot.w, slot.roots_state = w, roots.state
                 slot.view.update(branch=w.get("branch"), head=w.get("from_sha"))

@@ -14,6 +14,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -25,6 +26,8 @@ from apilane import argv as A  # noqa: E402
 from apilane import cli as CLI  # noqa: E402
 from apilane import env as ENV  # noqa: E402
 from apilane import probe as P  # noqa: E402
+from apilane import run as RUN  # noqa: E402
+from apilane import stubapi  # noqa: E402
 from apilane import types as T  # noqa: E402
 from apilane import fanout as F  # noqa: E402
 from apilane import job as J  # noqa: E402
@@ -786,6 +789,198 @@ class ProbeResumeTest(unittest.TestCase):
         self.assertIn("check(RESUME_CHECK, False, \"the resume attempt failed", src)
         self.assertLess(src.index("ok = all(c[\"ok\"] is True for c in checks"),
                         src.index("check(RESUME_CHECK, *_resume("))
+
+
+RESUME_REC = {"ok": True, "restricted": None, "format": "stream-json",
+              "writer": {"checks": [{"name": "resume", "ok": True, "detail": "made up"}],
+                         "format": "stream-json"}}
+FRESH_REC = {"ok": True, "restricted": None, "format": "stream-json",
+             "writer": {"checks": [{"name": "resume", "ok": False, "detail": "made up"}],
+                        "format": "stream-json"}}
+SID = "18ae1fde-9f04-413e-838e-9b0c8a11cab8"
+
+
+def masked(argv):
+    """An argv with its ceiling's value masked: a mend turn's grant is what is left."""
+    argv = list(argv)
+    at = argv.index("--max-budget-usd")
+    argv[at + 1] = "<ceiling>"
+    return argv
+
+
+class MendResumeTest(World):
+    """The real turn (`run.run_shard`) under the stand-in CLI and the stub."""
+
+    def setUp(self):
+        super().setUp()
+        top = os.path.realpath(tempfile.mkdtemp(prefix="al25-mend-"))
+        self.addCleanup(shutil.rmtree, top, True)
+        self.bin = resumer(top)
+        put(self.bin, "writes")
+
+    def go(self, rec, gone=False, check=True):
+        if gone:
+            put(self.bin, "gone")
+        self.stub = stubapi.Stub(reads=[])
+        url = self.stub.start()
+        self.addCleanup(self.stub.stop)
+        with open(os.path.join(self.bin, "url"), "w") as fh:
+            fh.write(url)
+        job = self.cjob({"commands": [sh(FAIL_ONCE)]} if check else None)
+        os.makedirs(os.path.join(self.roots.state, RUNS.FOLDER, job.id), 0o700)   # its events
+        self.events = []
+        res = F.run(job, lane=self.lane(), roots=self.roots, session="sess-1",
+                    claude=os.path.join(self.bin, "claude"), run_shard=RUN.run_shard,
+                    wrap=lambda a, **k: list(a), key=lambda: al21b.al9b.KEY,
+                    ensure_probe=lambda c: rec, started=lambda pid: "s",
+                    emit=lambda e, **f: self.events.append((e, f)),
+                    check_dirs=lambda d, home: [os.path.realpath(x) for x in d],
+                    check_probe=lambda roots, wrap: [])
+        w = self.writes_of(res)[0]
+        return w, w.get("verify"), res
+
+    def bodies(self):
+        return [json.loads(r["body"])["messages"] for r in self.stub.requests]
+
+    def test_a_resumed_mend_turn_under_the_stub_sends_the_first_runs_messages(self):
+        w, v, _res = self.go(RESUME_REC)
+        self.assertEqual((v["proof"], v["rounds"], v["resumed"], v["fresh"]),
+                         ("verified", 2, 1, []), w)
+        first, second = argvs(self.bin)
+        self.assertNotIn("--no-session-persistence", first)
+        at = second.index("--resume")
+        self.assertEqual(second[at + 2], "--print")
+        self.assertEqual(masked(second[:at] + second[at + 2:]), masked(first))
+        one, two = self.bodies()
+        self.assertEqual(two[:len(one)], one)       # the empty `system` message comes again
+        self.assertEqual(two[len(one)]["role"], "assistant")
+        said = two[-1]["content"][0]["text"]
+        self.assertTrue(said.startswith("---\nThe lane's check after your last turn failed."))
+        self.assertNotIn("do it", said)             # the lane's section alone
+        sid = second[at + 1]
+        found = [os.path.join(d, f) for d, _s, fs in os.walk(os.path.join(
+            self.roots.state, "runs", "c1-01", "config", "projects")) for f in fs]
+        self.assertEqual([os.path.basename(f) for f in found], [sid + ".jsonl"])
+
+    def test_a_resume_that_fails_to_start_runs_fresh_in_the_same_round(self):
+        w, v, res = self.go(RESUME_REC, gone=True)
+        self.assertEqual((v["proof"], v["rounds"], v["resumed"], v["fresh"]),
+                         ("verified", 2, 1, [2]), w)
+        first, second, third = argvs(self.bin)
+        self.assertIn("--resume", second)
+        self.assertEqual(third, first[:first.index("--max-budget-usd") + 1] + [
+            third[first.index("--max-budget-usd") + 1]] + first[
+            first.index("--max-budget-usd") + 2:])
+        self.assertNotIn("--resume", third)
+        self.assertEqual(len(self.stub.requests), 2)    # the failed resume sent none
+        said = self.bodies()[1][0]["content"][0]["text"]
+        self.assertTrue(said.startswith("do it"), said)   # the whole mend prompt
+        self.assertIn("The lane's check after your last turn failed.", said)
+        run_dir = os.path.join(self.roots.state, "runs", "c1-01")
+        with open(os.path.join(run_dir, "events-2.jsonl")) as fh:
+            self.assertNotIn("resume_target_not_found", fh.read())
+        with open(os.path.join(run_dir, "stderr-2.txt")) as fh:
+            self.assertNotIn("No conversation found", fh.read())
+        self.assertAlmostEqual(res.spent_usd, 0.02)     # 0.01, 0 for the resume, 0.01
+        starts = [f for e, f in self.events if e == "shard.mend"]
+        self.assertEqual(len(starts), 1)
+        with open(os.path.join(self.roots.state, "fanouts", "c1", "events.jsonl")) as fh:
+            ev = [json.loads(x) for x in fh if x.strip()]
+        turns = [(e["event"], e.get("round"), e.get("resume")) for e in ev
+                 if e["event"] in ("turn.start", "turn.end")]
+        self.assertEqual(turns, [("turn.start", 1, None), ("turn.end", 1, None),
+                                 ("turn.start", 2, True), ("turn.end", 2, None),
+                                 ("turn.start", 2, None), ("turn.end", 2, None)])
+
+    def test_with_the_check_false_every_turn_is_mains_byte_for_byte(self):
+        w, v, _res = self.go(FRESH_REC)
+        self.assertEqual((v["proof"], v["rounds"]), ("verified", 2), w)
+        self.assertNotIn("resumed", v)
+        first, second = argvs(self.bin)
+        self.assertEqual(masked(first), masked(second))
+        self.assertIn("--no-session-persistence", first)
+        sh_ = type("S", (), {"type": "implement", "fable": False})()
+        dirs = [first[i + 1] for i, a in enumerate(first[:-1]) if a == "--add-dir"]
+        main = A.build(sh_, claude=os.path.join(self.bin, "claude"), dirs=dirs, ceiling_usd=1.0,
+                       run_dir=self.roots.state, restricted="--restricted" in first)
+        self.assertEqual(masked(first), masked(main[1:]))     # the log holds argv[1:]
+
+    def test_a_job_with_no_check_keeps_mains_argv(self):
+        _w, _v, _res = self.go(RESUME_REC, check=False)
+        (only,) = argvs(self.bin)
+        self.assertIn("--no-session-persistence", only)
+        self.assertNotIn("--resume", only)
+
+
+class MendArgvTest(World):
+    """The turn's keyword arguments under a stand-in turn."""
+
+    def kw(self, rec, check=True, sid=SID, kind="implement", fid="c1"):
+        seen = {}
+
+        def run_shard(shard, **k):
+            turn = k.get("turn") or 1
+            seen[turn] = (shard.prompt, {x: k[x] for x in ("keep_session", "resume") if x in k})
+            run_dir = os.path.join(self.roots.state, "runs", "%s-01" % k["fanout"])
+            os.makedirs(run_dir, exist_ok=True)
+            RUN._write_json(os.path.join(run_dir, "run.json"), {"id": "%s-01" % k["fanout"]})
+            if k.get("write"):
+                mend(k["write"]["worktree"], 1, turn)
+            return RUN.ShardResult(shard.label, shard.type, "ok", 0.01, False, None, None, "m",
+                                   sid if k.get("keep_session") or k.get("resume") else None,
+                                   True if k.get("resume") else None)
+        job = self.cjob({"commands": [sh(FAIL_ONCE)]} if check else None, kind=kind, id=fid)
+        self.fan(job, run_shard=run_shard, ensure_probe=lambda c: rec)
+        return seen
+
+    def test_a_mend_turns_argv_holds_the_resume_the_stream_and_the_tool(self):
+        sh_ = type("S", (), {"type": "implement", "fable": False})()
+        base = A.build(sh_, claude="/bin/claude", dirs=["/w"], ceiling_usd=1.0, run_dir="/r")
+        got = A.with_session(A.with_tool(base, "/r/tool.json"), resume=SID)
+        self.assertEqual(got[got.index("--resume") + 1], SID)
+        self.assertEqual(got[got.index("--resume") + 2], "--print")
+        self.assertEqual(got[got.index("--output-format") + 1], "stream-json")
+        self.assertEqual(got[got.index("--mcp-config") + 1], "/r/tool.json")
+        self.assertNotIn("--no-session-persistence", got)
+        self.assertEqual(A.with_session(base), [a for a in base
+                                                if a != "--no-session-persistence"])
+
+    def test_only_a_plain_id_is_an_id(self):
+        self.assertEqual(A.session_id(SID), SID)
+        for bad in ("-" + SID[1:], "a/" + SID[2:], "../" + SID[3:], "fake-session", SID.upper(),
+                    SID + "\n", None, 7, ""):
+            self.assertIsNone(A.session_id(bad), bad)
+            if isinstance(bad, str):
+                with self.assertRaises(ValueError):
+                    A.with_session(["c", "--print"], resume=bad)
+
+    def test_where_the_check_holds_the_first_turn_keeps_its_session_and_the_mend_resumes(self):
+        seen = self.kw(RESUME_REC)
+        self.assertEqual(seen[1][1], {"keep_session": True})
+        self.assertEqual(seen[2][1], {"keep_session": True, "resume": SID})
+        self.assertTrue(seen[2][0].startswith("---\n"))
+
+    def test_an_id_that_is_not_plain_mends_fresh(self):
+        seen = self.kw(RESUME_REC, sid="--" + SID[2:])
+        self.assertEqual(seen[2][1], {"keep_session": True})
+        self.assertTrue(seen[2][0].startswith("do it"))
+
+    def test_with_the_check_false_or_no_check_no_turn_gets_either_key(self):
+        for n, (rec, check) in enumerate(((FRESH_REC, True), ({"ok": True, "restricted": None},
+                                                               True), (RESUME_REC, False))):
+            seen = self.kw(rec, check=check, fid="c%d" % (n + 1))
+            self.assertTrue(all(kw == {} for _p, kw in seen.values()), (rec, check, seen))
+
+
+class SweepTest(World):
+    def test_the_run_folders_sweep_removes_its_sessions(self):
+        run_dir = os.path.join(self.roots.state, "runs", "c9-01")
+        folder = os.path.join(run_dir, "config", "projects", "-w-c9")
+        os.makedirs(folder)
+        put(folder, SID + ".jsonl")
+        al21b.RUN._write_json(os.path.join(run_dir, "run.json"), {"id": "c9-01", "pid": 1})
+        RUNS.sweep(self.roots, alive=lambda *a: False, now=time.time() + 30 * 86400)
+        self.assertFalse(os.path.exists(run_dir))
 
 
 if __name__ == "__main__":

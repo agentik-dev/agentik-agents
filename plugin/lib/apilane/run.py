@@ -27,8 +27,11 @@ from . import proc as _proc
 from . import runs as _runs
 from . import types as _types
 
+# al25 R8: `session_id`, the turn's own where its session was kept; `resumed`, for a turn run
+# as `--resume`, whether it read a result line of a turn that started
 ShardResult = collections.namedtuple(
-    "ShardResult", "label type state cost_usd estimated result_path reason model")
+    "ShardResult", "label type state cost_usd estimated result_path reason model session_id "
+    "resumed", defaults=(None, None))
 
 SCHEMA = "agentik.api.run/1"
 
@@ -142,7 +145,8 @@ KEEP = ("started", "grant_usd", "checkpoint")
 
 def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude, dirs,
               timeout_sec, restricted=True, wrap=None, key=None, write=None, turn=None,
-              stop=None, keep=None, tick=None, mcp=None, note=None):
+              stop=None, keep=None, tick=None, mcp=None, note=None, keep_session=False,
+              resume=None):
     """Run one shard to its end and return its ShardResult (seams §4). `turn`, 2 on, is a mend
     turn of a writing shard (al21b R6): its result and stderr files take the turn's number;
     `keep`, the record's keys of round 1 it keeps (`started`, `grant_usd`, review 1 N6); and
@@ -150,7 +154,9 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
     The turn is read as a stream (`_read_turn`, al24). `tick` (al22), called at least every
     WAKE_SEC while the turn's process runs, returns the seconds to add to the turn's deadline;
     `mcp` (al22), the check tool's config file, is spliced by `argv.with_tool`; `note(turns=,
-    last=)` (al24) is told each tool call as its line arrives."""
+    last=)` (al24) is told each tool call as its line arrives. `keep_session` (al25 R8) keeps
+    the turn's session in `<run>/config`, and `resume`, a plain session id, runs the turn as
+    `--resume` of it (`argv.with_session`); with neither the argv is main's."""
     suffix = "-%d" % turn if isinstance(turn, int) and turn > 1 else ""
     if wrap is None:
         from apilane import wall
@@ -176,6 +182,8 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
                       run_dir=run_dir, restricted=restricted)
     if mcp is not None:     # al22: the check tool's server and name, spliced as given
         cmd = _argv.with_tool(cmd, mcp)
+    if keep_session or resume is not None:
+        cmd = _argv.with_session(cmd, resume=resume)
     tree = (write or {}).get("worktree")
     # a writing shard writes its run folder and its worktree, and starts in the worktree (B8)
     walled = wrap(cmd, read=dirs, write=[run_dir] + ([tree] if tree else []), net="all",
@@ -190,7 +198,7 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
         record.update({k: write.get(k) for k in ("repo", "worktree", "branch", "from", "from_sha")})
     run_json = os.path.join(run_dir, "run.json")
 
-    def finish(state, reason, rc, cost_usd, estimated, result_path):
+    def finish(state, reason, rc, cost_usd, estimated, result_path, envelope=None):
         ended = _now()
         record.update(state=state, rc=rc, ended=ended, cost_usd=cost_usd)
         if isinstance(reason, str) and reason:
@@ -206,8 +214,14 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
                 })
             except OSError:
                 pass
+        sid = resumed = None
+        if keep_session or resume is not None:     # al25 R8: the lane's own envelope of the turn
+            env = envelope if isinstance(envelope, dict) else {}
+            sid = _argv.session_id(env.get("session_id"))
+            if resume is not None:
+                resumed = bool(env) and "startup_failure_reason" not in env
         return ShardResult(shard.label, t.name, state, cost_usd, estimated, result_path,
-                           reason, model)
+                           reason, model, sid, resumed)
 
     secret = key()
     child_env = _env.build(key=secret, run_dir=run_dir, home=roots.home,
@@ -295,7 +309,7 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
         if state != "ceiling" and text:
             result_path = os.path.join(run_dir, "result%s.json" % suffix)
             _write(result_path, text.encode())
-    return finish(state, reason, rc, cost_usd, estimated, result_path)
+    return finish(state, reason, rc, cost_usd, estimated, result_path, envelope)
 
 
 def _unlink(path):
