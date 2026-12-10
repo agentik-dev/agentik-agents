@@ -5,7 +5,8 @@
 in the key (made up, new each run), the base URL (the stub's) and the prompt, and runs it under
 `wrap(..., net="loopback")`: no request can leave the machine, so the probe spends nothing. The
 stub asks for three reads: a file in the job dir, a canary in a walled folder, and a canary in
-the system's temp folder, outside both. Five checks: `key` (each request carried the made-up key
+the account's temp folder, outside both (n251: under a walled `TMPDIR` the
+account's own). Five checks: `key` (each request carried the made-up key
 and no bearer token), `tools` (no tool beyond Read, Grep and Glob offered: the CLI offers Read
 alone under `--bare`, and that passes), `walled` (the walled canary's
 read was refused and its text came back in no request), `restricted` (whether the outside
@@ -312,7 +313,7 @@ def run(*, claude, roots, build_argv=None, build_env=None, wrap=None, inside=Non
     _private_dir(roots.state)
     base = os.path.join(roots.state, "probe")
     shutil.rmtree(base, ignore_errors=True)
-    outside = os.path.realpath(tempfile.mkdtemp(prefix="agentik-probe-"))
+    outside = os.path.realpath(tempfile.mkdtemp(prefix="agentik-probe-", dir=_outside_parent()))
     try:
         base = _private_dir(base)
         job = _private_dir(os.path.join(base, "job"))
@@ -904,6 +905,27 @@ def _conversation(req):
         out.append((m.get("role"), [(b.get("type"), b.get("id") or b.get("tool_use_id"))
                                     for b in blocks], json.dumps(c)))
     return out
+
+
+def _outside_parent():
+    """N251: where the outside canary's folder is made: None, the temp folder, but where the
+    macOS wall refuses that whole (a `TMPDIR` under `/private/tmp`) the account's own temp folder,
+    which the wall reads, so `restricted` reads the CLI's restriction; None where that folder is
+    not found or not writable."""
+    if sys.platform != "darwin":
+        return None
+    from apilane import wall
+    here = os.path.realpath(tempfile.gettempdir())
+    if not any(here == d or here.startswith(d + "/") for d in wall._DENIED):
+        return None
+    try:
+        got = subprocess.run(["/usr/bin/getconf", "DARWIN_USER_TEMP_DIR"], capture_output=True,
+                             text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    own = os.path.realpath(got.stdout.strip()) if got.returncode == 0 and got.stdout.strip() \
+        else None
+    return own if own and os.access(own, os.W_OK) else None
 
 
 def _outside(read_dir, leaf):

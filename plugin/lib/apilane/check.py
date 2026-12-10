@@ -68,6 +68,7 @@ across two reads is seen; the kept head and tail are scanned again before either
 returned. On a hit the record reads `cut` `leak`, with no tail and no log.
 """
 
+import atexit
 import errno
 import os
 import platform
@@ -814,6 +815,21 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
             e.fields.update(number=n, ran=0)
             e.records = []
             raise
+
+    def tell(n, argv):
+        if started is not None:
+            try:
+                started(n, list(argv))
+            except Exception:   # noqa: BLE001 -- a view's fault never stops a check
+                pass
+
+    def stopped(argv):      # n256: the record of a command a stop kept from its start
+        return {"argv": argv, "exit": None, "seconds": 0.0, "cut": "stopped", "tail": None,
+                "log": None, "swept": None}
+
+    if stop is not None and stop.is_set():  # n316: a stop set before the call makes no folder
+        tell(1, plan[0][0])
+        return [stopped(plan[0][0])]
     extra = pairs(env)
     given = worktree
     # each folder is read by `lstat` as given before its real path is taken (review 1's B1)
@@ -900,50 +916,47 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
             # writer's profile writes the run folder) leaves no sweep and `swept` null
             tags = [None] * len(tags)
     out = []
-    for n, (argv, folder) in enumerate(plan, 1):
-        try:
-            _folders_hold(given, worktree, check_dir, log_dir, n)
-            # a later command's wall is built again, from the folders as the earlier left them
-            cmd = cmds[n - 1] if n == 1 else build(argv, folder, n)
-            if started is not None:
-                try:
-                    started(n, list(argv))
-                except Exception:   # noqa: BLE001 -- a view's fault never stops a check
-                    pass
-            if stop is not None and stop.is_set():  # n256: a stop before the start starts none
-                out.append({"argv": argv, "exit": None, "seconds": 0.0, "cut": "stopped",
-                            "tail": None, "log": None, "swept": None})
-                break
-            tag = tags[n - 1]
-            if tag:
-                try:
-                    _new_file(tag)
-                except OSError:
-                    tag = None      # the profile still holds its rules; no sweep, `swept` null
+    try:    # n259, n315: any raise in the loop, a signal between two commands too, carries the
+        for n, (argv, folder) in enumerate(plan, 1):    # records of the commands that ran
             try:
-                rec = _one(argv, cmd=cmd, worktree=worktree,
-                           log_path=os.path.join(log_dir, "round-%d-%d.log" % (int(round_no), n)),
-                           wall_sec=wall_sec, memory_mb=memory_mb, key=key, stop=stop,
-                           grace=grace, sample_sec=sample_sec, popen_env=popen_env, tag=tag)
-            finally:
+                held = stop is not None and stop.is_set()   # n317: it wins over a later refusal
+                if not held:
+                    _folders_hold(given, worktree, check_dir, log_dir, n)
+                    # a later command's wall is built again, from the folders as the earlier left
+                    cmd = cmds[n - 1] if n == 1 else build(argv, folder, n)
+                tell(n, argv)
+                if held or (stop is not None and stop.is_set()):  # n256: a stop before the start
+                    out.append(stopped(argv))                   # starts none
+                    break
+                tag = tags[n - 1]
                 if tag:
                     try:
-                        os.unlink(tag)
+                        _new_file(tag)
                     except OSError:
-                        pass
-        except CheckError as e:
-            # al21b N1, N4: the refusal names the command by number and by its argv, says how
-            # many ran, and carries the records of those that did
-            e.fields.update(number=n, command=_shown(argv)[:200], ran=n - 1)
-            e.records = list(out)
-            raise
-        except BaseException as e:  # n259: any other raise carries the records of those that ran
-            e.records = list(out)
-            raise
-        out.append(rec)
-        if rec["cut"] or rec["exit"] != 0:
-            break
-    return out
+                        tag = None      # the profile still holds its rules; no sweep, `swept` null
+                log = os.path.join(log_dir, "round-%d-%d.log" % (int(round_no), n))
+                try:
+                    rec = _one(argv, cmd=cmd, worktree=worktree, log_path=log,
+                               wall_sec=wall_sec, memory_mb=memory_mb, key=key, stop=stop,
+                               grace=grace, sample_sec=sample_sec, popen_env=popen_env, tag=tag)
+                finally:
+                    if tag:
+                        try:
+                            os.unlink(tag)
+                        except OSError:
+                            pass
+            except CheckError as e:
+                # al21b N1, N4: the refusal names the command by number and by its argv, says how
+                # many ran, and carries the records of those that did
+                e.fields.update(number=n, command=_shown(argv)[:200], ran=n - 1)
+                raise
+            out.append(rec)
+            if rec["cut"] or rec["exit"] != 0:
+                break
+        return out      # review 1 F2: inside the try, so a signal here keeps the records
+    except BaseException as e:
+        e.records = list(out)
+        raise
 
 
 # -- the start, at the plan (al28) ----------------------------------------------------------------
@@ -958,8 +971,15 @@ SHOWN_BYTES = 200
 
 def shown_bytes(argv, limit=SHOWN_BYTES):
     """`_shown(argv)` cut at `limit` bytes of UTF-8 on a character boundary (al28 review 1 N4);
-    a lone surrogate is shown as its escape (n296)."""
-    return _shown(argv).encode("utf-8", "backslashreplace")[:limit].decode("utf-8", "ignore")
+    a lone surrogate is shown as its escape (n296), whole or not at all (n326)."""
+    out, size = [], 0
+    for ch in _shown(argv):
+        piece = ch.encode("utf-8", "backslashreplace")
+        size += len(piece)
+        if size > limit:
+            break
+        out.append(piece.decode("utf-8"))
+    return "".join(out)
 
 
 def _placeholders(worktree, tree):
@@ -994,16 +1014,25 @@ def start(argv, *, dirs, env=(), memory_mb, home=None, path=None, wrap=None, wal
     worktree holds an empty placeholder for each `(mode, path)` of `tree`, the paths tracked at
     the job's base (`_placeholders`), so a command that runs a repo's script by a relative path
     finds it; with no `tree` it is empty. The temporary folder, its log among it, is gone on
-    return: the output is never shown."""
+    return: the output is never shown. N297: where the command left the placeholders as they
+    were made, they are kept for the next start of the same `tree` object, which takes them in
+    place of a second build (at the cap a build and its removal take over 2 s)."""
+    kept = _take(tree) if tree else None
+    if kept:
+        top, scan = kept
+    else:
+        try:
+            top = os.path.realpath(tempfile.mkdtemp(prefix="apilane-start-"))
+        except OSError:
+            return None
+        scan = None
+    worktree, run_dir = os.path.join(top, "tree"), os.path.join(top, "run")
     try:
-        top = os.path.realpath(tempfile.mkdtemp(prefix="apilane-start-"))
-    except OSError:
-        return None
-    try:
-        worktree, run_dir = os.path.join(top, "tree"), os.path.join(top, "run")
-        os.mkdir(worktree, 0o700)
+        if not kept:
+            os.mkdir(worktree, 0o700)
+            _placeholders(worktree, tree)
+            scan = _scan(worktree) if tree else None
         os.mkdir(run_dir, 0o700)
-        _placeholders(worktree, tree)
         recs = run([list(argv)], worktree=worktree, run_dir=run_dir, dirs=dirs, env=env,
                    wall_sec=wall_sec, memory_mb=memory_mb, round_no=1, wrap=wrap, home=home,
                    path=path, grace_sec=1, python=python)
@@ -1011,7 +1040,64 @@ def start(argv, *, dirs, env=(), memory_mb, home=None, path=None, wrap=None, wal
     except (CheckError, OSError):
         return None
     finally:
-        _remove(top)
+        if scan is not None:
+            shutil.rmtree(run_dir, True)
+        if scan is not None and not os.path.lexists(run_dir) and _scan(worktree) == scan:
+            _keep(tree, top, scan)
+        else:
+            _remove(top)
+
+
+# n297: `[tree, top, scan]` of the placeholders the last start left, for the next start of `tree`
+_KEPT = []
+_KEPT_LOCK = threading.Lock()
+
+
+def _scan(worktree):
+    """N297: `(path, mode, size, flags, ctime)` of each entry under `worktree`, sorted; None
+    where one is not read. The inode's change time moves on any ACL, flag, extended attribute,
+    mode or content change, so a command's `chmod +a` or `chflags` is a changed tree (review 1
+    F1), at no cost beyond the `lstat`."""
+    out, faults = [], []
+    for here, folders, files in os.walk(worktree, onerror=faults.append):
+        for name in folders + files:
+            try:
+                st = os.lstat(os.path.join(here, name))
+            except OSError:
+                return None
+            out.append((os.path.join(here, name), st.st_mode, st.st_size,
+                        getattr(st, "st_flags", 0), st.st_ctime_ns))
+    return None if faults else sorted(out)
+
+
+def _take(tree):
+    """N297: the kept `(top, scan)` where it was made for `tree`, the same object, else None; a
+    kept folder of another tree is removed. A folder taken is no longer kept, so two starts at
+    once never share one."""
+    with _KEPT_LOCK:
+        kept = list(_KEPT)
+        del _KEPT[:]
+    if kept and kept[0] is tree:
+        return kept[1], kept[2]
+    if kept:
+        _remove(kept[1])
+    return None
+
+
+def _keep(tree, top, scan):
+    with _KEPT_LOCK:
+        old = list(_KEPT)
+        _KEPT[:] = [tree, top, scan]
+    if old:
+        _remove(old[1])
+
+
+def _drop_kept():
+    """N297: the kept folder removed; run at the process's exit."""
+    _take(None)
+
+
+atexit.register(_drop_kept)
 
 
 def _remove(top):

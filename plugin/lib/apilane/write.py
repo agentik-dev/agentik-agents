@@ -12,12 +12,15 @@ returns a record or raises a `WriteError` with a `code` and `fields` (seams sect
 """
 import contextlib
 import fnmatch
+import functools
 import hashlib
 import os
 import re
 import shlex
 import stat
 import subprocess
+import tempfile
+import threading
 import unicodedata
 
 G_FLAGS = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "--literal-pathspecs")
@@ -44,7 +47,15 @@ MOVED_WORDS = (b"but expected", b"unable to resolve reference", b"reference is m
 GONE = "is gone or moved"   # al21b review 2 B2: the refusal's words, read by `gone_line`
 SIZE_CAP = 50 * 1024 * 1024   # adv-commit B5: a changed file over it is refused, never read
 CHUNK = 1024 * 1024           # the screen reads a file this much at a time
-UNION_RE = re.compile(rb"(?:^|\s)merge=union(?:\s|$)")
+QUOTED_RE = re.compile(rb'"(?:[^"\\]|\\[abfnrtv\\"]|\\[0-3][0-7][0-7])*"')   # git's unquote_c_style
+PATTERN_RE = re.compile(rb"[^ \t\r\n]*")
+KNOWN = frozenset(b"binary conflict-marker-size crlf delta diff encoding eol export-ignore "
+                  b"export-subst filter ident merge text whitespace working-tree-encoding".split())
+BLANK_RE = re.compile(rb"[ \t\r\n]+")      # n271: git's blanks in an attributes line, no other
+STATE_RE = re.compile(rb"[-!]?[A-Za-z0-9_.][-A-Za-z0-9_.]*(?:=.*)?\Z", re.S)   # a name git takes
+# n323: the bidirectional controls and invisible spaces `shown` escapes, as `run.HIDDEN`
+HIDDEN = frozenset([0x061C, 0x200B, 0x200E, 0x200F, 0xFEFF, *range(0x202A, 0x202F),
+                    *range(0x2066, 0x206A)])
 LIST_CAP = 64 * 1024     # a list's bytes read, at most, as the session plugin reads one
 
 
@@ -80,12 +91,31 @@ def _env():
     return env
 
 
-def git(path, *args, inp=None):
-    """(rc, stdout bytes, stderr text) of `G path args`; `inp`, bytes, its standard input."""
+def git(path, *args, inp=None, index=None, cap=None):
+    """(rc, stdout bytes, stderr text) of `G path args`; `inp`, bytes, its standard input;
+    `index`, an index file git reads in place of the worktree's (n272); `cap`, the most stdout
+    bytes read, a git with more to write stopped there, its standard error unread (n298); `inp`
+    and `cap` together are refused (tw33 review 1 note 2)."""
+    if inp is not None and cap:
+        raise ValueError("git(): inp and cap together")
     std = {"stdin": subprocess.DEVNULL} if inp is None else {"input": inp}
+    env = dict(_env(), GIT_INDEX_FILE=index) if index else _env()
     try:
+        if cap:
+            with subprocess.Popen(G(path, *args), stdin=subprocess.DEVNULL, env=env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as p:
+                timer = threading.Timer(TIMEOUT_SEC, p.kill)
+                timer.daemon = True     # tw33 review 1 note 1: an interrupt never waits on it
+                timer.start()
+                try:
+                    out = p.stdout.read(cap)
+                    if len(out) == cap:
+                        p.kill()
+                finally:
+                    timer.cancel()
+                return p.wait(TIMEOUT_SEC), out, ""
         p = subprocess.run(G(path, *args), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                           env=_env(), timeout=TIMEOUT_SEC, **std)
+                           env=env, timeout=TIMEOUT_SEC, **std)
     except (OSError, subprocess.TimeoutExpired) as e:
         return 127, b"", str(e)
     return p.returncode, p.stdout, p.stderr.decode("utf-8", "replace")
@@ -467,7 +497,9 @@ def _headlike(tree, rel):
         data = fh.read(SIZE_CAP)
     if HEADLIKE_RE.search(data):
         return True
-    rc, base, _e = git(tree, "cat-file", "blob", "HEAD:" + rel)
+    rc, base, _e = git(tree, "cat-file", "blob", "HEAD:" + rel, cap=SIZE_CAP + 1)
+    if len(base) > SIZE_CAP:            # n298: a base over the bound is refused, read no further
+        return True
     return rc == 0 and bool(HEADLIKE_RE.search(base))
 
 
@@ -789,26 +821,67 @@ def kinds(tree, changed, key, strict=False, blobs=None, big=None, plain=None):
     return kind, leak
 
 
-def unions(tree, changed):
+def unions(tree, changed, base=None):
     """adv-commit B3: each changed attributes file (`.gitattributes` by `_key`) with a line that
-    sets `merge=union`, read without following a link; one over SIZE_CAP is left to `kinds`."""
-    bad = []
+    sets `merge=union`, read without following a link; one over SIZE_CAP is left to `kinds`.
+    tw33 review 1 B3: one naming an attribute git does not document (a macro, it may be), or any
+    where the worktree's top `.gitattributes` defines a macro naming `merge`, is refused where
+    `check-attr` reads `merge=union` on a changed path that `base` does not."""
+    bad, odd = [], []
     for rel in changed:
         parts = _parts(rel)
         if not parts or _key(parts[-1]) != ".gitattributes":
             continue
-        try:
-            fd = os.open(os.path.join(tree, rel), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        except OSError:
-            continue
-        with os.fdopen(fd, "rb") as fh:
-            st = os.fstat(fh.fileno())
-            if not stat.S_ISREG(st.st_mode) or st.st_size > SIZE_CAP:
-                continue
-            lines = fh.read().splitlines()
-        if any(UNION_RE.search(l) for l in lines if not l.strip().startswith(b"#")):
+        lines = _attr_lines(os.path.join(tree, rel))
+        if any(b"merge=union" in w for _p, w in lines or ()):
             bad.append(rel)
-    return bad
+        elif lines:
+            odd.append((rel, {_attr_name(x) for _p, w in lines for x in w}))
+    if bad or not odd:
+        return bad
+    top = _attr_lines(os.path.join(tree, ".gitattributes"), big=[(b"[attr]", [b"merge"])])
+    macro = any(p.startswith((b"[attr]", b'"[attr]')) and b"merge" in map(_attr_name, w)
+                for p, w in top or ())
+    odd = [rel for rel, names in odd if macro or names - KNOWN]
+    now, was = _now_was(tree, changed, base, ("merge",)) if odd else ({}, {})
+    new = now is None or any(v == "union" and was.get(k) != "union" for k, v in now.items())
+    return odd if new else []
+
+
+def _attr_lines(path, big=None):
+    """(pattern, state words) of each line git reads in the attributes file at `path`, read
+    without following a link; [] where it is no file to read, `big` where over SIZE_CAP."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return []
+    with os.fdopen(fd, "rb") as fh:
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            return []
+        if st.st_size > SIZE_CAP:
+            return big
+        data = fh.read()
+    lines = data[3 * data.startswith(b"\xef\xbb\xbf"):].split(b"\n")   # git skips a BOM
+    return [got for got in map(_attr_line, lines) if got]
+
+
+def _attr_name(word):
+    return word[1:].split(b"=")[0] if word[:1] in (b"-", b"!") else word.split(b"=")[0]
+
+
+def _attr_line(line):
+    """n271: (pattern, state words) of one attributes line as git's `parse_attr_line` reads it,
+    None where it sets nothing: git drops a whole line with a name it refuses, so a trailing
+    `# note` sets nothing. The line ends at a NUL byte, as git reads it as a C string (tw33
+    review 1 B1); a quoted pattern ends at its closing quote, a setting may follow it directly,
+    and one git cannot unquote is read up to a blank, as git reads it (B2)."""
+    rest = line.split(b"\0", 1)[0].lstrip(b" \t\r\n")
+    if not rest or rest.startswith(b"#"):
+        return None
+    m = rest.startswith(b'"') and QUOTED_RE.match(rest) or PATTERN_RE.match(rest)
+    words = [w for w in BLANK_RE.split(rest[m.end():]) if w]
+    return (m.group(), words) if all(STATE_RE.match(w) for w in words) else None
 
 
 def _control(rel):
@@ -816,9 +889,10 @@ def _control(rel):
 
 
 def shown(rel):
-    """A path as a line or a record names it: each control character as `\\xNN`, so no path
-    can start a line of its own."""
-    return "".join("\\x%02x" % ord(c) if ord(c) < 0x20 or ord(c) == 0x7f else c for c in rel)
+    """A path or a key as a line or a record names it: each control character as `\\xNN`, so
+    none can start a line of its own, and each of HIDDEN as `\\uNNNN` (n323)."""
+    return "".join("\\x%02x" % ord(c) if ord(c) < 0x20 or ord(c) == 0x7f else
+                   "\\u%04x" % ord(c) if ord(c) in HIDDEN else c for c in rel)
 
 
 def _shown_rec(rec):
@@ -1018,9 +1092,9 @@ def ignored_gits(tree, ignored):
 def _routing(tree, changed, base, which=("filter", "merge")):
     """n176: the paths about to be added that an attributes file in the worktree (a helper's,
     ignored or not) routes to a filter or a merge driver the configuration at `tree` names (as
-    the trial reads it, N4), where the attributes at `base` do not route them so. A git before
-    2.40 (no `check-attr --source`) reads every such route as new. `which`, the attributes read;
-    the paths go to `check-attr` on its standard input, so no list is too long for a command."""
+    the trial reads it, N4), where the attributes at `base` do not route them so; a git before
+    2.40 (no `check-attr --source`) reads `base` from a temporary index (n272), and a route is
+    new only where `base` cannot be read at all. `which`, the attributes read (`_now_was`)."""
     adds = sorted(r for r in changed if os.path.lexists(os.path.join(tree, r)))
     from apilane import trial as _trial
     keys = _trial._config_routes(tree) if adds else []
@@ -1028,18 +1102,39 @@ def _routing(tree, changed, base, which=("filter", "merge")):
         return []
     drivers = {(k.split(".")[0].lower(), ".".join(k.split(".")[1:-1])) for k in keys}
 
-    def attrs(*src):
-        rc, out, _e = git(tree, "check-attr", *src, "-z", "--stdin", *which,
-                          inp=b"".join(os.fsencode(a) + b"\0" for a in adds))
-        f = out.split(b"\0")
-        return {(os.fsdecode(f[n]), f[n + 1].decode()): f[n + 2].decode("utf-8", "replace")
-                for n in range(0, len(f) - 2, 3)} if rc == 0 else None
-    now = attrs()
+    now, was = _now_was(tree, adds, base, which)
     if now is None:
         return adds
-    was = (attrs("--source", base) if base else None) or {}
     return sorted({p for (p, a), v in now.items() if v != was.get((p, a)) and (
-        (a, v) in drivers or ("unreadable", "") in drivers and v not in ("unspecified", "unset"))})
+        (a, shown(v)) in drivers or ("unreadable", "") in drivers and v not in ("unspecified", "unset"))})
+
+
+def _check_attrs(tree, paths, which, *src, index=None):
+    rc, out, _e = git(tree, "check-attr", *src, "-z", "--stdin", *which, index=index,
+                      inp=b"".join(os.fsencode(a) + b"\0" for a in paths))
+    f = out.split(b"\0")
+    return {(os.fsdecode(f[n]), f[n + 1].decode()): f[n + 2].decode("utf-8", "replace")
+            for n in range(0, len(f) - 2, 3)} if rc == 0 else None
+
+
+def _now_was(tree, paths, base, which):
+    """`check-attr`'s `which` on `paths` at `tree`, None where git cannot say, and at `base`,
+    {} where git cannot say; the paths go on its standard input, so no list is too long."""
+    now = _check_attrs(tree, paths, which)
+    if now is None:
+        return None, {}
+    attrs = functools.partial(_check_attrs, tree, paths, which)
+    return now, (attrs("--source", base) or _base_attrs(tree, base, attrs) if base else None) or {}
+
+
+def _base_attrs(tree, base, attrs):
+    """n272: on a git before 2.40 (no `check-attr --source`), `attrs` read from a temporary
+    index of `base` (`check-attr --cached`); None where `base` cannot be read so."""
+    with tempfile.TemporaryDirectory(prefix="apilane-attrs-") as d:
+        index = os.path.join(d, "index")
+        if git(tree, "read-tree", base, index=index)[0] == 0:
+            return attrs("--cached", index=index)
+    return None
 
 
 def tracked_routes(tree, base):
@@ -1116,7 +1211,9 @@ def _settle(w, *, state, label, run, key, home, commit_step, shard_type="impleme
             return rec
     else:           # review 2 note 1: a job with no check reads the list as the pin did
         mine = _gate_lines(os.path.join(tree, ".claude", "edit-gates"), follow=False)
-    bad = gated(tree, w["repo"], home, changed, mine=mine) or unions(tree, changed) or _routing(tree, changed, expect or w.get("from_sha"))
+    base = expect or w.get("from_sha")
+    bad = gated(tree, w["repo"], home, changed, mine=mine) or unions(tree, changed, base) \
+        or _routing(tree, changed, base)
     if bad:
         rec.update(commit="refused:gated", refused=bad)
         return rec

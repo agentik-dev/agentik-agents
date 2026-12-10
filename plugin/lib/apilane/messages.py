@@ -342,9 +342,10 @@ def _texts(fields):
         if k in fields:
             out[k + "_text"] = cents(fields[k])
     need = fields.get("need_usd")    # n212, n254: a need that reads as $0.00 is not said
-    out["need_text"] = "" if isinstance(need, (int, float)) and (
+    odd = isinstance(need, float) and need - need != 0   # n324: NaN, inf, -inf read as unknown
+    out["need_text"] = "" if isinstance(need, (int, float)) and not odd and (
         need <= 0 or cents(need) == "$0.00") else (
-        ", under the %s the helpers to resume need" % cents(need))
+        ", under the %s the helpers to resume need" % ("$?" if odd else cents(need)))
     run, fid = fields.get("running"), fields.get("id")
     if isinstance(run, str) and isinstance(fid, str):   # n287 N3: a helper's job, else the job
         rest = run[len(fid) + 1:]       # n310: the job's id, a dash, any count of digits
@@ -543,12 +544,21 @@ KEYS_MAX = 120     # n280: the bytes a trial's line gives the keys it refused
 
 
 def keys_text(keys):
-    """The keys joined, as many as fit KEYS_MAX bytes whole, then how many more."""
+    """The keys joined, as many as fit KEYS_MAX bytes whole, then how many more; a key that does
+    not fit is passed over for a later one that does (n322)."""
     keys = [str(k) for k in keys] if isinstance(keys, list) else [str(keys)]
-    for n in range(len(keys), 0, -1):
-        text = ", ".join(keys[:n]) + (", and %d more" % (len(keys) - n) if n < len(keys) else "")
-        if len(text.encode("utf-8")) <= KEYS_MAX:
-            return text
+
+    def text(shown):
+        more = len(keys) - len(shown)
+        return ", ".join(shown) + (", and %d more" % more if more else "")
+    if keys and len(text(keys).encode("utf-8")) <= KEYS_MAX:     # none reads "0 keys"
+        return text(keys)
+    shown = []
+    for k in keys:
+        if len(text(shown + [k]).encode("utf-8")) <= KEYS_MAX:
+            shown.append(k)
+    if shown:
+        return text(shown)
     return "%d key%s" % (len(keys), "" if len(keys) == 1 else "s")
 
 
