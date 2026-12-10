@@ -288,29 +288,35 @@ def _left(repo, tree, branch):
 
 
 def run(*, job, repo, from_sha, helpers, lock=None, home=None, key=None, ctx=None,
-        check=None, stopped=lambda: False, bounded=lambda: False, run_dir=None):
+        check=None, stopped=lambda: False, bounded=lambda: False, run_dir=None, kept=None):
     """The record's `trial` (rulings 3 to 6): `helpers`, each `{branch}`, in shard order; `check`
     the job-level commands where the job has them and the probe proved the check, else None;
     `ctx` the job's `verify.Context`; `run_dir` the folder of the check's logs. A raise keeps the
     record made so far, `why` `error:<type>` (B2); once `worktree add` was tried, `left` names
-    the worktree and the branch that are there."""
+    the worktree and the branch that are there. A raise that is no `Exception` (n174) is recorded
+    so too and goes on, the record appended to `kept` first for the caller to tell."""
     name = job.id + SUFFIX
     tree = os.path.join(repo, ".claude", "worktrees", name)
     rec = {"worktree": tree, "branch": name, "from_sha": from_sha, "head": None,
            "merged": [], "conflicts": [], "untried": [h["branch"] for h in helpers]}
-    tried = []
+    tried, up = [], None
+    if kept is not None:
+        kept.append(rec)
     try:
         _run(rec, tried, job=job, repo=repo, from_sha=from_sha, helpers=helpers, lock=lock,
              home=home, key=key, ctx=ctx, check=check, stopped=stopped, bounded=bounded,
              run_dir=run_dir)
-    except Exception as e:  # noqa: BLE001 -- the record says it; the job goes on
+    except BaseException as e:  # noqa: BLE001 -- the record says it; an Exception: the job goes on
         rec["error"] = "error:%s" % type(e).__name__
         rec["verify"] = _verify(rec["error"])
+        up = None if isinstance(e, Exception) else e
     if tried:
         try:
             rec["left"] = _left(repo, tree, name)
         except Exception:   # noqa: BLE001 -- both named: a removal line of nothing is harmless
             rec["left"] = ["worktree", "branch"]
+    if up is not None:
+        raise up
     return rec
 
 
