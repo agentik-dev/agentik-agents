@@ -1073,7 +1073,8 @@ def _scan(worktree):
 def _take(tree):
     """N297: the kept `(top, scan)` where it was made for `tree`, the same object, else None; a
     kept folder of another tree is removed. A folder taken is no longer kept, so two starts at
-    once never share one."""
+    once never share one. N345: the match is by identity, so a caller never changes a tree list
+    in place; a changed tree is a new list (`fanout._start_tree` builds one a call)."""
     with _KEPT_LOCK:
         kept = list(_KEPT)
         del _KEPT[:]
