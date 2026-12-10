@@ -563,8 +563,9 @@ def _check_once(ctx, slot, commands, tree, run_dir, round_no, wall_sec=None, sto
         else:       # raised before any command was named: no argv (review 2 note 3)
             argv = None
         return list(getattr(e, "records", None) or []) + [_refusal_rec(e, argv)], e.code
-    except BaseException:   # review 1 F1: an interrupt too, which goes up unchanged
-        getattr(started, "raised", lambda: None)()  # n197: the started command's `check.end`
+    except BaseException as e:  # review 1 F1: an interrupt too, which goes up unchanged
+        # n197: the started command's `check.end`; n259: from its record where it ended
+        getattr(started, "raised", lambda *_: None)(getattr(e, "records", None) or [])
         raise
     finally:     # al23's trial runs with no slot, so it counts no round
         if slot is not None and os.path.isdir(os.path.join(run_dir, _check.CHECK)):
@@ -699,12 +700,15 @@ def teller(ctx, run_dir, log_round, view, first=1, **marks):
                           log=r.get("log"), **marks)
                 box["end"] = i
 
-    def raised():
-        """n197: a raise that is no `CheckError` ends the command it started, no exit read."""
+    def raised(records=()):
+        """n197: a raise that is no `CheckError` ends the command it started, no exit read;
+        n259: one the runner's `records` hold (it ended before the raise) ends as its record."""
         if box["start"] > box["end"]:
+            r = records[box["start"] - 1] if len(records) >= box["start"] else {}
             ctx.event("check.end", command=first + box["start"] - 1, argv=box["argv"],
-                      exit=None, cut=None, seconds=round(time.monotonic() - box["t0"], 3),
-                      log=None, **marks)
+                      exit=r.get("exit"), cut=r.get("cut"),
+                      seconds=r.get("seconds", round(time.monotonic() - box["t0"], 3)),
+                      log=r.get("log"), **marks)
             box["end"] = box["start"]
     started.raised = raised     # read by `_check_once`, which holds `started` alone
     return started, told

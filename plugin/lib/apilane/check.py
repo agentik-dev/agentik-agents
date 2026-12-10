@@ -43,7 +43,8 @@ The caps: past `wall_sec` on the monotonic clock the lane sends TERM to the comm
 group, then KILL after the shard's grace (`cut` `wall`); a thread samples once a second the
 resident memory of the command's process tree (`/proc` on Linux, `ps` elsewhere) and ends it past
 `memory_mb` (`cut` `memory`), a sampled cap against an accident and no kernel limit; a caller's
-`stop` ends it (`cut` `stopped`). Every end, a command's own exit included, ends what is left of
+`stop` ends it (`cut` `stopped`), and one set before its start starts none (the same record, no
+log; n256). Every end, a command's own exit included, ends what is left of
 its process group. On Linux the wrapper's end ends its whole process namespace. On macOS, where
 the call is to the platform's own wall, each command's profile carries a tag (row mc2): a fresh
 file `<run>/check-tag/<token>` it alone may read, beside an `other` it may not, both written by
@@ -900,6 +901,10 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
                     started(n, list(argv))
                 except Exception:   # noqa: BLE001 -- a view's fault never stops a check
                     pass
+            if stop is not None and stop.is_set():  # n256: a stop before the start starts none
+                out.append({"argv": argv, "exit": None, "seconds": 0.0, "cut": "stopped",
+                            "tail": None, "log": None, "swept": None})
+                break
             tag = tags[n - 1]
             if tag:
                 try:
@@ -921,6 +926,9 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
             # al21b N1, N4: the refusal names the command by number and by its argv, says how
             # many ran, and carries the records of those that did
             e.fields.update(number=n, command=_shown(argv)[:200], ran=n - 1)
+            e.records = list(out)
+            raise
+        except BaseException as e:  # n259: any other raise carries the records of those that ran
             e.records = list(out)
             raise
         out.append(rec)

@@ -135,7 +135,7 @@ TESTS_B := tests/test-plug.py tests/test-hygiene.py tests/test-descriptions.py t
   tests/test_al26_harness_surface.py tests/test_tw4_stop_plan.py tests/test_tw6_trial.py \
   tests/test_tw7_resume.py tests/test_tw10_wording.py tests/test_tw12_check.py \
   tests/test_tw11_trial_write.py tests/test_tw16_resume_next.py tests/test_tw15_trial_union.py \
-  tests/test_tw19_merge_gaps.py tests/test_tw23_check_rpc.py
+  tests/test_tw19_merge_gaps.py tests/test_tw23_check_rpc.py tests/test_tw24_check_stop.py
 # The 3.9 floor's pass runs as the same two halves (test-route.py with the first).
 FLOOR_TESTS := tests/test-route.py tests/test-plug.py tests/test_al1_run.py tests/test_al2_wall.py \
   tests/test_al2b_argv.py tests/test_al2b_linux.py tests/test_al9a_wall.py tests/test_al9a_linux.py \
@@ -154,7 +154,7 @@ FLOOR_TESTS := tests/test-route.py tests/test-plug.py tests/test_al1_run.py test
   tests/test_tw16_resume_next.py tests/test_tw17_stop_window.py \
   tests/test_tw14_screen.py tests/test_tw15_trial_union.py tests/test_tw19_merge_gaps.py \
   tests/test_mc2_macos_hardening.py tests/test_tw22_stop_run.py tests/test_tw20_write_screen.py \
-  tests/test_tw21_resume_records.py tests/test_tw23_check_rpc.py
+  tests/test_tw21_resume_records.py tests/test_tw23_check_rpc.py tests/test_tw24_check_stop.py
 FLOOR_A := $(filter tests/test-route.py $(TESTS_A),$(FLOOR_TESTS))
 FLOOR_B := $(filter-out $(FLOOR_A),$(FLOOR_TESTS))
 
