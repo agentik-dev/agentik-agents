@@ -17,6 +17,7 @@ import hashlib
 import os
 import re
 import shlex
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -821,10 +822,11 @@ def kinds(tree, changed, key, strict=False, blobs=None, big=None, plain=None):
 
 def unions(tree, changed, base=None):
     """adv-commit B3: each changed attributes file (`.gitattributes` by `_key`) with a line that
-    sets `merge=union`, read without following a link; one over SIZE_CAP is left to `kinds`.
-    tw33 review 1 B3, tw38 (n337, n339): every other changed one, deleted or emptied among them,
-    is refused where `check-attr`, reading the worktree's files and no index, reads `merge=union`
-    on a changed path that `base` does not, so a macro from any attributes source counts."""
+    sets `merge=union`, read without following a link; one over SIZE_CAP is left to `kinds`,
+    as is one that is no regular file (n371). tw33 review 1 B3, tw38 (n337, n339): every other
+    changed one, deleted or emptied among them, is refused where `check-attr`, reading the
+    worktree's files and its index less the changed attributes files (n350), reads
+    `merge=union` on a changed path that `base` does not, so a macro from any source counts."""
     bad, odd, under = [], [], []
     for rel in changed:
         parts = _parts(rel)
@@ -844,23 +846,48 @@ def unions(tree, changed, base=None):
     seen = set(changed)
     asked = list(changed) + [p for p in under if p not in seen]
     with tempfile.TemporaryDirectory(prefix="apilane-attrs-") as d:
-        now, was = _now_was(tree, asked, base, ("merge",), index=os.path.join(d, "none"),
+        now, was = _now_was(tree, asked, base, ("merge",), index=_less_index(tree, changed, d),
                             union=True)
     new = now is None or any(v == "union" and was.get(k) != "union" for k, v in now.items())
     return odd if new else []
 
 
+def _less_index(tree, changed, d):
+    """n350: an index file in the folder `d` holding the worktree's index less each of `changed`
+    that is an attributes file, so `check-attr` reads one deleted as gone and one a sparse
+    checkout leaves out as the base's; an empty one where git cannot make it (n339), and None,
+    the worktree's own, where none of `changed` is an attributes file."""
+    rels = [r for r in changed if _parts(r) and _key(_parts(r)[-1]) == ".gitattributes"]
+    if not rels:
+        return None
+    index, none = os.path.join(d, "index"), os.path.join(d, "none")
+    rc, out, _e = git(tree, "rev-parse", "--git-path", "index")
+    try:
+        shutil.copyfile(os.path.join(tree, os.fsdecode(out.rstrip(b"\n"))), index)
+    except OSError:
+        return none
+    gone = b"".join(b"0 " + b"0" * 40 + b"\t" + os.fsencode(r) + b"\0" for r in rels)
+    rc = rc or git(tree, "-c", "core.splitIndex=false", "update-index", "-z", "--index-info",
+                   inp=gone, index=index)[0]
+    return none if rc else index
+
+
 def _attr_lines(path, big=None):
     """(pattern, state words) of each line git reads in the attributes file at `path`, read
-    without following a link; [] where it is no file to read, `big` where over SIZE_CAP."""
+    without following a link; [] where there is none, `big` where over SIZE_CAP, and None
+    where it is no regular file (n371): git never follows the worktree's link, a FIFO would
+    stall it, and `kinds` refuses each, so none is committed."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError:
+    except FileNotFoundError:
         return []
+    except OSError:
+        return None if os.path.lexists(path) else []
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        return None
     with os.fdopen(fd, "rb") as fh:
         st = os.fstat(fh.fileno())
-        if not stat.S_ISREG(st.st_mode):
-            return []
         if st.st_size > SIZE_CAP:
             return big
         data = fh.read()
@@ -889,9 +916,9 @@ def _control(rel):
 def shown(rel):
     """A path or a key as a line or a record names it: each control character, C1 among them,
     as `\\xNN`, so none can start a line of its own, and a line or paragraph separator and each
-    of HIDDEN as `\\uNNNN` (n323), as `run.shown` escapes them (n341)."""
+    of HIDDEN and a lone surrogate (n373) as `\\uNNNN` (n323), as `run.shown` escapes them (n341)."""
     return "".join(("\\x%02x" if ord(c) < 0x100 else "\\u%04x") % ord(c)
-                   if unicodedata.category(c) in ("Cc", "Zl", "Zp") or ord(c) in HIDDEN else c
+                   if unicodedata.category(c) in ("Cc", "Zl", "Zp", "Cs") or ord(c) in HIDDEN else c
                    for c in rel)
 
 
@@ -1089,12 +1116,13 @@ def ignored_gits(tree, ignored):
     return bad
 
 
-def _routing(tree, changed, base, which=("filter", "merge")):
+def _routing(tree, changed, base, which=("filter", "merge"), less=True):
     """n176: the paths about to be added that an attributes file in the worktree (a helper's,
     ignored or not) routes to a filter or a merge driver the configuration at `tree` names (as
     the trial reads it, N4), where the attributes at `base` do not route them so; a git before
     2.40 (no `check-attr --source`) reads `base` from a temporary index (n272), and a route is
-    new only where `base` cannot be read at all. `which`, the attributes read (`_now_was`)."""
+    new only where `base` cannot be read at all. `which`, the attributes read (`_now_was`);
+    `less`, read with the index `unions()` reads (n370), so a deleted attributes file is gone."""
     adds = sorted(r for r in changed if os.path.lexists(os.path.join(tree, r)))
     from apilane import trial as _trial
     keys = _trial._config_routes(tree) if adds else []
@@ -1102,7 +1130,9 @@ def _routing(tree, changed, base, which=("filter", "merge")):
         return []
     drivers = {(k.split(".")[0].lower(), ".".join(k.split(".")[1:-1])) for k in keys}
 
-    now, was = _now_was(tree, adds, base, which)
+    with tempfile.TemporaryDirectory(prefix="apilane-attrs-") as d:
+        now, was = _now_was(tree, adds, base, which,
+                            index=_less_index(tree, changed, d) if less else None)
     if now is None:
         return adds
     return sorted({p for (p, a), v in now.items() if v != was.get((p, a)) and (
@@ -1142,10 +1172,11 @@ def _base_attrs(tree, base, attrs):
 def tracked_routes(tree, base):
     """n176's rest: the tracked paths (`ls-files`, which refreshes nothing and runs no filter)
     that an attributes file in the worktree newly routes to a configured filter's command, read
-    before the listing, whose `git status` would run that command on a stat-dirty one."""
+    before the listing, whose `git status` would run that command on a stat-dirty one; read
+    with the worktree's own index, as that `git status` reads it."""
     rc, out, _e = git(tree, "ls-files", "-z")
     tracked = [os.fsdecode(p) for p in out.split(b"\0") if p] if rc == 0 else []
-    return _routing(tree, tracked, base, which=("filter",)) if tracked else []
+    return _routing(tree, tracked, base, which=("filter",), less=False) if tracked else []
 
 
 def settle(w, *, state, label, run, key=None, home=None, commit_step=None, kind="implement",
