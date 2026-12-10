@@ -296,8 +296,8 @@ def check_starts(job, roots, ck, *, refusals=None, start=None, keep=False):
     shards' commands are not started: the plan passes, as where nothing is proved. N294: with
     `keep` (`check_plan`'s call alone, tw28 review 1 note 1) a start that passed is kept in
     `_STARTED` for the next call in this process with the same start, command, base and caps (the
-    CLI's run after its plan), which takes it in place of a second start; a refused start is
-    never kept."""
+    CLI's run after its plan), which takes it in place of a second start; a refused start, or one
+    that returned None (note 2), is never kept."""
     from apilane import check as _check
     if start is None:
         start = _check.start
@@ -325,7 +325,7 @@ def check_starts(job, roots, ck, *, refusals=None, start=None, keep=False):
             if isinstance(rec, dict) and not rec.get("cut") and rec.get("exit") in (126, 127):
                 _refuse(refusals, FanoutError("check.start", command=_check.shown_bytes(argv),
                                               exit=rec["exit"]))
-            elif keep:
+            elif keep and rec is not None:
                 _STARTED[key] = True
 
 
