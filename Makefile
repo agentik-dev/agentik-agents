@@ -145,7 +145,8 @@ TESTS_B := tests/test-plug.py tests/test-hygiene.py tests/test-descriptions.py t
   tests/test_tw35_fanout_cli.py \
   tests/test_tw38_attr_sources.py \
   tests/test_tw36_test_rows.py \
-  tests/test_tw37_kill_resume.py
+  tests/test_tw37_kill_resume.py \
+  tests/test_tw41_attr_routes.py
 # The 3.9 floor's pass runs as the same two halves (test-route.py with the first).
 FLOOR_TESTS := tests/test-route.py tests/test-plug.py tests/test_al1_run.py tests/test_al2_wall.py \
   tests/test_al2b_argv.py tests/test_al2b_linux.py tests/test_al9a_wall.py tests/test_al9a_linux.py \
@@ -174,7 +175,8 @@ FLOOR_TESTS := tests/test-route.py tests/test-plug.py tests/test_al1_run.py test
   tests/test_tw35_fanout_cli.py \
   tests/test_tw38_attr_sources.py \
   tests/test_tw36_test_rows.py \
-  tests/test_tw37_kill_resume.py
+  tests/test_tw37_kill_resume.py \
+  tests/test_tw41_attr_routes.py
 FLOOR_A := $(filter tests/test-route.py $(TESTS_A),$(FLOOR_TESTS))
 FLOOR_B := $(filter-out $(FLOOR_A),$(FLOOR_TESTS))
 
