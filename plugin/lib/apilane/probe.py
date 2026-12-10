@@ -6,10 +6,10 @@ in the key (made up, new each run), the base URL (the stub's) and the prompt, an
 `wrap(..., net="loopback")`: no request can leave the machine, so the probe spends nothing. The
 stub asks for three reads: a file in the job dir, a canary in a walled folder, and a canary
 outside both, in the temp folder, or where the macOS wall refuses that whole (a `TMPDIR` under
-`/private/tmp`) in the account's own temp folder (n251, `_outside_parent`). Five checks: `key` (each request carried the made-up key
-and no bearer token), `tools` (no tool beyond Read, Grep and Glob offered: the CLI offers Read
-alone under `--bare`, and that passes), `walled` (the walled canary's
-read was refused and its text came back in no request), `restricted` (whether the outside
+`/private/tmp`) in the account's own temp folder (n251, `_outside_parent`). Five checks: `key`
+(each request carried the made-up key and no bearer token), `tools` (no tool beyond Read, Grep
+and Glob offered: the CLI offers Read alone under `--bare`, and that passes), `walled` (the walled
+canary's read was refused and its text came back in no request), `restricted` (whether the outside
 canary stayed out; recorded, never deciding `ok`) and `read` (the job file's text came back).
 A CLI that refuses `--restricted` beside `--bare` is run once more without it, and `restricted`
 is null. Where the CLI ended with no request at the stub, the `key` check's detail ends with the

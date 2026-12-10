@@ -773,13 +773,17 @@ def end_groups(roots, fid, alive, *, killpg=os.killpg, sleep=time.sleep, clock=t
     return len(found)
 
 
-def _began(started, pid, at):
-    """n210: `pid` lives and `ps` dates its start (whole seconds, UTC) to `at`'s second or the
-    next: the check's process starts after `at` is read and within a second of it, so a start
-    in [floor(at), floor(at) + 2) is taken and none before `at`'s second (review 1 F2)."""
+def _began(started, pid, at, by=None):
+    """n210: `ps` dates `pid`'s start (whole seconds, UTC) from `at`'s second to `by`'s, the clock
+    read before the check's start and after it (n369), or to `at`'s next second where the record
+    has no `by`: none before `at`'s second (review 1 F2). None where `pid` is not alive."""
+    text = started(pid)
+    if text is None:
+        return None
     try:
-        when = calendar.timegm(time.strptime(started(pid), "%a %b %d %H:%M:%S %Y"))
-        return 0 <= when - math.floor(float(at)) <= 1
+        when = calendar.timegm(time.strptime(text, "%a %b %d %H:%M:%S %Y"))
+        last = math.floor(float(at)) + 1 if by is None else math.floor(float(by))
+        return math.floor(float(at)) <= when <= max(last, math.floor(float(at)) + 1)
     except (TypeError, ValueError, OverflowError):
         return False
 
@@ -787,10 +791,14 @@ def _began(started, pid, at):
 def left_checks(roots, fid, alive, *, end=True, started=None, killpg=os.killpg,
                 getpgid=os.getpgid, sleep=time.sleep, clock=time.monotonic):
     """n210: each check command's group a killed lane of job `fid` left, from the record
-    `check._one` keeps in a helper's folder while the command runs: [{run, pid, state}], `state`
-    `ended` (alive with its start time and a group of its own: SIGTERM, then SIGKILL after
-    `KILL_SEC`), `running` (the same where `end` is False) or `gone` (its start time no longer
-    matches: named, never signalled). [] while the job's lane lives."""
+    `check._one` keeps beside a helper's folder while the command runs (n361: never one in the
+    folder, which the helper writes): [{run, pid, state}], `state` `ended` (alive with its start
+    time and a group of its own: SIGTERM, then SIGKILL after `KILL_SEC`), `running` (the same
+    where `end` is False), `gone` (alive with another start time: named, never signalled) or
+    `leaderless` (n363: its leader exited, its members run: named, never signalled); a group
+    with nothing left is not named. With `end` each record but a group's still running is
+    removed (n362). [] while the job's lane lives."""
+    from apilane import check as _check
     if started is None:
         from apilane.proc import started
     run = read(roots, fid, own=True)
@@ -802,42 +810,58 @@ def left_checks(roots, fid, alive, *, end=True, started=None, killpg=os.killpg,
                        if re.match(re.escape(fid) + r"-([0-9]{2,}|trial)\Z", n))
     except OSError:
         names = []
-    out, live = [], []
+    out, live, done = [], [], []
     for name in names:
-        rec = _read_own(os.path.join(base, name, "check-group.json")) or {}
+        path = _check.group_at(os.path.join(base, name))
+        rec = _read_own(path) or {}
         pid, at = rec.get("pid"), rec.get("at")
         if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
             continue
         try:
-            mine = _began(started, pid, at) and getpgid(pid) == pid
+            mine = _began(started, pid, at, rec.get("by"))
+            mine = mine and getpgid(pid) == pid
         except OSError:
             mine = False
+        if mine is None:    # no leader: its members, where any, run on unsignalled
+            if not _held(killpg, pid):
+                done.append(path)
+                continue
+            out.append({"run": name, "pid": pid, "state": "leaderless"})
+            continue
         out.append({"run": name, "pid": pid, "state": "gone"})
         if mine:
             out[-1]["state"] = "ended" if end else "running"
             live += [pid] if end else []
+        done.append(path)
     for pid in live:
         try:
             killpg(pid, signal.SIGTERM)
         except OSError:
             pass
     deadline = clock() + KILL_SEC
-
-    def held(pg):   # the group lives on past its leader; its pid is not reused while it does
-        try:
-            killpg(pg, 0)
-        except OSError:     # EPERM on macOS for a group of zombies alone
-            return False
-        return True
-    while clock() < deadline and any(held(pid) for pid in live):
+    while clock() < deadline and any(_held(killpg, pid) for pid in live):
         sleep(0.05)
     for pid in live:
-        if held(pid):
+        if _held(killpg, pid):
             try:
                 killpg(pid, signal.SIGKILL)
             except OSError:
                 pass
+    for path in done if end else ():
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
     return out
+
+
+def _held(killpg, pg):
+    """The group lives on past its leader; its pid is not reused while it does."""
+    try:
+        killpg(pg, 0)
+    except OSError:     # EPERM on macOS for a group of zombies alone
+        return False
+    return True
 
 
 def stop(roots, word, *, session, alive=None, kill=os.kill, killpg=os.killpg, wait_sec=None,
@@ -855,7 +879,7 @@ def stop(roots, word, *, session, alive=None, kill=os.kill, killpg=os.killpg, wa
     if not start and state(run, alive) == "never":
         return {"kind": "never", "run": run, "row": row(roots, run, alive), "sent": None}
     if not start:
-        raise RunError("run.starting", id=fid)
+        raise RunError("run.starting", id=fid, exit=124)    # n355: `--detach`'s field set
     pid, at = start.get("pid"), start.get("pid_started")
     if isinstance(pid, int) and alive(pid, at):
         for sig in (signal.SIGTERM, signal.SIGCONT):

@@ -59,8 +59,10 @@ faster than a scan can outlive the sweep; the later scans meet it often, not alw
 10 runs at a load near 120, the base 1 of 4).
 
 The output: stdout and stderr merged and read to their end, whatever the size. The first
-megabyte is kept for the log `<run>/log/round-<k>-<n>.log`, the last 16 KB or 200 lines, the
-smaller, for the record's `tail`, cut on a byte bound and decoded as UTF-8 with replacement.
+megabyte is kept for the log `<run>/log/round-<k>-<n>.log` (n357: a tool call's command then has
+it renamed `round-<k>-call-<n>.log`, n its place in the call, by `verify._log_as`; where that
+rename fails it keeps the runner's name), the last 16 KB or 200 lines, the smaller, for the
+record's `tail`, cut on a byte bound and decoded as UTF-8 with replacement.
 The lane's key scan (`classify.holds_secret`, with the key where the caller gives it) reads the
 whole stream as it is read, decoded with replacement, behind a carry across reads one character
 shorter than the longest pattern, so a key across the log's cut, in the middle of a long output or
@@ -715,15 +717,37 @@ def _new_file(path):
                      0o600))
 
 
-def _mark(path, pg, wall_sec, at):
-    """n210: the command's group (its pid and start time, `at`, the clock read at its start) at
-    `path`, where a start after the lane's kill reads it (`runs.left_checks`); True where it was
-    written. No process is started for it."""
+def group_at(run_dir):
+    """n361: where the record of `run_dir`'s running check is kept: beside the run's folder, in
+    the folder that holds it, which a helper's turn never writes (it writes its run folder)."""
+    return os.path.join(os.path.dirname(run_dir), ".%s.%s" % (os.path.basename(run_dir), GROUP))
+
+
+def _mark(path, pg, wall_sec, at, by):
+    """n210: the command's group (its pid; `at` and `by`, the clock read before its start and
+    after it, n369) at `path`, where a start after the lane's kill reads it
+    (`runs.left_checks`); the bytes written, else None. No process is started for it."""
+    data = json.dumps({"pid": pg, "at": round(at, 3), "by": round(by, 3),
+                       "wall_sec": wall_sec}).encode()
     try:
-        _write_log(path, json.dumps({"pid": pg, "at": round(at, 3), "wall_sec": wall_sec}).encode())
+        _write_log(path, data)
     except OSError:
-        return False
-    return True
+        return None
+    return data
+
+
+def _unmark(path, data):
+    """n365: remove the record at `path` only where it is still the one this check wrote."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            same = os.read(fd, len(data) + 1) == data
+        finally:
+            os.close(fd)
+        if same:
+            os.unlink(path)
+    except OSError:
+        pass
 
 
 def _one(argv, *, cmd, worktree, log_path, wall_sec, memory_mb, key, stop, grace, sample_sec,
@@ -741,17 +765,18 @@ def _one(argv, *, cmd, worktree, log_path, wall_sec, memory_mb, key, stop, grace
                              why="the worktree cannot be entered: %s" % (e.strerror or e))
         raise CheckError("check.command", command=_shown(argv)[:200],
                          why="it could not be started: %s" % (getattr(e, "strerror", None) or e))
-    pg = proc.pid
-    marked = group is not None and _mark(group, pg, wall_sec, at)
+    pg, marked = proc.pid, None
     sink, quit_, done, over = _Sink(key), threading.Event(), threading.Event(), threading.Event()
     reader = threading.Thread(target=_drain, args=(proc.stdout.fileno(), sink, quit_), daemon=True)
     sampler = threading.Thread(target=_sample, args=(proc, pg, int(memory_mb) * 1024, over, done,
                                                      sample_sec), daemon=True)
-    reader.start()
-    sampler.start()
     cut = None
     deadline = t0 + float(wall_sec)
     try:
+        if group is not None:   # n364: inside the `try`, so every end below removes it
+            marked = _mark(group, pg, wall_sec, at, time.time())
+        reader.start()
+        sampler.start()
         while True:
             try:
                 proc.wait(timeout=0.05)
@@ -770,15 +795,14 @@ def _one(argv, *, cmd, worktree, log_path, wall_sec, memory_mb, key, stop, grace
         # every end, the command's own exit included, ends what is left of its group
         end_group(pg, proc, grace)
         if marked:
-            try:
-                os.unlink(group)
-            except OSError:
-                pass
+            _unmark(group, marked)
         done.set()
-        reader.join(grace)
+        if reader.ident is not None:    # n364: a thread that never started is not joined
+            reader.join(grace)
         quit_.set()
-        reader.join()
-        sampler.join()
+        for t in (reader, sampler):
+            if t.ident is not None:
+                t.join()
         proc.stdout.close()
     # mc2: a process that left the group, found by its sandbox's tag
     swept = sweep(tag) if tag else None
@@ -958,7 +982,7 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
                     rec = _one(argv, cmd=cmd, worktree=worktree, log_path=log,
                                wall_sec=wall_sec, memory_mb=memory_mb, key=key, stop=stop,
                                grace=grace, sample_sec=sample_sec, popen_env=popen_env, tag=tag,
-                               group=os.path.join(run_dir, GROUP))
+                               group=group_at(run_dir))
                 finally:
                     if tag:
                         try:
@@ -1036,13 +1060,16 @@ def start(argv, *, dirs, env=(), memory_mb, home=None, path=None, wrap=None, wal
     finds it; with no `tree` it is empty. The temporary folder, its log among it, is gone on
     return: the output is never shown. N297: where the command left the placeholders as they
     were made, they are kept for the next start of the same `tree` object, which takes them in
-    place of a second build (at the cap a build and its removal take over 2 s)."""
+    place of a second build (at the cap a build and its removal take over 2 s). N352: the folder
+    is `apilane-start-<pid>-*`, so a start ended by a signal it cannot catch leaves one the next
+    start removes (`_sweep_starts`)."""
     kept = _take(tree) if tree else None
     if kept:
         top, scan = kept
     else:
+        _sweep_starts()
         try:
-            top = os.path.realpath(tempfile.mkdtemp(prefix="apilane-start-"))
+            top = os.path.realpath(tempfile.mkdtemp(prefix="apilane-start-%d-" % os.getpid()))
         except OSError:
             return None
         scan = None
@@ -1066,6 +1093,32 @@ def start(argv, *, dirs, env=(), memory_mb, home=None, path=None, wrap=None, wal
             _keep(tree, top, scan)
         else:
             _remove(top)
+
+
+def _sweep_starts():
+    """N352: each `apilane-start-<pid>-*` folder of this account in the temp folder whose pid is
+    gone removed: a start ended by SIGKILL or a default SIGTERM ran no `finally`. A folder of a
+    live pid, of another account, or of another name stays; nothing is raised."""
+    tmp = tempfile.gettempdir()
+    try:
+        names = os.listdir(tmp)
+    except OSError:
+        return
+    for name in names:
+        pid, dash, _rest = name[len("apilane-start-"):].partition("-")
+        if not (name.startswith("apilane-start-") and dash and pid.isdigit()):
+            continue
+        path = os.path.join(tmp, name)
+        try:
+            st = os.lstat(path)
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+                continue
+            os.kill(int(pid), 0)
+            continue        # its owner is alive (or the pid is taken again): it stays
+        except ProcessLookupError:
+            _remove(path)
+        except (OSError, OverflowError, ValueError):
+            continue
 
 
 # n297: `[tree, top, scan]` of the placeholders the last start left, for the next start of `tree`

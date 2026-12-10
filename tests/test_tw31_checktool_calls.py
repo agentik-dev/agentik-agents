@@ -13,7 +13,6 @@ system twin, every folder a throwaway. Stdlib, 3.9.
 """
 import json
 import os
-import select
 import shutil
 import sys
 import tempfile
@@ -41,8 +40,8 @@ class _Server(unittest.TestCase):
                                               cap_sec=5))
 
     def quiet(self, sec=0.5):
-        r, _w, _x = select.select([self.srv.proc.stdout], [], [], sec)
-        return not r
+        """n359: the server's own, so a line `hear` already holds is not quiet."""
+        return self.srv.quiet(sec)
 
 
 # -- n313 --------------------------------------------------------------------------------------

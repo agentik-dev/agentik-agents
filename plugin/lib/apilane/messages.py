@@ -20,7 +20,7 @@ def money(v):
 def cents(v):
     try:
         return "$%.2f" % float(v)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # n358: an int too large for a float
         return "$?"
 
 
@@ -371,7 +371,9 @@ def _texts(fields):
 
 
 # The words for a check's group a killed lane left, by its state (`runs.left_checks`).
-LEFT = {"running": " running: a resume that is not a dry run ends it", "ended": ": ended"}
+LEFT = {"running": " running: a resume that is not a dry run ends it", "ended": ": ended",
+        "leaderless": " running without its leader: not signalled",     # n363
+        "unended": " running: not ended, the resume's end of it failed"}    # n367
 
 # A field a sentence names only where a refusal gives it: missing, it reads as nothing (al20 R3).
 OPTIONAL = ("writers",)
