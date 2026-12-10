@@ -5,6 +5,7 @@ with no gap, each line one `write` of the whole line under the job's lock. No ev
 prompt, a check's tail or a result's text: those keys are dropped at any depth. A job whose
 folder the verb did not make (a caller of `fanout.run` alone) writes no file.
 """
+import hashlib
 import json
 import os
 import threading
@@ -108,21 +109,24 @@ def read(path, offset=0):
 
 
 def follow(path, offset=0, ident=None):
-    """([event objects], next offset, (device, inode)): as `read`, the identity and the bytes
-    from one open of the file; a file that is not `ident`, or is shorter than `offset`, is read
-    from its start (n188, review 1 F1), so no event is given twice or lost."""
+    """([event objects], next offset, (device, inode, digest)): as `read`, the identity and the
+    bytes from one open of the file; a file that is not `ident`, or whose bytes before `offset`
+    are not the ones read (cut in place, n247), is read from its start (n188, review 1 F1), so
+    no event is given twice or lost."""
     try:
         with open(path, "rb") as fh:
             st = os.fstat(fh.fileno())
-            now = (st.st_dev, st.st_ino)
-            if ident is not None and (now != ident or st.st_size < offset):
-                offset = 0
-            fh.seek(offset)
             data = fh.read()
     except OSError:
         return [], offset, ident
-    got, offset = _lines(data, offset)
-    return got, offset, now
+    if ident is not None and ident != (st.st_dev, st.st_ino, _digest(data[:offset])):
+        offset = 0
+    got, offset = _lines(data[offset:], offset)
+    return got, offset, (st.st_dev, st.st_ino, _digest(data[:offset]))
+
+
+def _digest(data):
+    return hashlib.sha256(data).hexdigest()
 
 
 def _lines(data, offset):
