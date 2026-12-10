@@ -564,9 +564,10 @@ def _read_turn(child, prompt, secret, timeout_sec, fd, *, tree=None, tick=None,
                     except Exception:   # noqa: BLE001 -- a view's fault never ends a turn
                         pass
             now = time.monotonic()
-            if now - last_tick >= WAKE_SEC and tick is None:
+            due = now - last_tick >= WAKE_SEC
+            if due and tick is None:
                 last_tick = now
-            elif now - last_tick >= WAKE_SEC:
+            elif due:
                 try:
                     extra = tick()
                 except Exception:   # noqa: BLE001
@@ -580,7 +581,7 @@ def _read_turn(child, prompt, secret, timeout_sec, fd, *, tree=None, tick=None,
             if stop is not None and stop.is_set():
                 _end_group(child)
                 ended = True
-            elif time.monotonic() > deadline:
+            elif due and time.monotonic() > deadline:   # n204: just after a tick, a call's in
                 box["timed_out"] = True
                 _end_group(child)
                 ended = True
