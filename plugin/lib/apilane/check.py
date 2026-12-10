@@ -1062,7 +1062,7 @@ def start(argv, *, dirs, env=(), memory_mb, home=None, path=None, wrap=None, wal
     were made, they are kept for the next start of the same `tree` object, which takes them in
     place of a second build (at the cap a build and its removal take over 2 s). N352: the folder
     is `apilane-start-<pid>-*`, so a start ended by a signal it cannot catch leaves one the next
-    start removes (`_sweep_starts`)."""
+    start removes (`_sweep_starts`) once the command group it recorded has ended (n387)."""
     kept = _take(tree) if tree else None
     if kept:
         top, scan = kept
@@ -1098,7 +1098,9 @@ def start(argv, *, dirs, env=(), memory_mb, home=None, path=None, wrap=None, wal
 def _sweep_starts():
     """N352: each `apilane-start-<pid>-*` folder of this account in the temp folder whose pid is
     gone removed: a start ended by SIGKILL or a default SIGTERM ran no `finally`. A folder of a
-    live pid, of another account, or of another name stays; nothing is raised."""
+    live pid, of another account, or of another name stays, and so does one whose recorded group
+    still runs (n387, `_group_runs`); nothing is raised, and a folder not removed is not written
+    of, since this start does not own it (n386)."""
     tmp = tempfile.gettempdir()
     try:
         names = os.listdir(tmp)
@@ -1116,9 +1118,30 @@ def _sweep_starts():
             os.kill(int(pid), 0)
             continue        # its owner is alive (or the pid is taken again): it stays
         except ProcessLookupError:
-            _remove(path)
+            if not _group_runs(path):
+                _remove(path, say=False)
         except (OSError, OverflowError, ValueError):
             continue
+
+
+def _group_runs(top):
+    """N387: whether the command group a start recorded in `top` (`group_at`) still has a
+    process, an orphan that may run in the folder; a record not read is no group."""
+    try:
+        fd = os.open(group_at(os.path.join(top, "run")),
+                     os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            pg = json.loads(os.read(fd, 4096))["pid"]
+        finally:
+            os.close(fd)
+        if type(pg) is not int or pg <= 1:
+            return False
+        os.killpg(pg, 0)
+    except PermissionError:
+        return True
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
+        return False
+    return True
 
 
 # n297: `[tree, top, scan]` of the placeholders the last start left, for the next start of `tree`
@@ -1174,10 +1197,10 @@ def _drop_kept():
 atexit.register(_drop_kept)
 
 
-def _remove(top):
+def _remove(top, say=True):
     """n295: `top` removed; where that fails, each folder left under it is made readable and
     writable again, since a check may have run `chmod 000` on one, and removed once more; a
-    failure then is written to stderr, never raised."""
+    failure then is written to stderr where `say`, never raised."""
     try:
         shutil.rmtree(top)
         return
@@ -1195,5 +1218,6 @@ def _remove(top):
     try:
         shutil.rmtree(top)
     except OSError as e:
-        sys.stderr.write("apilane: the start's temporary folder %s was not removed: %s\n"
-                         % (top, e))
+        if say:
+            sys.stderr.write("apilane: the start's temporary folder %s was not removed: %s\n"
+                             % (top, e))
