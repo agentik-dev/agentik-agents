@@ -814,6 +814,21 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
             e.fields.update(number=n, ran=0)
             e.records = []
             raise
+
+    def tell(n, argv):
+        if started is not None:
+            try:
+                started(n, list(argv))
+            except Exception:   # noqa: BLE001 -- a view's fault never stops a check
+                pass
+
+    def stopped(argv):      # n256: the record of a command a stop kept from its start
+        return {"argv": argv, "exit": None, "seconds": 0.0, "cut": "stopped", "tail": None,
+                "log": None, "swept": None}
+
+    if stop is not None and stop.is_set():  # n316: a stop set before the call makes no folder
+        tell(1, plan[0][0])
+        return [stopped(plan[0][0])]
     extra = pairs(env)
     given = worktree
     # each folder is read by `lstat` as given before its real path is taken (review 1's B1)
@@ -900,49 +915,46 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
             # writer's profile writes the run folder) leaves no sweep and `swept` null
             tags = [None] * len(tags)
     out = []
-    for n, (argv, folder) in enumerate(plan, 1):
-        try:
-            _folders_hold(given, worktree, check_dir, log_dir, n)
-            # a later command's wall is built again, from the folders as the earlier left them
-            cmd = cmds[n - 1] if n == 1 else build(argv, folder, n)
-            if started is not None:
-                try:
-                    started(n, list(argv))
-                except Exception:   # noqa: BLE001 -- a view's fault never stops a check
-                    pass
-            if stop is not None and stop.is_set():  # n256: a stop before the start starts none
-                out.append({"argv": argv, "exit": None, "seconds": 0.0, "cut": "stopped",
-                            "tail": None, "log": None, "swept": None})
-                break
-            tag = tags[n - 1]
-            if tag:
-                try:
-                    _new_file(tag)
-                except OSError:
-                    tag = None      # the profile still holds its rules; no sweep, `swept` null
+    try:    # n259, n315: any raise in the loop, a signal between two commands too, carries the
+        for n, (argv, folder) in enumerate(plan, 1):    # records of the commands that ran
             try:
-                rec = _one(argv, cmd=cmd, worktree=worktree,
-                           log_path=os.path.join(log_dir, "round-%d-%d.log" % (int(round_no), n)),
-                           wall_sec=wall_sec, memory_mb=memory_mb, key=key, stop=stop,
-                           grace=grace, sample_sec=sample_sec, popen_env=popen_env, tag=tag)
-            finally:
+                held = stop is not None and stop.is_set()   # n317: it wins over a later refusal
+                if not held:
+                    _folders_hold(given, worktree, check_dir, log_dir, n)
+                    # a later command's wall is built again, from the folders as the earlier left
+                    cmd = cmds[n - 1] if n == 1 else build(argv, folder, n)
+                tell(n, argv)
+                if held or (stop is not None and stop.is_set()):  # n256: a stop before the start
+                    out.append(stopped(argv))                   # starts none
+                    break
+                tag = tags[n - 1]
                 if tag:
                     try:
-                        os.unlink(tag)
+                        _new_file(tag)
                     except OSError:
-                        pass
-        except CheckError as e:
-            # al21b N1, N4: the refusal names the command by number and by its argv, says how
-            # many ran, and carries the records of those that did
-            e.fields.update(number=n, command=_shown(argv)[:200], ran=n - 1)
-            e.records = list(out)
-            raise
-        except BaseException as e:  # n259: any other raise carries the records of those that ran
-            e.records = list(out)
-            raise
-        out.append(rec)
-        if rec["cut"] or rec["exit"] != 0:
-            break
+                        tag = None      # the profile still holds its rules; no sweep, `swept` null
+                log = os.path.join(log_dir, "round-%d-%d.log" % (int(round_no), n))
+                try:
+                    rec = _one(argv, cmd=cmd, worktree=worktree, log_path=log,
+                               wall_sec=wall_sec, memory_mb=memory_mb, key=key, stop=stop,
+                               grace=grace, sample_sec=sample_sec, popen_env=popen_env, tag=tag)
+                finally:
+                    if tag:
+                        try:
+                            os.unlink(tag)
+                        except OSError:
+                            pass
+            except CheckError as e:
+                # al21b N1, N4: the refusal names the command by number and by its argv, says how
+                # many ran, and carries the records of those that did
+                e.fields.update(number=n, command=_shown(argv)[:200], ran=n - 1)
+                raise
+            out.append(rec)
+            if rec["cut"] or rec["exit"] != 0:
+                break
+    except BaseException as e:
+        e.records = list(out)
+        raise
     return out
 
 
