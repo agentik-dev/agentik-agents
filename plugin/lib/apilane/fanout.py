@@ -665,7 +665,9 @@ class _Run(object):
             if not isinstance(rec, dict) or rec.get("state") != "running":
                 return
             rec.update(state="failed", reason=_why(error), ended=ledger.stamp(ledger.utcnow()))
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            if os.path.lexists(tmp):    # n249: a link there is never written through
+                os.unlink(tmp)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             try:
                 os.write(fd, (json.dumps(rec, sort_keys=True) + "\n").encode())
             finally:
