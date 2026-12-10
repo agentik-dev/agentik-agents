@@ -644,6 +644,18 @@ def skill_lines(text):
     return got
 
 
+def stray_lines(text):
+    """n222: each line outside a fence that starts `agentik agents fanout`, in backticks or
+    not: a command line moved out of its fence, which `skill_lines` would drop in silence."""
+    got, fenced = [], False
+    for line in text.splitlines():
+        if line.strip().startswith("```"):
+            fenced = not fenced
+        elif not fenced and line.strip().strip("`").startswith("agentik agents fanout"):
+            got.append(line.strip())
+    return got
+
+
 class SkillTest(unittest.TestCase):
     """Each command line of the skill against the verbs' own parsers; nothing starts or spends."""
 
@@ -691,6 +703,18 @@ class SkillTest(unittest.TestCase):
                         "agentik agents fanout resume ID --dryrun --json",
                         "agentik agents fanout example TYPE --jsn"):
                 self.assertFalse(self.parse(bad, tmp), bad)
+
+    def test_no_command_line_stands_outside_a_fence(self):
+        """n222: a command line moved out of its fence is red, not dropped."""
+        with open(SKILL) as fh:
+            self.assertEqual(stray_lines(fh.read()), [])
+        moved = ("```\nagentik agents fanout plan JOB --json\n```\n"
+                 "agentik agents fanout resume ID --yes --json\n"
+                 "  `agentik agents fanout status --json`\n"
+                 "the job names it (`agentik agents fanout --help`)\n")
+        self.assertEqual(skill_lines(moved), ["agentik agents fanout plan JOB --json"])
+        self.assertEqual(stray_lines(moved), ["agentik agents fanout resume ID --yes --json",
+                                              "`agentik agents fanout status --json`"])
 
     def test_allowed_tools_name_only_the_verbs_that_start_nothing(self):
         """Build 4 (the gate's red): doclint asks every skill for `allowed-tools`; each Bash

@@ -177,9 +177,9 @@ class LeakTest(Stream):
 
 class PipeTest(Stream):
     def test_a_full_stderr_pipe_does_not_stall_the_turn(self):
-        r = self.turn(["stderr 1000000", tool("Read", "a.py", "m1"), result()], timeout=20)
-        self.assertEqual(r.state, "ok")
-        self.assertEqual(os.path.getsize(os.path.join(self.run_dir, "stderr.txt")), 1000000)
+        r = self.turn(["stderr 5000000", tool("Read", "a.py", "m1"), result()], timeout=20)
+        self.assertEqual(r.state, "ok")     # n195: 5 MB, as N16 names
+        self.assertEqual(os.path.getsize(os.path.join(self.run_dir, "stderr.txt")), 5000000)
         self.assertFalse([n for n in os.listdir(self.run_dir) if n.endswith(".part")])
 
     def test_a_slow_tick_loses_no_line_and_fills_no_pipe(self):
@@ -213,10 +213,12 @@ class PipeTest(Stream):
 
     def test_a_stop_set_while_the_turn_runs_ends_its_group(self):
         stop = threading.Event()
-        threading.Timer(0.5, stop.set).start()
+        set_at = []
+        threading.Timer(0.5, lambda: (set_at.append(time.monotonic()), stop.set())).start()
         r = self.turn(["sleep 20", result()], stop=stop)
+        ended = time.monotonic()
         self.assertNotEqual(r.state, "ok")
-        self.assertLess(self.took, 12)
+        self.assertLess(ended - set_at[0], 1.0)     # n195: the brief's "within a second"
 
 
 # -- review 1 (build 3): a stand-in CLI whose modes are the reviewer's probes ----------------
