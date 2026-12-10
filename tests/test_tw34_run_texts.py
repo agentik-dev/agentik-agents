@@ -24,7 +24,9 @@ import test_al3_fanout as al3  # noqa: E402
 import test_tw17_stop_window as tw17  # noqa: E402
 import test_tw6_trial as tw6  # noqa: E402
 from apilane import fanout as F  # noqa: E402
+from apilane import messages as M  # noqa: E402
 from apilane import progress as PROG  # noqa: E402
+from apilane import run as RUN  # noqa: E402
 from apilane import runs as RUNS  # noqa: E402
 
 
@@ -141,6 +143,49 @@ class BoundEndTest(tw17._Caught, al3.Base):
         self.assertEqual(kinds.count("settle"), 1)
         self.assertEqual(h.shard_kw, [])
         self.assertEqual(self.stray, [])
+
+
+# -- n321: a lone surrogate is escaped -----------------------------------------------------------
+class SurrogateTest(unittest.TestCase):
+    def test_a_lone_surrogate_prints_escaped(self):
+        out = RUN.shown("ab\ud800cd")
+        self.assertEqual(out, "ab\\ud800cd")
+        out.encode("utf-8")
+
+    def test_ordinary_text_as_before(self):
+        self.assertEqual(RUN.shown("a‍b \U0001F600"), "a‍b \U0001F600")
+
+
+# -- n322: a later key that fits is shown ------------------------------------------------------
+class KeysTextTest(unittest.TestCase):
+    def test_a_later_key_that_fits_is_shown(self):
+        self.assertEqual(M.keys_text(["x" * 200, "y"]), "y, and 1 more")
+
+    def test_none_fits_reads_the_count(self):
+        self.assertEqual(M.keys_text(["x" * 200, "z" * 200]), "2 keys")
+
+    def test_keys_that_fit_read_as_before(self):
+        self.assertEqual(M.keys_text(["a", "b"]), "a, b")
+        self.assertEqual(M.keys_text(["a" * 110, "b"]), "a" * 110 + ", b")   # whole, no count
+        keys = ["k%02d-%s" % (n, "v" * 10) for n in range(12)]
+        text = M.keys_text(keys)
+        self.assertTrue(text.startswith("k00-"), text)
+        self.assertLessEqual(len(text.encode("utf-8")), M.KEYS_MAX)
+        self.assertRegex(text, r", and \d+ more$")
+
+
+# -- n324: a NaN need reads as unknown ---------------------------------------------------------
+class NanNeedTest(unittest.TestCase):
+    def need(self, v):
+        return M._texts({"need_usd": v})["need_text"]
+
+    def test_a_nan_need_reads_unknown(self):
+        self.assertEqual(self.need(float("nan")), ", under the $? the helpers to resume need")
+
+    def test_others_as_before(self):
+        self.assertEqual(self.need(0.001), "")
+        self.assertEqual(self.need(0.0), "")
+        self.assertEqual(self.need(1.5), ", under the $1.50 the helpers to resume need")
 
 
 if __name__ == "__main__":
