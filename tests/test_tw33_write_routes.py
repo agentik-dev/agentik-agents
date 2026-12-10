@@ -7,7 +7,10 @@ n272, where `check-attr --source` fails (a git before 2.40, which the tests stan
 base's attributes are read from a temporary index of it, so only a route the base does not set
 is refused; n298, a changed `HEAD` whose base blob is over `SIZE_CAP` is refused unread;
 n323, a configuration key prints a bidirectional control or an invisible space escaped, as
-`run.shown` prints it, and its route is still matched.
+`run.shown` prints it, and its route is still matched. Review 1: a NUL byte ends an attributes
+line (B1), a quoted pattern may be followed directly by a setting (B2), a macro git reads as
+`merge=union` in a changed attributes file is refused (B3), and the capped read's timer never
+outlives an interrupt (notes 1 and 2).
 
 Run as `python3 tests/test_tw33_write_routes.py [Class]`. Every repo a throwaway in a temp
 folder, every key made up; no turn and no check runs. Stdlib, 3.9.

@@ -1092,9 +1092,9 @@ def ignored_gits(tree, ignored):
 def _routing(tree, changed, base, which=("filter", "merge")):
     """n176: the paths about to be added that an attributes file in the worktree (a helper's,
     ignored or not) routes to a filter or a merge driver the configuration at `tree` names (as
-    the trial reads it, N4), where the attributes at `base` do not route them so. A git before
-    2.40 (no `check-attr --source`) reads every such route as new. `which`, the attributes read;
-    the paths go to `check-attr` on its standard input, so no list is too long for a command."""
+    the trial reads it, N4), where the attributes at `base` do not route them so; a git before
+    2.40 (no `check-attr --source`) reads `base` from a temporary index (n272), and a route is
+    new only where `base` cannot be read at all. `which`, the attributes read (`_now_was`)."""
     adds = sorted(r for r in changed if os.path.lexists(os.path.join(tree, r)))
     from apilane import trial as _trial
     keys = _trial._config_routes(tree) if adds else []
