@@ -154,6 +154,16 @@ def _rounds(v, cp):
     return max(_int(cp.get("round")) - (1 if cp.get("phase") in ("turn", "screen") else 0), 0)
 
 
+def left(roots, fid, alive, notes, labels):
+    """n210: each check group the killed lane of `fid` left, named in the note of its helper
+    (`labels` by run), else in the first note; none is signalled here."""
+    for g in _runs.left_checks(roots, fid, alive, end=False):
+        at = next((i for i, n in enumerate(notes) if n["label"] == labels.get(g["run"])), 0)
+        notes[at]["note"] += "; %s's check left process group %d %s" % (g["run"], g["pid"], (
+            "running: the resumed lane ends it" if g["state"] == "running"
+            else "with its start time changed: not signalled"))
+
+
 def failed_check(roots, evs, run_id, v):
     """The helper's last failing check (review 1 B5): its end record's last command where it
     ended, else the last `check.end` event of its own (a kill between rounds), where that exited
@@ -362,6 +372,8 @@ def plan(roots, fid, *, alive, budget_usd=None, only=None, prompt=None):
         gone, shard, note = earlier(roots, res, only, repo, base, prompt)
         shards.append(shard)
         notes.append(note)
+    if notes:
+        left(roots, old.id, alive, notes, dict(zip(run_ids, (s.label for s in old.shards))))
     if not shards:
         raise ResumeError("resume.done", id=old.id, kept=", ".join(k["label"] for k in keep))
     start = run.get("start") or {}

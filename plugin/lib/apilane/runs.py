@@ -12,6 +12,7 @@ raises a RunError with a `code` (`run.unknown`, `run.none`, `run.two`, `run.path
 `run.record`, `job.long`, `id.used`, `id.taken`, `run.unseen`, and `diff`'s four, `diff.none`,
 `diff.read`, `diff.commit`, `diff.git`), whose sentence is `messages.py`'s.
 """
+import calendar
 import contextlib
 import fcntl
 import io
@@ -770,6 +771,71 @@ def end_groups(roots, fid, alive, *, killpg=os.killpg, sleep=time.sleep, clock=t
             except OSError:
                 pass
     return len(found)
+
+
+def _began(started, pid, at):
+    """n210: `pid` lives and `ps` dates its start (to the second, UTC) within a second of `at`."""
+    try:
+        when = calendar.timegm(time.strptime(started(pid), "%a %b %d %H:%M:%S %Y"))
+        return abs(when - float(at)) <= 1.5
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def left_checks(roots, fid, alive, *, end=True, started=None, killpg=os.killpg,
+                getpgid=os.getpgid, sleep=time.sleep, clock=time.monotonic):
+    """n210: each check command's group a killed lane of job `fid` left, from the record
+    `check._one` keeps in a helper's folder while the command runs: [{run, pid, state}], `state`
+    `ended` (alive with its start time and a group of its own: SIGTERM, then SIGKILL after
+    `KILL_SEC`), `running` (the same where `end` is False) or `gone` (its start time no longer
+    matches: named, never signalled). [] while the job's lane lives."""
+    if started is None:
+        from apilane.proc import started
+    run = read(roots, fid, own=True)
+    if run is None or state(run, alive) in ("running", "starting"):
+        return []
+    base = os.path.join(roots.state, "runs")
+    try:
+        names = sorted(n for n in os.listdir(base)
+                       if re.match(re.escape(fid) + r"-([0-9]{2,}|trial)\Z", n))
+    except OSError:
+        names = []
+    out, live = [], []
+    for name in names:
+        rec = _read_own(os.path.join(base, name, "check-group.json")) or {}
+        pid, at = rec.get("pid"), rec.get("at")
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+            continue
+        try:
+            mine = _began(started, pid, at) and getpgid(pid) == pid
+        except OSError:
+            mine = False
+        out.append({"run": name, "pid": pid, "state": "gone"})
+        if mine:
+            out[-1]["state"] = "ended" if end else "running"
+            live += [pid] if end else []
+    for pid in live:
+        try:
+            killpg(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    deadline = clock() + KILL_SEC
+
+    def held(pg):   # the group lives on past its leader; its pid is not reused while it does
+        try:
+            killpg(pg, 0)
+        except OSError:     # EPERM on macOS for a group of zombies alone
+            return False
+        return True
+    while clock() < deadline and any(held(pid) for pid in live):
+        sleep(0.05)
+    for pid in live:
+        if held(pid):
+            try:
+                killpg(pid, signal.SIGKILL)
+            except OSError:
+                pass
+    return out
 
 
 def stop(roots, word, *, session, alive=None, kill=os.kill, killpg=os.killpg, wait_sec=None,
