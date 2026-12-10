@@ -998,7 +998,11 @@ class _Run(object):
                                  name="shard-" + slot.run)
             t.daemon = True
             slot.thread = t
-            t.start()
+            try:
+                t.start()
+            except BaseException:
+                slot.thread = None   # review 1 B1: halt's path for an unstarted slot books it
+                raise
         self.wait(lambda: not any(s.state == "running" for s in slots))
         if self.stop.is_set():
             self.stop_all()

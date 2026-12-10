@@ -84,6 +84,28 @@ class ReserveRaisesTest(tw17._Caught, al3.Base):
         self.assertIsNone(getattr(cm.exception, "signame", None))
 
 
+class ThreadStartRaisesTest(al3.Base):
+    """Review 1 B1: a shard thread whose start() raises still ends its slot (`shard.end`), and
+    the day holds nothing; it never ran, so it is settled at 0."""
+
+    def test_the_slot_ends_and_nothing_is_held(self):
+        import threading
+        real = threading.Thread.start
+
+        def start(t):
+            if t.name.startswith("shard-"):
+                raise RuntimeError("can't start new thread")
+            return real(t)
+
+        h = al3.Harness(self.roots)
+        with mock.patch.object(threading.Thread, "start", start):
+            with self.assertRaises(RuntimeError):
+                al3.run_fanout(al3.make_job(budget=1.0), self.roots, h)
+        names = [x[0] if isinstance(x, tuple) else x for x in h.events]
+        self.assertIn("shard.end", names)
+        self.assertEqual(L.day(self.roots)["held_usd"], 0.0)
+
+
 class StartWindowTest(tw17._Caught, al3.Base):
     """n290: SIGTERM at the `shard.start` line, after the last stop check, before `t.start()`."""
 
