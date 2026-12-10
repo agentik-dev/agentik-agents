@@ -500,10 +500,10 @@ class LinkResumeTest(al25.Resume):
             "budget_usd": 999.0}))
         got = al25.bounded(self, lambda: self.plan(alive=lambda pid, started: True),
                            lambda: None, sec=5)
-        if isinstance(got, Exception):
-            self.assertNotEqual(getattr(got, "fields", {}).get("running"), "c1", got)
-        else:
-            self.assertNotEqual(got[0].get("budget_usd"), 999.0)
+        # n268: the one outcome the code gives: a plan for c1-r2, the link's word not taken
+        self.assertNotIsInstance(got, Exception, got)
+        self.assertEqual(got[0]["id"], "c1-r2")
+        self.assertNotEqual(got[0].get("budget_usd"), 999.0)
 
     def test_a_checks_log_as_a_link_or_fifo_is_read_never_followed(self):
         new, _i = al25.KillTest.killed(self)
