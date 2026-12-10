@@ -283,7 +283,7 @@ def check_plan(job, lane, roots, refusals=None, start=None):
     return out
 
 
-_STARTED = {}     # n294: the starts that passed, each taken once by the next alike in-process
+_STARTED = {}     # n294, n335: the plan's starts that passed, each the job it was planned for
 
 
 def check_starts(job, roots, ck, *, refusals=None, start=None, keep=False):
@@ -297,10 +297,24 @@ def check_starts(job, roots, ck, *, refusals=None, start=None, keep=False):
     `keep` (`check_plan`'s call alone, tw28 review 1 note 1) a start that passed is kept in
     `_STARTED` for the next call in this process with the same start, command, base and caps (the
     CLI's run after its plan), which takes it in place of a second start; a refused start, or one
-    that returned None (note 2), is never kept."""
+    that returned None (note 2), is never kept. N335: a plan's call drops what an earlier one
+    kept, and a run's takes a pass only for an equal job and drops every other. N343: the start's
+    kept placeholder folder is removed on return, as no later call reuses it."""
     from apilane import check as _check
     if start is None:
         start = _check.start
+    if keep:
+        _STARTED.clear()
+    try:
+        _starts(job, roots, ck, refusals, start, keep)
+    finally:
+        if not keep:
+            _STARTED.clear()
+        _check._drop_kept()
+
+
+def _starts(job, roots, ck, refusals, start, keep):
+    from apilane import check as _check
     c = getattr(job, "check", None) or {}
     dirs, env = list(getattr(job, "dirs", ()) or ()), c.get("env") or {}
     seen, trees = [], {}
@@ -318,7 +332,7 @@ def check_starts(job, roots, ck, *, refusals=None, start=None, keep=False):
             seen.append((argv, base))
             key = (start, repr((argv, base, dirs, sorted(env.items()), ck.get("memory_mb"),
                                 roots.home)))
-            if _STARTED.pop(key, None) is not None:
+            if not keep and _STARTED.pop(key, None) == job:
                 continue
             rec = start(list(argv), dirs=dirs, env=env, memory_mb=ck.get("memory_mb") or 4096,
                         home=roots.home, tree=trees[base])
@@ -326,7 +340,7 @@ def check_starts(job, roots, ck, *, refusals=None, start=None, keep=False):
                 _refuse(refusals, FanoutError("check.start", command=_check.shown_bytes(argv),
                                               exit=rec["exit"]))
             elif keep and rec is not None:
-                _STARTED[key] = True
+                _STARTED[key] = job
 
 
 def _start_base(job, shard):
@@ -1255,10 +1269,9 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
         failed = (check_probe or globals()["check_probe"])(roots, wrap)
         if failed:
             raise FanoutError("check.unproved", failed=", ".join(failed))
-        # al28: where the probe record holds the proved pass, as the plan reads it, each command
-        # is started once under the platform's own wall, before the key and the reservation
-        if check_on_file(roots) == []:
-            check_starts(job, roots, p["check"], start=check_start)
+        # al28, n293: on the pass this call returned, each command is started once under the
+        # platform's own wall, before the key and the reservation
+        check_starts(job, roots, p["check"], start=check_start)
     ws = writes_of(p)
     if ensure_probe is None:
         from apilane import probe
@@ -1299,13 +1312,8 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
                               max_day_usd=lane.max_day_usd, session=session, pid=os.getpid(),
                               pid_started=pid_started, now=now, soft=SOFT, warn=planned,
                               max_month_usd=getattr(lane, "max_month_usd", None))
-    except BaseException as e:
+    except BaseException:
         _restore_signals(previous)
-        if early:   # n289: a stop caught while the reservation raised keeps its name
-            try:
-                e.signame = signal.Signals(early[0]).name
-            except (AttributeError, ValueError):
-                pass
         raise
     # al20 review 1 B2: from here a raise, in a caller's line or the lane's own code, settles the
     # reservation with what was booked before it goes on up, so no day holds a job's whole budget;
