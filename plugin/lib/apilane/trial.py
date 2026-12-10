@@ -171,7 +171,7 @@ def _raw(name):
 
     def back(m):
         c = chr(int(m.group(1) or m.group(2), 16))
-        return c if _write.shown(c) != c else m.group()
+        return c if _write.shown(c) == m.group() else m.group()   # review 1 F3: only its own form
     return SHOWN_RE.sub(back, name)
 
 

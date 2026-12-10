@@ -825,7 +825,7 @@ def unions(tree, changed, base=None):
     tw33 review 1 B3, tw38 (n337, n339): every other changed one, deleted or emptied among them,
     is refused where `check-attr`, reading the worktree's files and no index, reads `merge=union`
     on a changed path that `base` does not, so a macro from any attributes source counts."""
-    bad, odd = [], []
+    bad, odd, under = [], [], []
     for rel in changed:
         parts = _parts(rel)
         if not parts or _key(parts[-1]) != ".gitattributes":
@@ -835,10 +835,16 @@ def unions(tree, changed, base=None):
             bad.append(rel)
         elif lines is not None:
             odd.append(rel)
+            if not lines and base:  # review 1 F1: deleted or emptied, so the base's paths under it
+                rc, out, _e = git(tree, "ls-tree", "-r", "-z", "--name-only", base, "--",
+                                  os.path.dirname(rel) or ".")
+                under += [os.fsdecode(p) for p in out.split(b"\0") if p] if rc == 0 else []
     if bad or not odd:
         return bad
+    seen = set(changed)
+    asked = list(changed) + [p for p in under if p not in seen]
     with tempfile.TemporaryDirectory(prefix="apilane-attrs-") as d:
-        now, was = _now_was(tree, changed, base, ("merge",), index=os.path.join(d, "none"),
+        now, was = _now_was(tree, asked, base, ("merge",), index=os.path.join(d, "none"),
                             union=True)
     new = now is None or any(v == "union" and was.get(k) != "union" for k, v in now.items())
     return odd if new else []

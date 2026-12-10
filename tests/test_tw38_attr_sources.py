@@ -109,6 +109,19 @@ class DeletedAttributesTest(S.Screen):
         self.assertEqual((rec["commit"], rec["refused"]), ("refused:gated", ["sub/.gitattributes"]),
                          rec)
 
+    def test_deleting_a_file_that_unset_merge_refuses_with_no_path_under_it_changed(self):
+        # tw38 review 1 F1: the row's own case, `sub/x.txt` left as it was
+        os.unlink(os.path.join(self.tree, "sub", ".gitattributes"))
+        rec = self.settle()
+        self.assertEqual((rec["commit"], rec["refused"]), ("refused:gated", ["sub/.gitattributes"]),
+                         rec)
+
+    def test_emptying_a_file_that_unset_merge_refuses_with_no_path_under_it_changed(self):
+        self.put("sub/.gitattributes", "")
+        rec = self.settle()
+        self.assertEqual((rec["commit"], rec["refused"]), ("refused:gated", ["sub/.gitattributes"]),
+                         rec)
+
     def test_deleting_a_file_that_set_no_merge_still_commits(self):
         os.unlink(os.path.join(self.tree, "doc", ".gitattributes"))
         self.put("doc/a.md", "b\n")
@@ -143,6 +156,18 @@ class OverlapRawTest(S.Screen):
             {"branch": "c2", "head": "0" * 40, "paths": rec["paths"]}])
         self.assertEqual([(f["path"], f["helpers"]) for f in got["files"]],
                          [("a\\u200bb.txt", ["c1", "c2"])], got)
+
+    def test_a_name_holding_an_escape_shown_never_writes_keeps_its_overlap(self):
+        # tw38 review 1 F3: `\\u000a` is no escape `write.shown` writes (it writes `\\x0a`)
+        for name in ("a\\u000ab.txt", "a\\u0085b.txt"):
+            self.put(name, "x\n")
+        rec = self.settle()
+        self.assertEqual(rec["commit"], "ok", rec)
+        got = T.overlap(self.repo, self.base, [
+            {"branch": "c1", "head": rec["head"], "paths": rec["paths"]},
+            {"branch": "c2", "head": "0" * 40, "paths": rec["paths"]}])
+        self.assertEqual(sorted(f["path"] for f in got["files"]),
+                         ["a\\u000ab.txt", "a\\u0085b.txt"], got)
 
 
 # -- n332: `lost()` on an unborn HEAD ---------------------------------------------------------
