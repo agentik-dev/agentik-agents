@@ -202,7 +202,7 @@ if a[:1] == ["fanout"] and len(a) >= 2 and a[1] in ("wait", "stop", "diff", "sta
     if verb == "stop":
         if not os.path.exists(end):
             store(jid, {"schema": "agentik.fanout/1", "id": jid, "rc": 1, "spent_usd": 0.01,
-                        "shards": [{"label": "x", "state": "failed", "reason": "signal:SIGTERM"}]})
+                        "shards": [{"label": "x", "state": "failed", "reason": SCEN.get("stop_reason", "signal:SIGTERM")}]})
         sys.exit(0)
     count = os.path.join(STATE, "waits-%s" % jid)
     n = int(open(count).read()) if os.path.exists(count) else 0
@@ -245,7 +245,8 @@ if a[:1] == ["fanout"] and len(a) >= 2:
     if "--dry-run" in flags:
         print(json.dumps({"schema": "agentik.fanout/1", "plan": {
             "worst_usd": sum(grants), "shards": [{"label": s["label"], "type": s["type"], "grant_usd": g}
-                                                 for s, g in zip(job["shards"], grants)]}}))
+                                                 for s, g in zip(job["shards"], grants)],
+            **({"probes": {"check": SCEN["plan_check"]}} if SCEN.get("plan_check") and "check" in job else {})}}))
         sys.exit(0)
     used = os.path.join(STATE, "used", job["id"])
     if os.path.exists(used):        # runs.make: a used id is refused, nothing ran

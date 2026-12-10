@@ -2293,7 +2293,7 @@ def run_ops(run, key):
                 states(entry), usd(entry.get("booked_usd")), usd(grant),
                 "no process left" if not left_ else "a process of the job is left (pid %s)" % ", ".join(map(str, left_)))
             ok = bool(obj) and not left_ and (entry.get("booked_usd") or 0.0) <= (grant or 0.0) + 1e-9 and \
-                any((s.get("reason") or "").startswith("signal:") for s in entry.get("shards") or [])
+                any(str(s.get("reason") or "").startswith("signal:SIG") for s in entry.get("shards") or [])     # n231: not signal:bound
             line(OPS_STEPS[3], expect[OPS_STEPS[3]], seen, False if left_ else ok if rc0 == 124 else None)
         else:
             entry, obj = was if was else finish("e-time", j)[::-1]
@@ -2585,10 +2585,12 @@ def preflight(home, budget=None):
     repo = make_repo(home)
     tmp = tempfile.mkdtemp(prefix="lane-validate-pre-")
     try:
+        plans = {}
+
         def trial(name, job):
             path = os.path.join(tmp, name + ".json")
             write_json(path, dict(job, schema=JOB_SCHEMA, id="lv-pre-" + secrets.token_hex(3)))
-            rc, _plan, err = dry(path)
+            rc, plans[name], err = dry(path)
             return rc, err
         listed, refusals = {}, {}
         for t in PROBE_TYPES:
@@ -2632,7 +2634,10 @@ def preflight(home, budget=None):
             unproved = rc != 0 and refusal(err) == "check.unproved"
             rec["check_key"] = ("no" if re.search(r"\bcheck\b[^\n]*\bunknown\b", err) else
                                 "yes" if rc == 0 or unproved else "n/a")
-            if unproved:
+            said_ = get(plans.get("check"), "probes", "check")      # n231: the lane's word for this version's pass
+            if said_ in ("held", "owed", "failed"):
+                rec["probe_check"] = {"held": True, "owed": None, "failed": False}[said_]
+            elif unproved:
                 rec["probe_check"] = False
             elif rc == 0 and not rec["probe_check"]:
                 rec["probe_check"] = None       # owed: the dry run took the check, so a failed pass on file is another version's

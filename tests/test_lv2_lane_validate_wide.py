@@ -371,6 +371,10 @@ class CheckTest(Bench):
         self.assertIn("probe check yes", out)
         self.scenario(dict(CHECKED, status={"probe": {"ok": True, "cli_version": "2.1.0", "writer": {"ok": True}}}))
         self.assertIn("probe check owed", self.lv("preflight", "--home-dir", self.fixture)[1])   # lv5: no pass on file
+        # n231, n232: an ok pass of another version beside a dry run at exit 0 is owed, as the plan's probes say
+        for said, line in (("owed", "probe check owed"), ("held", "probe check yes"), ("failed", "probe check no")):
+            self.scenario(dict(CHECKED, plan_check=said))
+            self.assertIn(line, self.lv("preflight", "--home-dir", self.fixture)[1], said)
         self.assertTrue(LV.check_ready({"check_key": "yes", "probe_check": None}))    # the lane makes it at the job's start
         self.assertFalse(LV.check_ready({"check_key": "yes", "probe_check": False}))
         self.scenario({})
@@ -596,6 +600,16 @@ class OperationsTest(Bench):
         self.assertEqual(sec.count("expected"), 5)
         self.assertNotIn("FAILED", sec)
         self.assertEqual(len(self.starts()), 3)
+
+    def test_a_stop_reads_the_signal_alone(self):
+        """n231, n232: a shard the job's hard bound ended (`signal:bound`), or one with no reason, is no stop."""
+        for reason, seen in (("signal:bound", "failed signal:bound"), (None, "failed -")):
+            self.scenario(dict(OPS, stop_reason=reason))
+            shutil.rmtree(self.out, ignore_errors=True)
+            lines, _sec = self.ops()
+            stop = lines["stop in the middle of a turn"]
+            self.assertIs(stop["ok"], False, reason)
+            self.assertIn(seen, stop["seen"], reason)
 
     def test_a_process_left_is_a_failure(self):
         self.scenario(dict(OPS, leave=True))
