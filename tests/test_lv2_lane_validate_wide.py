@@ -393,7 +393,7 @@ class CheckTest(Bench):
         rc, out, err = self.run_lv("--budget-usd", "50", "--only", "b", "--only", "check", "--repeat", "1")
         self.assertEqual(rc, 0, err + out[-800:])
         kb = {i["task"]: i for i in self.phase("kb")["items"]}
-        self.assertEqual(len(kb), 8)
+        self.assertEqual(sorted(kb), ["b1", "b2", "b3", "b4", "b5", "b6"])     # n235: b7 and b8 left out
         self.assertEqual((kb["b1"]["verified"], kb["b2"]["verified"], kb["b2"]["check_rounds"], kb["b2"]["check_why"]),
                          (True, False, 4, "rounds"))
         self.assertEqual((kb["b1"]["check_rounds"], kb["b1"]["check_why"]), (1, None))   # no `why` on a verified shard
@@ -410,7 +410,7 @@ class CheckTest(Bench):
         jobs = [json.load(open(os.path.join(self.out, "raw", f))) for f in os.listdir(os.path.join(self.out, "raw"))
                 if f.endswith(".job.json")]
         checks = [j["check"] for j in jobs if "check" in j]
-        self.assertEqual(len(checks), 9)
+        self.assertEqual(len(checks), 7)
         self.assertTrue(all(isinstance(c, dict) and c["commands"][0][:3] == [LV.CHECK_PY, "-m", "unittest"] for c in checks))
 
     def test_check_unproved_at_the_run_reads_na(self):

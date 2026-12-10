@@ -1686,6 +1686,8 @@ def run_writing(run, key, repeat, name="b", check=False):
             ph.rec["note"] = "the lane has no mend type: implement, on Opus, ran b1 to b4 once each"
     if check:
         repeat = 1
+        # n235: the check gives the helper the lane's check tool, so b7 and b8 are no like-for-like row beside b
+        tasks = [t for t in tasks if t[1] not in ("gated", "shell")]
     repo = make_repo(run.home)
     rc, base = git(repo, "rev-parse", "main")
     base = base.decode().strip()
