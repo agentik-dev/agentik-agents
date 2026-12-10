@@ -46,7 +46,8 @@ MOVED_WORDS = (b"but expected", b"unable to resolve reference", b"reference is m
 GONE = "is gone or moved"   # al21b review 2 B2: the refusal's words, read by `gone_line`
 SIZE_CAP = 50 * 1024 * 1024   # adv-commit B5: a changed file over it is refused, never read
 CHUNK = 1024 * 1024           # the screen reads a file this much at a time
-UNION_RE = re.compile(rb"(?:^|\s)merge=union(?:\s|$)")
+QUOTED_RE = re.compile(rb'"(?:[^"\\]|\\[abfnrtv\\"]|\\[0-3][0-7][0-7])*"')   # git's unquote_c_style
+PATTERN_RE = re.compile(rb"[^ \t\r\n]*")
 BLANK_RE = re.compile(rb"[ \t\r\n]+")      # n271: git's blanks in an attributes line, no other
 STATE_RE = re.compile(rb"[-!]?[A-Za-z0-9_.][-A-Za-z0-9_.]*(?:=.*)?\Z", re.S)   # a name git takes
 # n323: the bidirectional controls and invisible spaces `shown` escapes, as `run.HIDDEN`
@@ -827,23 +828,31 @@ def unions(tree, changed):
             st = os.fstat(fh.fileno())
             if not stat.S_ISREG(st.st_mode) or st.st_size > SIZE_CAP:
                 continue
-            lines = fh.read().split(b"\n")
+            data = fh.read()
+        lines = data[3 * data.startswith(b"\xef\xbb\xbf"):].split(b"\n")   # git skips a BOM
         if any(_union_line(l) for l in lines):
             bad.append(rel)
     return bad
 
 
 def _union_line(line):
-    """n271: whether git reads `merge=union` in one attributes line. Git drops a whole line with
-    a name it refuses, so a trailing `# note` sets nothing; a quoted pattern is read as before.
-    Git reads the line as a C string, so it ends at a NUL byte (tw33 review 1 B1)."""
-    line = line.split(b"\0", 1)[0]
-    words = BLANK_RE.split(line.strip(b" \t\r\n"))
-    if not words[0] or words[0].startswith(b"#"):
-        return False
-    if words[0].startswith(b'"'):
-        return bool(UNION_RE.search(line))
-    return b"merge=union" in words[1:] and all(STATE_RE.match(w) for w in words[1:])
+    """n271: whether git reads `merge=union` in one attributes line."""
+    got = _attr_line(line)
+    return bool(got) and b"merge=union" in got[1]
+
+
+def _attr_line(line):
+    """n271: (pattern, state words) of one attributes line as git's `parse_attr_line` reads it,
+    None where it sets nothing: git drops a whole line with a name it refuses, so a trailing
+    `# note` sets nothing. The line ends at a NUL byte, as git reads it as a C string (tw33
+    review 1 B1); a quoted pattern ends at its closing quote, a setting may follow it directly,
+    and one git cannot unquote is read up to a blank, as git reads it (B2)."""
+    rest = line.split(b"\0", 1)[0].lstrip(b" \t\r\n")
+    if not rest or rest.startswith(b"#"):
+        return None
+    m = rest.startswith(b'"') and QUOTED_RE.match(rest) or PATTERN_RE.match(rest)
+    words = [w for w in BLANK_RE.split(rest[m.end():]) if w]
+    return (m.group(), words) if all(STATE_RE.match(w) for w in words) else None
 
 
 def _control(rel):

@@ -84,6 +84,17 @@ class UnionLineTest(S.Screen):
             self.check(text, "n.txt", True)
         self.check(b"*.txt\0 merge=union\n", "n.txt", False)
 
+    def test_b2_a_quoted_pattern_then_a_setting_is_read_as_git_reads_it(self):
+        for text, probe in (('"n.txt"merge=union\n', "n.txt"),
+                            ('"n.txt"-text merge=union\n', "n.txt"),
+                            ('"n\\101.txt"merge=union\n', "nA.txt"),
+                            ('"n\\".txt"merge=union\n', 'n".txt'),
+                            ('"n.txt merge=union\n', '"n.txt'),
+                            (b'\xef\xbb\xbf"n.txt"merge=union\n', "n.txt")):
+            self.check(text, probe, True)
+        self.check('"n.txt" merge=union # c\n', "n.txt", False)
+        self.check('"n.txt"merge=unions\n', "n.txt", False)
+
 
 # -- n272: the base's routes on a git with no `check-attr --source` -------------------------------
 
