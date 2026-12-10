@@ -130,14 +130,30 @@ def _collect(refusals, fn, default=None):
     except Exception as e:      # noqa: BLE001 -- only a refusal with its code is collected
         if not isinstance(getattr(e, "code", None), str):
             raise
-        refusals.append(e)
+        _refuse(refusals, e)
         return default
 
 
 def _refuse(refusals, e):
+    """Tw4 n219: a refusal equal to one listed, by code and fields, is one fault, listed once."""
     if refusals is None:
         raise e
-    refusals.append(e)
+    if not any(getattr(r, "code", None) == e.code
+               and getattr(r, "fields", None) == getattr(e, "fields", None) for r in refusals):
+        refusals.append(e)
+
+
+def capped(job, lane):
+    """Tw4 n219: the job with each check cap it asks past (`check.cap`) at the user file's, so
+    the bound is judged as it holds once that one fault is mended, never listed a second time."""
+    c = getattr(job, "check", None) or {}
+    over = {}
+    for key, setting, default in (("wall_sec", "check_wall_sec", 600),
+                                  ("memory_mb", "check_memory_mb", 4096)):
+        cap = getattr(lane, setting, None) or default
+        if isinstance(c, dict) and c.get(key) is not None and c[key] > cap:
+            over[key] = cap
+    return job._replace(check=dict(c, **over)) if over else job
 
 
 def plan(job, *, lane, roots, models=None, check_dirs=None, now=None, refusals=None):
@@ -252,7 +268,7 @@ def check_plan(job, lane, roots, refusals=None):
             if argv is not None:
                 got.append(argv)
         shards.append(got if cmds else None)
-    n, sec = _collect(refusals, lambda: _runs.check_bound(job, lane), (None, None))
+    n, sec = _collect(refusals, lambda: _runs.check_bound(capped(job, lane), lane), (None, None))
     return {"wall_sec": wall, "memory_mb": memory, "rounds": rounds, "jobs": cjobs,
             "env": sorted((c.get("env") or {}).keys()), "bound_sec": sec, "shards": shards}
 
@@ -316,19 +332,27 @@ def check_on_file(roots):
 def check_probe(roots, wrap):
     """The names of the probe's check pass that failed, empty where it is proved (al21b R3). The
     pass is run where the record holds none of this platform, backend and plugin version, and
-    kept in the record where there is one."""
+    kept in the record where there is one. Tw4 n239: an owed pass is made under the probe's
+    lock, after a second read under it, so jobs started together make it once."""
     import sys
     from apilane import probe, wall
+
+    def owed(rec):
+        c = rec.get("check")
+        return not (isinstance(c, dict) and c.get("platform") == sys.platform
+                    and c.get("backend") == wall.backend()
+                    and c.get("version") == probe.plugin_version())
     rec = probe.read(roots) or {}
-    c = rec.get("check")
-    if not (isinstance(c, dict) and c.get("platform") == sys.platform
-            and c.get("backend") == wall.backend() and c.get("version") == probe.plugin_version()):
-        rec = dict(rec, check=probe.check_pass(roots, wrap=wrap))
-        if rec.get("schema") == probe.SCHEMA:
-            try:
-                probe._write_private(os.path.join(roots.state, "probe.json"), rec)
-            except OSError:
-                pass
+    if owed(rec):
+        with probe.locked(roots):
+            rec = probe.read(roots) or {}
+            if owed(rec):
+                rec = dict(rec, check=probe.check_pass(roots, wrap=wrap))
+                if rec.get("schema") == probe.SCHEMA:
+                    try:
+                        probe._write_private(os.path.join(roots.state, "probe.json"), rec)
+                    except OSError:
+                        pass
     if probe.check_verdict(rec):
         return []
     return list(probe.check_failed(rec) or []) or ["the pass"]
@@ -393,6 +417,7 @@ class _Slot(object):
         self.cmds = None        # its check's commands (al21b)
         self.turn = None        # (raw, error) of its turns so far
         self.check_t0 = None    # when its check began (al24 R5)
+        self.billed = None      # tw4 n233: its turn's billed figure, read before any end
         self.view = {"label": shard.label, "type": shard.type, "run": run, "phase": "queued",
                      "round": 0, "rounds": None, "check": None, "check_sec": None, "turns": 0,
                      "cost_usd": 0.0, "last": None, "branch": None, "head": None,
@@ -682,13 +707,24 @@ class _Run(object):
         except OSError:
             return False
 
+    def _billed(self, s):
+        c = s.billed
+        if (s.cmds or _job.shard_check(self.job, s.shard) or not isinstance(c, (int, float))
+                or isinstance(c, bool) or not math.isfinite(c) or c < 0):
+            return None
+        return float(c)
+
     def stop_all(self):
         """TERM each running shard's group, KILL it 2 s later, book each at
-        its grant, estimated. No new shard starts once this is called."""
+        its grant, estimated. No new shard starts once this is called. Tw4 n233: a helper with
+        no check runs one turn; where its result line was read before any end of its group, the
+        figure the CLI billed is booked, measured, since nothing runs after it; else the grant,
+        since a turn ended mid-request may have spent what its stream does not show."""
         with self.cond:
             running = [s for s in self.slots if s.state == "running" and not s.booked]
             for s in running:
                 s.booked = True
+            spent = [self._billed(s) for s in running]     # read before any TERM of ours
         reason = "signal:%s" % (self.signame or "stop")
         end = time.time() + STOP_GRACE_SEC
         while True:
@@ -711,8 +747,9 @@ class _Run(object):
                     os.killpg(s.signalled, signal.SIGKILL)
                 except OSError:
                     pass
-        results = [ShardResult(s.shard.label, s.shard.type, "failed", s.grant, True, None,
-                               reason, s.model) for s in running]
+        results = [ShardResult(s.shard.label, s.shard.type, "failed",
+                               s.grant if c is None else c, c is None, None, reason, s.model)
+                   for s, c in zip(running, spent)]
         for s, result in zip(running, results):   # each booked before any line (review 3 B1)
             self._book(s, result)
         for s, result in zip(running, results):
@@ -870,6 +907,10 @@ class _Run(object):
     def _work_steps(self, slot, run_shard, kwargs):
         raw = error = None
         def note(**f):
+            if "billed" in f:   # tw4 n233: what a stop books, never a key of the view
+                slot.billed = f.pop("billed")
+                if not f:
+                    return
             # al26 R8 (n190): `turns` is summed over the helper's rounds, never down at a mend turn
             t = f.get("turns")
             if isinstance(t, int) and not isinstance(t, bool):
@@ -1286,11 +1327,14 @@ def _overlap_of(w, done, base=None):
 
 def _trial_of(job, w, done, ctx, lock, roots, key, state, proved):
     """The record's `trial` (al23 R3 to R6): the committed helpers' branches merged in shard
-    order; the job-level check run on the result where the probe proved the check (R5)."""
+    order; the job-level check run on the result where the probe proved the check (R5). A raise
+    in it reads as the trial's error (n202); one that is no `Exception` goes on once the trial's
+    record, `left` with it, is its `trial` event (n174)."""
     from apilane import trial as _trial
-    c = getattr(job, "check", None) or {}
-    base, helpers = _base(job, w), _merges(job, done)
+    base, helpers, kept = w.get("from_sha"), [], []
     try:
+        c = getattr(job, "check", None) or {}
+        base, helpers = _base(job, w), _merges(job, done)
         return _trial.run(
             job=job, repo=w["repo"], from_sha=base,
             helpers=helpers, lock=lock, home=roots.home,
@@ -1298,7 +1342,8 @@ def _trial_of(job, w, done, ctx, lock, roots, key, state, proved):
             stopped=state.stop.is_set,
             bounded=lambda: state.bound_hit or (state.bound_sec is not None and
                                                 time.monotonic() - state.t0 > state.bound_sec),
-            run_dir=os.path.realpath(os.path.join(roots.state, "runs", job.id + _trial.SUFFIX)))
+            run_dir=os.path.realpath(os.path.join(roots.state, "runs", job.id + _trial.SUFFIX)),
+            kept=kept)
     except Exception as e:  # noqa: BLE001 -- the record says it; the exit code reads no trial
         why = "error:%s" % type(e).__name__     # review 1 B2: `trial.run` keeps its own record
         return {"worktree": os.path.join(w["repo"], ".claude", "worktrees", job.id + _trial.SUFFIX),
@@ -1306,3 +1351,10 @@ def _trial_of(job, w, done, ctx, lock, roots, key, state, proved):
                 "merged": [], "conflicts": [], "untried": [h["branch"] for h in helpers],
                 "error": why, "verify": {"proof": "unverified", "why": why, "rounds": 0,
                                          "commands": []}}
+    except BaseException:
+        try:
+            if kept:
+                _progress.trial(state.events, kept[0])
+        except Exception:   # noqa: BLE001 -- the first fault is the one that goes up
+            pass
+        raise

@@ -124,7 +124,8 @@ def _span(start, count):
 
 
 def files_of(repo, from_sha, head, paths=None):
-    """{path: (spans, headings, paired)} of one helper's change from the base; `spans` None where
+    """({path: (spans, headings, paired)}, unread) of one helper's change from the base, `unread`
+    the count of patch sections whose header could not be read (n173); `spans` None where
     the file has no hunk (a binary, a mode change), which reads as changed whole. Each patch
     section is paired to its raw entry by its own header (B1); a raw entry no section names
     reads changed whole with `paired` False. Where git cannot say, each of the record's `paths`
@@ -133,8 +134,8 @@ def files_of(repo, from_sha, head, paths=None):
     rc1, raw, _e = _write.git(repo, *(RAW + (from_sha, head, "--")))
     rc2, patch, _e = _write.git(repo, *(DIFF + (from_sha, head, "--")))
     if rc1 != 0 or rc2 != 0:
-        return {p: (None, set(), False) for p in paths or ()}
-    hunks, _bad = _hunks(patch)
+        return {p: (None, set(), False) for p in paths or ()}, 0
+    hunks, bad = _hunks(patch)
     out = {}
     for raw_name in _raw_names(raw):
         name = os.fsdecode(raw_name)
@@ -146,7 +147,7 @@ def files_of(repo, from_sha, head, paths=None):
             out[name] = (None, set(), True)
         else:
             out[name] = ([_span(s, c) for s, c, _h in got], {h for _s, _c, h in got if h}, True)
-    return out
+    return out, bad
 
 
 def _meet(a, b):
@@ -157,11 +158,12 @@ def _meet(a, b):
 
 def overlap(repo, from_sha, helpers):
     """The record's `overlap` (ruling 2): `helpers`, each `{branch, head, paths}`, in shard
-    order. A file is `flagged` where two helpers' base ranges meet or they share a heading."""
+    order. A file is `flagged` where two helpers' base ranges meet or they share a heading;
+    `unread`, only where there are some, counts by helper the sections it could not read."""
     from apilane import write as _write
     read = [(h["branch"], files_of(repo, from_sha, h["head"], h.get("paths"))) for h in helpers]
-    by_path = {}
-    for branch, files in read:
+    by_path, unread = {}, {b: n for b, (_f, n) in read if n}
+    for branch, (files, _n) in read:
         for path, got in files.items():
             by_path.setdefault(path, []).append((branch, got[0], got[1], got[2]))
     out = []
@@ -179,7 +181,8 @@ def overlap(repo, from_sha, helpers):
                     "meet": meet, "whole": [g[0] for g in got if g[1] is None],
                     "unpaired": [g[0] for g in got if not g[3]],
                     "headings": headings, "flagged": meet or bool(headings)})
-    return {"helpers": [h["branch"] for h in helpers], "files": out}
+    rec = {"helpers": [h["branch"] for h in helpers], "files": out}
+    return dict(rec, unread=unread) if unread else rec
 
 
 # -- the trial merge -----------------------------------------------------------------------------
@@ -285,29 +288,35 @@ def _left(repo, tree, branch):
 
 
 def run(*, job, repo, from_sha, helpers, lock=None, home=None, key=None, ctx=None,
-        check=None, stopped=lambda: False, bounded=lambda: False, run_dir=None):
+        check=None, stopped=lambda: False, bounded=lambda: False, run_dir=None, kept=None):
     """The record's `trial` (rulings 3 to 6): `helpers`, each `{branch}`, in shard order; `check`
     the job-level commands where the job has them and the probe proved the check, else None;
     `ctx` the job's `verify.Context`; `run_dir` the folder of the check's logs. A raise keeps the
     record made so far, `why` `error:<type>` (B2); once `worktree add` was tried, `left` names
-    the worktree and the branch that are there."""
+    the worktree and the branch that are there. A raise that is no `Exception` (n174) is recorded
+    so too and goes on, the record appended to `kept` first for the caller to tell."""
     name = job.id + SUFFIX
     tree = os.path.join(repo, ".claude", "worktrees", name)
     rec = {"worktree": tree, "branch": name, "from_sha": from_sha, "head": None,
            "merged": [], "conflicts": [], "untried": [h["branch"] for h in helpers]}
-    tried = []
+    tried, up = [], None
+    if kept is not None:
+        kept.append(rec)
     try:
         _run(rec, tried, job=job, repo=repo, from_sha=from_sha, helpers=helpers, lock=lock,
              home=home, key=key, ctx=ctx, check=check, stopped=stopped, bounded=bounded,
              run_dir=run_dir)
-    except Exception as e:  # noqa: BLE001 -- the record says it; the job goes on
+    except BaseException as e:  # noqa: BLE001 -- the record says it; an Exception: the job goes on
         rec["error"] = "error:%s" % type(e).__name__
         rec["verify"] = _verify(rec["error"])
+        up = None if isinstance(e, Exception) else e
     if tried:
         try:
             rec["left"] = _left(repo, tree, name)
         except Exception:   # noqa: BLE001 -- both named: a removal line of nothing is harmless
             rec["left"] = ["worktree", "branch"]
+    if up is not None:
+        raise up
     return rec
 
 
@@ -338,7 +347,10 @@ def _run(rec, tried, *, job, repo, from_sha, helpers, lock, home, key, ctx, chec
         rc, _o, err = _write.git(repo, "worktree", "add", "--no-checkout", "-b", name, tree,
                                  from_sha)
     if rc != 0:
-        return skip("taken", taken=_write._fatal(err) or "git exit %d" % rc)
+        why = _write._fatal(err) or "git exit %d" % rc
+        if "already exists" in why:     # review 1 note 4: git's own `taken` keeps its label
+            return skip("taken", taken=why)
+        return skip("worktree", error=why)   # n175: a refusal of another kind
     rec["head"] = from_sha
     try:
         mode = os.lstat(os.path.join(tree, ".git")).st_mode

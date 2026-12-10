@@ -198,8 +198,10 @@ def main(argv, *, roots=None, parts=None, stdin=None, stdout=None, stderr=None, 
         else:
             stdout.write(api_help + "\n")
         return 0
-    if argv[:2] == ["fanout", "example"]:    # al26 R2: text, read with the lane off
-        return example(argv[2:], stdout, err)
+    if argv[:1] == ["fanout"]:     # al26 R2: text, read with the lane off
+        i = next((k for k, a in enumerate(argv[1:], 1) if a != "--json"), None)
+        if i is not None and argv[i] == "example":   # tw4 n221: `--json` before the verb too
+            return example(argv[1:i] + argv[i + 1:], stdout, err)
     if roots is None:
         try:
             roots = paths.account()
@@ -338,6 +340,10 @@ def example(args, stdout, err):
     from apilane import messages, types as _types
     as_json = "--json" in args
     rest = [a for a in args if a != "--json"]
+    if rest in (["--help"], ["-h"]):    # tw4 n221: its usage line, asked for, exits 0
+        stdout.write("usage: agentik agents fanout example [TYPE] [--json]\n")
+        stdout.flush()
+        return 0
     if len(rest) > 1 or any(a.startswith("-") for a in rest):
         if as_json:
             fanout_error(stdout, "lane.usage")
@@ -460,7 +466,7 @@ def plan_json(job, roots, lane, parts, stdout, err, detach, resumed=None):
         owed = failed is None
     bound = ends = None
     try:
-        rounds, sec = runs.check_bound(job, lane)
+        rounds, sec = runs.check_bound(_fanout.capped(job, lane), lane)     # tw4 n219
         bound = {"rounds": rounds, "sec": sec, "ends_by": time.strftime(
             "%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + sec))}
         if detach:
@@ -634,7 +640,7 @@ def _run_job(job, roots, lane, parts, stdin, stdout, err, child, dry, yes, as_js
             return 1
     if detach:
         return detach_run(job, roots, stdout, err, as_json, child, parts.started,
-                          notes=_fanout.notices(plan))
+                          notes=_fanout.notices(plan), one=resumed is not None)
     runs.sweep(roots, alive=parts.alive)
     # the run's folder by one exclusive mkdir, as --detach takes it, unless this is the detached
     # child of the folder's maker (its stdout is the folder's log.txt): one run a folder (R1-F2, F3)
@@ -821,13 +827,15 @@ def _text(path):
         return ""
 
 
-def detach_run(job, roots, stdout, err, as_json, child=None, started=None, notes=None):
+def detach_run(job, roots, stdout, err, as_json, child=None, started=None, notes=None, one=False):
     """--detach: start `fanout - --yes` in a session of its own, then poll, never signal, until
     its start.json holds its pid (0), it is gone (1 reserved, else its own exit), or 120 s (124).
     It records its child's pid and start time in child.json, and removes only the folder it made
     while that holds no start.json (R1-F2, F4). Its --json line carries `notes`, the plan's notices
     (review 1 F4); the child, run with --yes, prints them to its log and marks the month's. It
-    carries `start_path` too, the absolute path of the run's start.json (al19 S1, n64)."""
+    carries `start_path` too, the absolute path of the run's start.json (al19 S1, n64). With
+    `one` (`fanout resume`, whose --json answers one object, al25), a child that ends before its
+    start.json is one error object: `detach.lost`, else `detach.ended` (n213)."""
     from apilane import messages, proc, runs
     budget = _raised_usd(job)
     path, made = runs.make(roots, job.id)
@@ -880,11 +888,18 @@ def detach_run(job, roots, stdout, err, as_json, child=None, started=None, notes
                 err(messages.say("detach.lost", id=job.id, budget_usd=budget))
                 if text:
                     err(text)
+                if one and as_json:
+                    fanout_error(stdout, "detach.lost", {"id": job.id, "budget_usd": budget})
                 return 1
             if text:
                 err(text)
             runs.drop(roots, job.id, made)
             rc = kid.returncode
+            if one and as_json:     # n213: the child's last line is what it said
+                said = ([l for l in text.split("\n") if l.strip()] or [""])[-1]
+                fanout_error(stdout, "detach.ended", {"id": job.id, "exit": rc}, text=(
+                    "fan-out %s: its process ended (exit %s) before its start record; nothing is "
+                    "reserved.%s" % (job.id, rc, " It said: " + said if said else "")))
             return 2 if rc == 0 else (rc if rc > 0 else 128 - rc)
         if time.monotonic() >= deadline:
             stdout.write(job.id + "\n")

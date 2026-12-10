@@ -1686,6 +1686,8 @@ def run_writing(run, key, repeat, name="b", check=False):
             ph.rec["note"] = "the lane has no mend type: implement, on Opus, ran b1 to b4 once each"
     if check:
         repeat = 1
+        # n235: the check gives the helper the lane's check tool, so b7 and b8 are no like-for-like row beside b
+        tasks = [t for t in tasks if t[1] not in ("gated", "shell")]
     repo = make_repo(run.home)
     rc, base = git(repo, "rev-parse", "main")
     base = base.decode().strip()
@@ -2293,7 +2295,7 @@ def run_ops(run, key):
                 states(entry), usd(entry.get("booked_usd")), usd(grant),
                 "no process left" if not left_ else "a process of the job is left (pid %s)" % ", ".join(map(str, left_)))
             ok = bool(obj) and not left_ and (entry.get("booked_usd") or 0.0) <= (grant or 0.0) + 1e-9 and \
-                any((s.get("reason") or "").startswith("signal:") for s in entry.get("shards") or [])
+                any(str(s.get("reason") or "").startswith("signal:SIG") for s in entry.get("shards") or [])     # n231: not signal:bound
             line(OPS_STEPS[3], expect[OPS_STEPS[3]], seen, False if left_ else ok if rc0 == 124 else None)
         else:
             entry, obj = was if was else finish("e-time", j)[::-1]
@@ -2453,6 +2455,8 @@ def judged_lines(d):
     judged = read_judged(d)
     if not os.path.exists(os.path.join(d, "to-judge.json")):
         return ["- not run"], None
+    if judged is None and not (read_json(os.path.join(d, "to-judge.json")) or {}).get("runs"):
+        return ["- nothing to judge: no writing run of b, kb or d failed"], None     # n230
     if judged is None:
         return ["- not judged: the page has the driving session answer to-judge.json in judged.json"], None
     counts = {}
@@ -2474,7 +2478,7 @@ def overlap_lines(item):
     mine = set(item.get("conflict_files") or [])
     out = ["%s: the lane's overlap report names it; the script's merge found no conflict" % f
            for f in sorted(set(lane_files) - mine)]
-    out += ["%s: the script's merge found a conflict; the lane's overlap report does not name it" % f
+    out += ["%s: the script's merge found a conflict; the lane's overlap report does not flag it" % f     # n236
             for f in sorted(mine - set(lane_files))]
     return out or ["the lane's overlap report and the script's merge agree"]
 
@@ -2514,8 +2518,11 @@ def check_lines(recs):
             na(i.get("round")), sum(1 for x in v.values() if x is True), len(v), na(i.get("landed")),
             na(i.get("conflicts")), ", ".join("%s %d/%d" % (k, h[0], h[1]) for k, h in sorted((i.get("hidden") or {}).items()))
             or "not scored"))
-    whys = ["%s %s" % (i.get("task"), i["check_why"]) for i in (kb or {}).get("items") or [] if i.get("check_why")]
-    whys += ["%s %s" % kv for i in (kc or {}).get("items") or [] for kv in sorted((i.get("check_why") or {}).items()) if kv[1]]
+    kbi, kci = (kb or {}).get("items") or [], (kc or {}).get("items") or []
+    many = len({i.get("run") for i in kbi}) > 1         # n236: a task that ran more than once names its round
+    whys = ["%s %s" % (i.get("label") if many else i.get("task"), i["check_why"]) for i in kbi if i.get("check_why")]
+    whys += ["%s%s %s" % (k, "-r%s" % i.get("round") if len(kci) > 1 else "", w) for i in kci
+             for k, w in sorted((i.get("check_why") or {}).items()) if w]
     if whys:
         L.append("- unverified, the lane's reason: " + ", ".join(whys))
     for name in ("c", "kc"):
@@ -2583,10 +2590,12 @@ def preflight(home, budget=None):
     repo = make_repo(home)
     tmp = tempfile.mkdtemp(prefix="lane-validate-pre-")
     try:
+        plans = {}
+
         def trial(name, job):
             path = os.path.join(tmp, name + ".json")
             write_json(path, dict(job, schema=JOB_SCHEMA, id="lv-pre-" + secrets.token_hex(3)))
-            rc, _plan, err = dry(path)
+            rc, plans[name], err = dry(path)
             return rc, err
         listed, refusals = {}, {}
         for t in PROBE_TYPES:
@@ -2630,7 +2639,10 @@ def preflight(home, budget=None):
             unproved = rc != 0 and refusal(err) == "check.unproved"
             rec["check_key"] = ("no" if re.search(r"\bcheck\b[^\n]*\bunknown\b", err) else
                                 "yes" if rc == 0 or unproved else "n/a")
-            if unproved:
+            said_ = get(plans.get("check"), "probes", "check")      # n231: the lane's word for this version's pass
+            if said_ in ("held", "owed", "failed"):
+                rec["probe_check"] = {"held": True, "owed": None, "failed": False}[said_]
+            elif unproved:
                 rec["probe_check"] = False
             elif rc == 0 and not rec["probe_check"]:
                 rec["probe_check"] = None       # owed: the dry run took the check, so a failed pass on file is another version's
@@ -2746,7 +2758,8 @@ def phase_figures(name, rec):
             "job_sec": sum(num(j.get("wall_sec")) or 0.0 for j in rec.get("jobs") or []) or None,
             "shard_sec": sum(num(s.get("seconds")) for s in shards if num(s.get("seconds")) is not None) or None,
             "states": [(s.get("state") or "n/a", s.get("reason") or "-") for s in shards if s.get("state") != "ok"
-                       and not (s.get("state") == "empty" and not s.get("reason"))]     # lv4: scored, no failure
+                       and not (name in ("b", "d") and s.get("state") == "empty" and not s.get("reason"))]
+            # lv4: scored in b and d, no failure; phase c scores no shard by its state (n228)
             + [("job " + (j.get("state") or "n/a"), j.get("refused") or "-") for j in rec.get("jobs") or []
                if j.get("state") != "ended"]}
 
@@ -3146,6 +3159,9 @@ def pre_lines(rec, steps):
                                 na(rec.get("probe_check"), "%s").replace("True", "yes").replace("False", "no")),
         "bubblewrap" if rec.get("sandbox") else "none")]
     out.append("day spent %s, day headroom %s" % (usd(num(rec.get("day_spent_usd"))), usd(num(rec.get("day_headroom_usd")))))
+    if not os.path.isabs(CHECK_PY):     # n236: phase k's check then runs whatever python3 the sandbox's PATH finds
+        out.append("check python3 from PATH: /usr/bin/python3 is absent, so phase k's check may not start "
+                   "where python3 is a version manager's shim")
     out += ["step (%s): %s" % (who, line) for who, _c, line in steps]
     out.append("preflight: %s" % ("%d step%s left" % (len(steps), "" if len(steps) == 1 else "s") if steps else "ready"))
     return "\n".join(out) + "\n"

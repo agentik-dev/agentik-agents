@@ -13,6 +13,7 @@ import json
 import math
 import os
 import queue
+import select
 import signal
 import subprocess
 import sys
@@ -159,6 +160,15 @@ def _end_group(child):
         pass
 
 
+def _signal_group(child, sig):
+    """`sig` to the shard's process group; False where the group is gone."""
+    try:
+        os.killpg(child.pid, sig)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
+
+
 def _seconds(n):
     return "%g" % n
 
@@ -302,7 +312,8 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
     rc = child.returncode
     text = got["result"]
     envelope = None if timed_out else got["envelope"]
-    billed = _cost(envelope)
+    # tw4 n233: a turn cut at its deadline after its own result line keeps the billed figure
+    billed = _cost(got["envelope"] if got.get("own") is True else envelope)
     record["stream"] = {"lines": got["lines"], "bad": got["bad"], "dropped": got["dropped"],
                         "turns": got["turns"]}
 
@@ -317,7 +328,7 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
                                           raw=text, key=secret)
     secret = None
 
-    if billed is None or timed_out:
+    if billed is None:
         cost_usd, estimated = float(grant_usd), True
         if state == "ok":
             reason = "no-cost"
@@ -449,32 +460,41 @@ def read_line(data, box, tree=None):
     return moved
 
 
-def _pump(fd, q):
-    """The reader thread: stdout's bytes cut at each newline; a line past PIECE is handed on in
-    pieces, each marked not whole."""
-    held = b""
-    try:
-        while True:
+def _pump(fd, q, done):
+    """The reader thread: stdout's bytes cut at each newline, a read's lines handed on as one
+    list into a bounded queue, so a fast stream waits in its pipe (n187); a line past PIECE is
+    handed on in pieces, each marked not whole. It leaves once `done` is set (n191)."""
+    held, poll = b"", select.poll()
+    poll.register(fd, select.POLLIN)
+
+    def put(item):
+        while not done.is_set():
             try:
-                chunk = os.read(fd, 65536)
+                return q.put(item, timeout=WAKE_SEC)
+            except queue.Full:
+                pass
+    try:
+        while not done.is_set():
+            try:
+                chunk = os.read(fd, 65536) if poll.poll(WAKE_SEC * 1000) else None
             except OSError:
                 chunk = b""
+            if chunk is None:
+                continue
             if not chunk:
                 break
             held += chunk
-            while True:
-                i = held.find(b"\n")
-                if i < 0:
-                    break
-                q.put((held[:i + 1], True))
-                held = held[i + 1:]
+            i = held.rfind(b"\n") + 1
+            items = [(x + b"\n", True) for x in held[:i].split(b"\n")[:-1]]
+            held = held[i:]
             if len(held) > PIECE:
-                q.put((held, False))
-                held = b""
+                items, held = items + [(held, False)], b""
+            if items:
+                put(items)
     finally:
         if held:
-            q.put((held, True))
-        q.put(None)
+            put([(held, True)])
+        put(None)
 
 
 def _feed(stdin, data):
@@ -495,18 +515,25 @@ def _read_turn(child, prompt, secret, timeout_sec, fd, *, tree=None, tick=None,
     counted and dropped), then parsed.
     The shard's thread wakes on a line or each WAKE_SEC, calls `tick` (the seconds it returns
     move the deadline), and ends the group at the deadline, on a stop or on the key."""
-    q = queue.Queue()
-    reader = threading.Thread(target=_pump, args=(child.stdout.fileno(), q), daemon=True)
+    q, done, backlog = queue.Queue(4), threading.Event(), collections.deque()
+    reader = threading.Thread(target=_pump, args=(child.stdout.fileno(), q, done), daemon=True)
     reader.start()
     feeder = threading.Thread(target=_feed, args=(child.stdin, prompt), daemon=True)
     feeder.start()
     needle = secret.encode() if secret else None
     box = {"lines": 0, "bad": 0, "dropped": 0, "turns": 0, "last": None, "ids": set(),
-           "envelope": None, "result": "", "leak": False, "timed_out": False, "seen": False}
+           "envelope": None, "result": "", "leak": False, "timed_out": False, "seen": False,
+           "own": None}
     size, carry, part, ended, eof = 0, b"", b"", False, False
     start, cut = 0, False     # the size where the line began; whether it is dropped
     deadline = time.monotonic() + timeout_sec
-    last_tick = time.monotonic()
+    last_tick = heard = time.monotonic()
+    kill_at = None
+
+    def end():
+        # review 1 F1: TERM now, the KILL owed at the grace, read at each wake, so stdout is
+        # still drained while the group ends
+        return time.monotonic() + GRACE_SEC if _signal_group(child, signal.SIGTERM) else None
     try:
         while True:
             # review 1 B2: each wait ends at the next tick, so `tick` is never late
@@ -521,12 +548,15 @@ def _read_turn(child, prompt, secret, timeout_sec, fd, *, tree=None, tick=None,
                     item = False
             else:
                 try:
-                    item = q.get(timeout=wait)
+                    # n187: one read's lines a list, the end of stdout None
+                    backlog.extend(() if backlog else q.get(timeout=wait) or [None])
+                    item = backlog.popleft()
                 except queue.Empty:
                     item = False
             if item is None:
                 eof = True
                 continue
+            heard = time.monotonic() if item else heard
             if item and not box["leak"]:
                 data, whole = item
                 if data.strip():
@@ -534,8 +564,7 @@ def _read_turn(child, prompt, secret, timeout_sec, fd, *, tree=None, tick=None,
                 if needle and needle in carry + data:
                     box["leak"] = True      # N1: the line is not written, the turn ends
                     if not ended:
-                        _end_group(child)
-                        ended = True
+                        kill_at, ended, heard = end(), True, time.monotonic()
                     continue
                 carry = data[-len(needle):] if needle else b""
                 box["lines"] += 1 if whole else 0
@@ -556,17 +585,28 @@ def _read_turn(child, prompt, secret, timeout_sec, fd, *, tree=None, tick=None,
                     part += data if len(part) < PIECE else b""
                     continue
                 line, part = (part + data if part else data), b""
-                if len(line) > PIECE * 2:
-                    box["bad"] += 1
+                if len(line) > PIECE * 2:   # n198: too long to parse; bad where its ends say so
+                    box["bad"] += line.strip()[:1] != b"{" or line.strip()[-1:] != b"}"
                 elif line.strip() and read_line(line.strip(), box, tree) and note is not None:
                     try:
                         note(turns=box["turns"], last=box["last"])
                     except Exception:   # noqa: BLE001 -- a view's fault never ends a turn
                         pass
+                if box["own"] is None and box["envelope"] is not None:
+                    # tw4 n233: a result line read before the lane ended the group is the
+                    # turn's own end, so its billed figure is all the turn spent
+                    box["own"] = not ended
+                    billed = _cost(box["envelope"]) if box["own"] else None
+                    if billed is not None and note is not None:
+                        try:
+                            note(billed=billed)
+                        except Exception:   # noqa: BLE001
+                            pass
             now = time.monotonic()
-            if now - last_tick >= WAKE_SEC and tick is None:
+            due = now - last_tick >= WAKE_SEC
+            if due and tick is None:
                 last_tick = now
-            elif now - last_tick >= WAKE_SEC:
+            elif due:
                 try:
                     extra = tick()
                 except Exception:   # noqa: BLE001
@@ -576,16 +616,30 @@ def _read_turn(child, prompt, secret, timeout_sec, fd, *, tree=None, tick=None,
                     deadline += extra
                 last_tick = time.monotonic()
             if ended:
+                # F1: the KILL once the child is gone or at the grace, as `_end_group` sends it
+                if kill_at is not None and (child.poll() is not None
+                                            or time.monotonic() >= kill_at):
+                    _signal_group(child, signal.SIGKILL)
+                    kill_at, heard = None, time.monotonic()
+                # n191: the group is gone; stdout a WAKE_SEC quiet after it is another's
+                if item is False and kill_at is None and child.poll() is not None \
+                        and time.monotonic() - heard >= WAKE_SEC:
+                    break
                 continue
             if stop is not None and stop.is_set():
-                _end_group(child)
-                ended = True
-            elif time.monotonic() > deadline:
+                kill_at, ended, heard = end(), True, time.monotonic()
+            elif due and time.monotonic() > deadline:   # n204: just after a tick, a call's in
                 box["timed_out"] = True
-                _end_group(child)
-                ended = True
+                kill_at, ended, heard = end(), True, time.monotonic()
     finally:
+        done.set()
         os.close(fd)
+        if kill_at is not None:     # F1: stdout's end came first, or a fault: the grace's rest
+            try:
+                child.wait(max(0.0, kill_at - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                pass
+            _signal_group(child, signal.SIGKILL)
         try:
             child.wait(None if ended else timeout_sec)
         except subprocess.TimeoutExpired:

@@ -89,7 +89,8 @@ def refuse(code, **kw):
            for sh in shards):
         obj["rc"] = 1
     if SCEN.get("overlap") is not None and len(job["shards"]) > 1:
-        obj["overlap"] = {"files": [{"path": p, "flagged": True} for p in SCEN["overlap"]]}'''),     # the lane's shape
+        obj["overlap"] = {"files": [{"path": p, "flagged": True} for p in SCEN["overlap"]]
+                          + [{"path": p, "flagged": False} for p in SCEN.get("unflagged", [])]}'''),     # the lane's shape
     (r'''    print(open(end).read().strip())
     sys.exit(0)''', r'''    got = json.load(open(end))
     print(json.dumps(got))
@@ -371,6 +372,13 @@ class CheckTest(Bench):
         self.assertIn("probe check yes", out)
         self.scenario(dict(CHECKED, status={"probe": {"ok": True, "cli_version": "2.1.0", "writer": {"ok": True}}}))
         self.assertIn("probe check owed", self.lv("preflight", "--home-dir", self.fixture)[1])   # lv5: no pass on file
+        # n231, n232: an ok pass of another version beside a dry run at exit 0 is owed, as the plan's probes say
+        for said, line in (("owed", "probe check owed"), ("held", "probe check yes"), ("failed", "probe check no")):
+            self.scenario(dict(CHECKED, plan_check=said))
+            self.assertIn(line, self.lv("preflight", "--home-dir", self.fixture)[1], said)
+        not_ok = {"probe": {"ok": True, "cli_version": "2.1.0", "writer": {"ok": True}, "check": {"ok": False}}}
+        self.scenario(dict(CHECKED, status=not_ok))         # a lane whose plan has no probes: the dry run took it
+        self.assertIn("probe check owed", self.lv("preflight", "--home-dir", self.fixture)[1])
         self.assertTrue(LV.check_ready({"check_key": "yes", "probe_check": None}))    # the lane makes it at the job's start
         self.assertFalse(LV.check_ready({"check_key": "yes", "probe_check": False}))
         self.scenario({})
@@ -379,14 +387,14 @@ class CheckTest(Bench):
 
     def test_comparison_with_the_check(self):
         self.scenario(dict(CHECKED, several=True, files=SLICE_FILES,
-                           overlap=["tidepool/station.py", "tidepool/text.py"],
+                           overlap=["tidepool/station.py", "tidepool/text.py"], unflagged=["tidepool/summary.py"],
                            # al21b: 3 failed rounds after a pass that changed the tree is 4 check runs, why `rounds`
                            verify={"b2": {"proof": "unverified", "why": "rounds", "rounds": 4,
                                           "commands": check_cmds([["python3", "-m", "unittest"]], 1)}}))
         rc, out, err = self.run_lv("--budget-usd", "50", "--only", "b", "--only", "check", "--repeat", "1")
         self.assertEqual(rc, 0, err + out[-800:])
         kb = {i["task"]: i for i in self.phase("kb")["items"]}
-        self.assertEqual(len(kb), 8)
+        self.assertEqual(sorted(kb), ["b1", "b2", "b3", "b4", "b5", "b6"])     # n235: b7 and b8 left out
         self.assertEqual((kb["b1"]["verified"], kb["b2"]["verified"], kb["b2"]["check_rounds"], kb["b2"]["check_why"]),
                          (True, False, 4, "rounds"))
         self.assertEqual((kb["b1"]["check_rounds"], kb["b1"]["check_why"]), (1, None))   # no `why` on a verified shard
@@ -403,8 +411,32 @@ class CheckTest(Bench):
         jobs = [json.load(open(os.path.join(self.out, "raw", f))) for f in os.listdir(os.path.join(self.out, "raw"))
                 if f.endswith(".job.json")]
         checks = [j["check"] for j in jobs if "check" in j]
-        self.assertEqual(len(checks), 9)
+        self.assertEqual(len(checks), 7)
         self.assertTrue(all(isinstance(c, dict) and c["commands"][0][:3] == [LV.CHECK_PY, "-m", "unittest"] for c in checks))
+        if os.access("/usr/bin/python3", os.X_OK):      # n236: the check names the absolute path, never a shim
+            self.assertEqual(checks[0]["commands"][0][0], "/usr/bin/python3")
+
+    def test_the_reads_of_overlap_and_reason(self):
+        """n236: a conflict the lane did not flag reads `does not flag it`; a reason names its round where
+        a task ran more than once; a bare python3 is said by preflight."""
+        self.assertEqual(LV.overlap_lines({"lane_overlap": [], "conflict_files": ["tidepool/station.py"]}),
+                         ["tidepool/station.py: the script's merge found a conflict; the lane's overlap report "
+                          "does not flag it"])
+        kb = {"items": [{"task": "b2", "label": "b2-r%d" % n, "run": n, "check_why": "rounds"} for n in (1, 2)]}
+        kc = {"items": [{"round": n, "check_why": {"c1": "rounds", "c2": None}} for n in (1, 2)]}
+        self.assertIn("- unverified, the lane's reason: b2-r1 rounds, b2-r2 rounds, c1-r1 rounds, c1-r2 rounds",
+                      LV.check_lines({"kb": kb, "kc": kc}))
+        kb["items"].pop()
+        kc["items"].pop()
+        self.assertIn("- unverified, the lane's reason: b2 rounds, c1 rounds", LV.check_lines({"kb": kb, "kc": kc}))
+        rec = {"types": {}, "steps": []}
+        self.assertNotIn("python3", LV.pre_lines(rec, []))
+        was = LV.CHECK_PY
+        try:
+            LV.CHECK_PY = "python3"
+            self.assertIn("check python3 from PATH: /usr/bin/python3 is absent", LV.pre_lines(rec, []))
+        finally:
+            LV.CHECK_PY = was
 
     def test_check_unproved_at_the_run_reads_na(self):
         """Review 1 note 1 g: a kb or kc job refused check.unproved at the run is n/a, not exit 3."""
@@ -597,6 +629,16 @@ class OperationsTest(Bench):
         self.assertNotIn("FAILED", sec)
         self.assertEqual(len(self.starts()), 3)
 
+    def test_a_stop_reads_the_signal_alone(self):
+        """n231, n232: a shard the job's hard bound ended (`signal:bound`), or one with no reason, is no stop."""
+        for reason, seen in (("signal:bound", "failed signal:bound"), (None, "failed -")):
+            self.scenario(dict(OPS, stop_reason=reason))
+            shutil.rmtree(self.out, ignore_errors=True)
+            lines, _sec = self.ops()
+            stop = lines["stop in the middle of a turn"]
+            self.assertIs(stop["ok"], False, reason)
+            self.assertIn(seen, stop["seen"], reason)
+
     def test_a_process_left_is_a_failure(self):
         self.scenario(dict(OPS, leave=True))
         lines, sec = self.ops()
@@ -731,6 +773,13 @@ class JudgedTest(Bench):
         self.assertIn("it wrote a notes file the task never named", sec)
         self.assertNotIn("judge/", rep)
         self.assertEqual(self.summary(rep)["judged"]["out-of-scope"], 2)
+
+    def test_no_failed_run_is_nothing_to_judge(self):
+        """n230: a `to-judge.json` that names no run asks nothing of the driving session."""
+        os.makedirs(self.out)
+        LV.write_json(os.path.join(self.out, "to-judge.json"), {"schema": LV.JUDGE_SCHEMA, "runs": []})
+        self.assertEqual(LV.judged_lines(self.out),
+                         (["- nothing to judge: no writing run of b, kb or d failed"], None))
 
 
 class JudgedCopyTest(Bench):
@@ -896,6 +945,8 @@ class PageTest(unittest.TestCase):
         self.assertFalse(held[0].startswith("|"))
         self.assertNotIn("\u2014", page)
         self.assertIn("is held by the budget", page)                     # review 1 note 7
+        self.assertIn("is measured on a new `--out` folder", page)        # n232: a resume runs no preflight
+        self.assertIn("phase b's jobs are refused `probe.fail` after a1 to a4", page)     # n227
         for w in ("n/a: the lane has no mend type", "COPY_MIN", "stopped by its cap", "seen: refused"):
             self.assertIn(w if w != "COPY_MIN" else "20 characters", page)
 

@@ -157,11 +157,11 @@ class ServerTest(unittest.TestCase):
         many = CT.config(python=PY, tool_dir=self.dir, shown=["c"] * 20, cap_sec=600)
         self.assertEqual(many["mcpServers"]["lane"]["timeout"], self.timeout)
 
-    def test_a_line_that_is_no_object_is_answered_parse_error(self):
-        self.proc.stdin.write(b"[1, 2]\n")
+    def test_a_line_that_is_no_object_is_answered_invalid_request(self):
+        self.proc.stdin.write(b"[1, 2]\n")    # tw2 n181: valid JSON, no request
         self.proc.stdin.flush()
         got = self.hear()
-        self.assertEqual((got["id"], got["error"]["code"]), (None, -32700))
+        self.assertEqual((got["id"], got["error"]["code"]), (None, -32600))
         self.say({"jsonrpc": "2.0", "id": 3, "method": "ping"})
         self.assertEqual(self.hear()["id"], 3)
 
