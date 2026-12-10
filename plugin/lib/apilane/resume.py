@@ -144,6 +144,16 @@ def _int(v):
     return v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v < 10 ** 6 else 0
 
 
+def _rounds(v, cp):
+    """The rounds a helper made, from its record's `verify` and its run's checkpoint. Review 1
+    B4: a cut turn's round (or one cut before its commit) is no round made; n282: an explicit
+    `rounds` is read as it is, but for a 0 (the lane's default in an error record, n309), which
+    is read so only where `why` is `state:timeout`."""
+    if "rounds" in v and (_int(v["rounds"]) or v.get("why") == "state:timeout"):
+        return _int(v["rounds"])
+    return max(_int(cp.get("round")) - (1 if cp.get("phase") in ("turn", "screen") else 0), 0)
+
+
 def failed_check(roots, evs, run_id, v):
     """The helper's last failing check (review 1 B5): its end record's last command where it
     ended, else the last `check.end` event of its own (a kill between rounds), where that exited
@@ -220,7 +230,10 @@ def section(old_id, repo, since, tip, cut, rounds, bad, turn=True):
     paths = []
     if tip:
         try:
-            paths = [_write.shown(p) for p in _write.branch_paths(repo, since, tip) or []]
+            # n311: three dots, the tip's own change since it met `since`
+            rc, out, _e = _write.git(repo, "merge-base", since, tip) if since else (1, b"", b"")
+            met = out.decode().strip() if rc == 0 else since
+            paths = [_write.shown(p) for p in _write.branch_paths(repo, met, tip) or []]
         except Exception:   # noqa: BLE001 -- git cannot say; the section names none
             paths = []
         made = ", after %d round%s already made" % (rounds, "" if rounds == 1 else "s") \
@@ -329,10 +342,7 @@ def plan(roots, fid, *, alive, budget_usd=None, only=None, prompt=None):
         turn = rec.get("state") == "running"
         v = w.get("verify") if isinstance(w.get("verify"), dict) else {}
         cp = rec.get("checkpoint") if isinstance(rec.get("checkpoint"), dict) else {}
-        # review 1 B4: a cut turn's round (or one cut before its commit) is no round made
-        # n282: an explicit `rounds` (0 for a timed-out turn) is read as it is
-        rounds = _int(v["rounds"]) if "rounds" in v else max(_int(cp.get("round")) - (
-            1 if cp.get("phase") in ("turn", "screen") else 0), 0)
+        rounds = _rounds(v, cp)
         bad = failed_check(roots, evs, run_id, v)
         # review 1 F1: in a resume, the paths since the first job's base and the rounds of the
         # whole chain, so the one section says all that is on the branch

@@ -279,24 +279,25 @@ def check_plan(job, lane, roots, refusals=None, start=None):
     out = {"wall_sec": wall, "memory_mb": memory, "rounds": rounds, "jobs": cjobs,
            "env": sorted((c.get("env") or {}).keys()), "bound_sec": sec, "shards": shards}
     if start is not False and check_on_file(roots) == []:
-        check_starts(job, roots, out, refusals=refusals, start=start)
+        check_starts(job, roots, out, refusals=refusals, start=start, keep=True)
     return out
 
 
 _STARTED = {}     # n294: the starts that passed, each taken once by the next alike in-process
 
 
-def check_starts(job, roots, ck, *, refusals=None, start=None):
+def check_starts(job, roots, ck, *, refusals=None, start=None, keep=False):
     """Al28: each distinct resolved command of `ck`, the plan's `check`, started once in the
     runner's sandbox (`check.start`: the platform's own wall, never a stand-in a run was given,
     a temporary folder that holds an empty placeholder for each path tracked at the shard's base,
     cut at `check.START_SEC`, its output discarded); an exit of 126 or 127 with no cut is
     `check.start`, the command could not start there. Any other exit, a cut and a refusal of the
     runner pass. Where the base is not read, or tracks more than `check.START_PATHS` paths, its
-    shards' commands are not started: the plan passes, as where nothing is proved. N294: a start
-    that passed is kept in `_STARTED` for the next call in this process with the same start,
-    command, base and caps (the CLI's run after its plan), which takes it in place of a second
-    start; a refused start is never kept."""
+    shards' commands are not started: the plan passes, as where nothing is proved. N294: with
+    `keep` (`check_plan`'s call alone, tw28 review 1 note 1) a start that passed is kept in
+    `_STARTED` for the next call in this process with the same start, command, base and caps (the
+    CLI's run after its plan), which takes it in place of a second start; a refused start, or one
+    that returned None (note 2), is never kept."""
     from apilane import check as _check
     if start is None:
         start = _check.start
@@ -324,7 +325,7 @@ def check_starts(job, roots, ck, *, refusals=None, start=None):
             if isinstance(rec, dict) and not rec.get("cut") and rec.get("exit") in (126, 127):
                 _refuse(refusals, FanoutError("check.start", command=_check.shown_bytes(argv),
                                               exit=rec["exit"]))
-            else:
+            elif keep and rec is not None:
                 _STARTED[key] = True
 
 
