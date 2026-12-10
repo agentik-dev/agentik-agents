@@ -45,6 +45,8 @@ GONE = "is gone or moved"   # al21b review 2 B2: the refusal's words, read by `g
 SIZE_CAP = 50 * 1024 * 1024   # adv-commit B5: a changed file over it is refused, never read
 CHUNK = 1024 * 1024           # the screen reads a file this much at a time
 UNION_RE = re.compile(rb"(?:^|\s)merge=union(?:\s|$)")
+BLANK_RE = re.compile(rb"[ \t\r\n]+")      # n271: git's blanks in an attributes line, no other
+STATE_RE = re.compile(rb"[-!]?[A-Za-z0-9_.][-A-Za-z0-9_.]*(?:=.*)?\Z", re.S)   # a name git takes
 LIST_CAP = 64 * 1024     # a list's bytes read, at most, as the session plugin reads one
 
 
@@ -805,10 +807,21 @@ def unions(tree, changed):
             st = os.fstat(fh.fileno())
             if not stat.S_ISREG(st.st_mode) or st.st_size > SIZE_CAP:
                 continue
-            lines = fh.read().splitlines()
-        if any(UNION_RE.search(l) for l in lines if not l.strip().startswith(b"#")):
+            lines = fh.read().split(b"\n")
+        if any(_union_line(l) for l in lines):
             bad.append(rel)
     return bad
+
+
+def _union_line(line):
+    """n271: whether git reads `merge=union` in one attributes line. Git drops a whole line with
+    a name it refuses, so a trailing `# note` sets nothing; a quoted pattern is read as before."""
+    words = BLANK_RE.split(line.strip(b" \t\r\n"))
+    if not words[0] or words[0].startswith(b"#"):
+        return False
+    if words[0].startswith(b'"'):
+        return bool(UNION_RE.search(line))
+    return b"merge=union" in words[1:] and all(STATE_RE.match(w) for w in words[1:])
 
 
 def _control(rel):
