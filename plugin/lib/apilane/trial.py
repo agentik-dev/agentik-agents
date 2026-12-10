@@ -139,13 +139,13 @@ def files_of(repo, from_sha, head, paths=None):
     the count of patch sections whose header could not be read (n173); `spans` None where
     the file has no hunk (a binary, a mode change), which reads as changed whole. Each patch
     section is paired to its raw entry by its own header (B1); a raw entry no section names
-    reads changed whole with `paired` False. Where git cannot say, each of the record's `paths`
-    reads as changed whole."""
+    reads changed whole with `paired` False. Where git cannot say, each of the record's `paths`,
+    read back to its raw name (n342), reads as changed whole."""
     from apilane import write as _write
     rc1, raw, _e = _write.git(repo, *(RAW + (from_sha, head, "--")))
     rc2, patch, _e = _write.git(repo, *(DIFF + (from_sha, head, "--")))
     if rc1 != 0 or rc2 != 0:
-        return {p: (None, set(), False) for p in paths or ()}, 0
+        return {_raw(p): (None, set(), False) for p in paths or ()}, 0
     hunks, bad = _hunks(patch)
     out = {}
     for raw_name in _raw_names(raw):
@@ -159,6 +159,20 @@ def files_of(repo, from_sha, head, paths=None):
         else:
             out[name] = ([_span(s, c) for s, c, _h in got], {h for _s, _c, h in got if h}, True)
     return out, bad
+
+
+SHOWN_RE = re.compile(r"\\(?:x([0-9a-f]{2})|u([0-9a-f]{4}))")
+
+
+def _raw(name):
+    """n342: a record's shown name read back as its raw name, each escape `write.shown` writes
+    the character it stands for, so the helpers' files are keyed alike."""
+    from apilane import write as _write
+
+    def back(m):
+        c = chr(int(m.group(1) or m.group(2), 16))
+        return c if _write.shown(c) != c else m.group()
+    return SHOWN_RE.sub(back, name)
 
 
 def _meet(a, b):
