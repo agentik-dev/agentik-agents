@@ -443,7 +443,14 @@ def proof_text(w):
                else "exit %s" % bad.get("exit"))
         # review 2 note 3: a refusal with no command's number names no argv
         out += " %s %s" % (argv_text(bad["argv"]), how) if bad.get("argv") else " " + how
+        if str(v.get("why")).startswith("check-no-start:"):     # al27 R5: the two ways through
+            out += ": " + NO_START_LINE
     return out
+
+
+NO_START_LINE = ("the command could not start in the sandbox, which reads the job's dirs and the "
+                 "command's folder: name an absolute path to a self-contained binary, or add the "
+                 "tool's folders to the job's dirs")
 
 
 def overlap_lines(obj):

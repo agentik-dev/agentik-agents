@@ -33,8 +33,9 @@ NOT_CLAIMED = ("`verified` says that the named commands exited 0 on the committe
 # The `why` values written outside `verify.WHYS`: `state:<state>` and `check-wrote:<refusal>`
 # by verify.py's steps (`done(rec, "state:%s" ...)`, `done(crec, "check-wrote:%s" ...)`);
 # `check-refused:<code>` (a refusal of the lane's runner, no mend turn) and `git` (the commit
-# refused for git's held lock) are the fix round's of review 1 (B2, B5), listed here by hand.
-WHY_MORE = ("state:", "check-wrote:", "check-refused:", "git")
+# refused for git's held lock) are the fix round's of review 1 (B2, B5), listed here by hand;
+# `check-no-start:<exit>` is al27's (a command never seen start that exits 126 or 127).
+WHY_MORE = ("state:", "check-wrote:", "check-refused:", "check-no-start:", "git")
 
 
 def readme():
