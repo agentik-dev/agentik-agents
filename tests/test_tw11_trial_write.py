@@ -132,6 +132,96 @@ class KillTest(Direct):
         self.assertEqual(sent, [])
 
 
+# -- n172: the configuration the trial reads -----------------------------------------------------
+
+class ConfigTest(Direct):
+    def mark_filter(self):
+        return ('[filter "mark"]\n\tclean = touch %s/clean; cat\n\tsmudge = touch %s/smudge; '
+                'cat\n[merge "mine"]\n\tdriver = touch %s/driver; false\n'
+                % (self.marks, self.marks, self.marks))
+
+    def test_n172_submodule_recurse_with_a_submodules_own_filter_runs_no_command(self):
+        sub = os.path.join(self.root, "subsrc")
+        os.makedirs(sub)
+        al9b.put(os.path.join(sub, "s.txt"), "s\n")
+        al9b.put(os.path.join(sub, ".gitattributes"), "* filter=mark merge=mine\n")
+        self.git("init", "-q", "-b", "main", cwd=sub)
+        self.git("add", "s.txt", ".gitattributes", cwd=sub)
+        self.git("commit", "-q", "-m", "sub", cwd=sub)
+        self.git("-c", "protocol.file.allow=always", "submodule", "add", "-q", sub, "sub")
+        self.git("commit", "-q", "-m", "with sub")
+        self.two()
+        with open(os.path.join(self.repo, ".git", "modules", "sub", "config"), "a") as fh:
+            fh.write(self.mark_filter())
+        self.git("config", "submodule.recurse", "true")
+        rec = self.trial()
+        self.assertEqual((rec.get("skipped"), rec["merged"]), (None, ["h1", "h2"]), rec)
+        self.assertEqual(self.marked(), [])
+
+    def test_n172_a_planted_config_worktree_in_a_stale_admin_dir_runs_no_command(self):
+        self.two()
+        self.git("config", "extensions.worktreeConfig", "true")
+        al9b.put(os.path.join(self.repo, ".git", "info", "attributes"),
+                 "*.txt filter=mark merge=mine\n")
+        admin = os.path.join(self.repo, ".git", "worktrees", "c1-trial")
+        al9b.put(os.path.join(admin, "config.worktree"), self.mark_filter())
+        rec = self.trial()
+        self.assertEqual(self.marked(), [])
+        self.assertIn((rec.get("skipped"), rec["merged"]),
+                      (("taken", []), (None, ["h1", "h2"])), rec)
+
+    def test_n172_a_case_folded_trial_folder_skips_taken(self):
+        folded = os.path.join(self.repo, ".claude", "worktrees", "C1-TRIAL")
+        os.makedirs(folded)
+        if not os.path.exists(self.tree()):
+            self.skipTest("this volume does not fold case")
+        self.two()
+        rec = self.trial()
+        self.assertEqual(rec["skipped"], "taken", rec)
+        self.assertTrue(rec["taken"].endswith("/C1-TRIAL"), rec)
+        self.assertNotIn("c1-trial", self.branches())
+
+    def test_n172_xfuncname_by_a_helpers_attributes_does_not_steer_the_headings(self):
+        self.git("config", "diff.mark.xfuncname", "^NOTHING-MATCHES$")
+
+        def w(line, text):
+            def f(tree):
+                al9b.put(os.path.join(tree, ".gitattributes"), "m.py diff=mark\n")
+                edit(tree, "m.py", line, text)
+            return f
+        _r, obj = self.run_job({1: w(2, "    a = 10"), 2: w(4, "    c = 30")})
+        f = self.file_of(obj, "m.py")
+        self.assertEqual((f["headings"], f["flagged"]), (["def f():"], True), f)
+        self.assertEqual(self.marked(), [])
+
+    def test_n172_a_repo_path_with_a_newline_reads_its_stale_registration(self):
+        repo = os.path.join(self.root, "a\nb")
+        os.makedirs(repo)
+        al9b.put(os.path.join(repo, "n.txt"), al23.TEN)
+        self.git("init", "-q", "-b", "main", cwd=repo)
+        self.git("add", "n.txt", cwd=repo)
+        self.git("commit", "-q", "-m", "base", cwd=repo)
+        self.two(repo)
+        tree = self.tree(repo)
+        self.git("worktree", "add", "-q", "-b", "c1-trial", tree, "main", cwd=repo)
+        import shutil
+        shutil.rmtree(tree)
+        self.git("update-ref", "-d", "refs/heads/c1-trial", cwd=repo)
+        self.assertTrue(T._registered(repo, tree))
+        rec = self.trial(repo)
+        self.assertEqual(rec["skipped"], "taken", rec)
+        self.assertNotIn("c1-trial", self.git("branch", "--format=%(refname:short)", cwd=repo))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "APFS refuses non-UTF-8 names")
+    def test_n172_non_utf8_names_merge_and_read(self):
+        name = os.fsdecode(b"\xff.txt")
+        self.branch("h1", lambda t: al9b.put(os.path.join(t, name), "one\n"))
+        self.branch("h2", lambda t: al9b.put(os.path.join(t, name), "two\n"))
+        rec = self.trial()
+        self.assertEqual((rec["merged"], rec["conflicts"]),
+                         (["h1"], [{"branch": "h2", "paths": [name]}]), rec)
+
+
 # -- n208: the second phase's overlap event ------------------------------------------------------
 
 class EventTest(Direct):
