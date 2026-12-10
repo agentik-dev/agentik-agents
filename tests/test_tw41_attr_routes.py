@@ -201,6 +201,17 @@ class OverlapLiteralTest(S.Screen):
         self.assertEqual([(f["path"], f["helpers"]) for f in got["files"]],
                          [("a\\u200bb.txt", ["c1", "c2"])], got)
 
+    def test_one_helpers_two_names_shown_alike_are_never_its_own_overlap(self):
+        # review 1 F1: two files of one helper that show alike share a key, never an overlap
+        for name in ["a\u2028b.txt", "a\\u2028b.txt"]:   # the character, then its escape's text
+            self.put(name, "x\n")
+        rec = self.settle()
+        self.assertEqual(rec["commit"], "ok", rec)
+        c1 = {"branch": "c1", "head": rec["head"], "paths": rec["paths"]}
+        self.assertEqual(T.overlap(self.repo, self.base, [c1])["files"], [])
+        idle = {"branch": "c2", "head": self.base, "paths": []}
+        self.assertEqual(T.overlap(self.repo, self.base, [c1, idle])["files"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
