@@ -735,7 +735,7 @@ class _Run(object):
     def write_live(self, ended=None):
         """One rename; the caller holds self.cond. n217: on a shard's thread a fault of the write
         raises nothing, its temp file removed and the record left as it was; the lane's own
-        thread keeps the raise."""
+        thread, the one `go` runs on (n249), main or not, keeps the raise."""
         if self.closed:
             return
         folder = os.path.dirname(self.live)
@@ -752,7 +752,7 @@ class _Run(object):
                 os.close(fd)
             os.replace(tmp, self.live)
         except OSError:
-            if threading.current_thread() is threading.main_thread():
+            if threading.current_thread() is getattr(self, "lane_thread", threading.main_thread()):
                 raise
             try:
                 os.unlink(tmp)
@@ -971,6 +971,7 @@ class _Run(object):
         job = self.job
         floors = _floors(job)
         asks = pools.wants(job.max_shard_usd, job.budget_usd, floors)
+        self.lane_thread = threading.current_thread()     # n249: write_live's raise is this one's
         with self.cond:
             self.write_live()
         for n, (slot, asked) in enumerate(zip(slots, asks)):
@@ -1028,11 +1029,19 @@ class _Run(object):
                                                if s.state != "queued"),
                                    timeout=STOP_GRACE_SEC)
                 # under the lock, as the late thread's guard reads it (review 1 B1): one end
+                late = []
                 for slot in slots:
                     if slot.state != "queued" and slot.result is None:
                         slot.result = ShardResult(slot.shard.label, slot.shard.type,
                                                   "failed", slot.grant, True, None,
                                                   "signal:%s" % self.signame, slot.model)
+                        if not slot.booked:
+                            slot.booked = True
+                            late.append(slot)
+            for slot in late:   # n320: booked at its grant, its grant released, and its end said
+                self._book(slot, slot.result)
+                self.emit("shard.end", run=slot.run, **slot.result._asdict())
+                self.shard_end(slot)
             for slot in slots:
                 if slot.state == "queued":
                     slot.booked = True
@@ -1450,9 +1459,12 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
                         tried = _trial_of(job, ws[0], done, ctx, lock, roots, value, state,
                                           p.get("check") is not None)
                     except Exception as e:  # noqa: BLE001 -- n244: as a raise in it (n202)
-                        tried = _trial_error(job, ws[0], base or ws[0]["from_sha"], [  # n304
-                            {"branch": b} for _l, b in _kept(job)] + [
-                            {"branch": r["branch"]} for _s, r in done], e)
+                        try:    # n319: in `_merges`' order, as the trial takes them
+                            helpers = _merges(job, done)
+                        except Exception:   # noqa: BLE001 -- n304: the kept, then the committed
+                            helpers = [{"branch": b} for _l, b in _kept(job)] + [
+                                {"branch": r["branch"]} for _s, r in done]
+                        tried = _trial_error(job, ws[0], base or ws[0]["from_sha"], helpers, e)
                     finally:
                         state.trial_phase(None)
                     _progress.trial(events, tried)
