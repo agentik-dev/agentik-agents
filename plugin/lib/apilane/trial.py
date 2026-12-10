@@ -388,6 +388,10 @@ def _run(rec, tried, *, job, repo, from_sha, helpers, lock, home, key, ctx, chec
     for h in helpers:
         if halt():
             break
+        keys = routed(tree)     # tw15 F1: a merged helper's file can define what an include names
+        if keys:
+            rec["head"] = _write.head(tree) or from_sha
+            return skip("config", keys=keys)
         try:
             _merge_one(rec, tree, h["branch"], lock)
         except Exception as e:      # review 2 B1: the branch is recorded before the raise goes on

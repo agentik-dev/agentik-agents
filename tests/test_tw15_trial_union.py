@@ -31,7 +31,8 @@ def g(cwd, *a):
                           ).stdout.decode().strip()
 
 
-class Union(unittest.TestCase):
+class Fixture(unittest.TestCase):
+    """A throwaway repo, its two helpers' branches and the trial over them."""
 
     def setUp(self):
         self.d = os.path.realpath(tempfile.mkdtemp())
@@ -66,6 +67,9 @@ class Union(unittest.TestCase):
                     run_dir=os.path.join(self.d, "run"), **kw)
         with open(os.path.join(rec["worktree"], "m.py")) as fh:
             return rec, fh.read()
+
+
+class Union(Fixture):
 
     def test_a_helpers_union_is_a_conflict(self):
         """p_union.py union: merged both, no conflict, m.py `x = 2\\nx = 3\\n`."""
@@ -138,6 +142,26 @@ class Union(unittest.TestCase):
         self.assertEqual(rec["conflicts"], [{"branch": "c1-02", "paths": ["m.py"]}])
         self.assertEqual(text, "LIMIT = 20\n")
 
+
+class Configured(Fixture):
+    """Review 1: no configuration a helper can reach joins a conflict either."""
+
+    def test_f1_a_driver_a_merged_helper_defines_is_refused_before_the_next_merge(self):
+        """p_inc.py: the repository's `include.path` names a file in the trial's worktree, absent
+        when the trial reads its configuration; c1-01 commits it, `merge.joiner.driver = true`,
+        and `*.py merge=joiner`. Before the fix: merged both, m.py `x = 2\\n`, c1-02's change lost."""
+        self.base({"m.py": "x = 1\n"})
+        self.helper("c1-01", {"m.py": "x = 2\n", ".gitattributes": "*.py merge=joiner\n",
+                              "x.cfg": "[merge \"joiner\"]\n\tdriver = true\n"})
+        self.helper("c1-02", {"m.py": "x = 3\n"})
+        g(self.repo, "config", "include.path",
+          os.path.join(self.repo, ".claude", "worktrees", "c1-trial", "x.cfg"))
+        rec, text = self.trial(check=None)
+        self.assertEqual((rec["merged"], rec["conflicts"]), (["c1-01"], []))
+        self.assertEqual((rec.get("skipped"), rec.get("keys")), ("config", ["merge.joiner.driver"]))
+        self.assertEqual((rec["untried"], rec["verify"]["why"]), (["c1-02"], "skipped:config"))
+        self.assertEqual(rec["head"], g(rec["worktree"], "rev-parse", "HEAD"))
+        self.assertEqual(text, "x = 2\n")
 
 if __name__ == "__main__":
     unittest.main(argv=sys.argv[:1] + sys.argv[1:], verbosity=1)
