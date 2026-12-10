@@ -12,7 +12,6 @@ is the lane's own body run by this interpreter's system twin, every folder a thr
   command index.
 """
 import os
-import select
 import shutil
 import sys
 import tempfile
@@ -36,8 +35,7 @@ class NoMethodTest(unittest.TestCase):
                                               cap_sec=5))
 
     def quiet(self, sec=0.5):
-        r, _w, _x = select.select([self.srv.proc.stdout], [], [], sec)
-        return not r
+        return self.srv.quiet(sec)
 
     def test_an_id_with_no_method_is_an_invalid_request(self):
         self.srv.raw(b'{"jsonrpc":"2.0","id":3}\n')
