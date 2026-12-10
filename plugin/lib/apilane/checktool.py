@@ -45,6 +45,7 @@ WINDOW = CALLS          # n178: the request numbers a tick reads, past the one t
 SERVER = r'''
 import json, os, select, stat, sys, time, secrets
 d, own, about = sys.argv[1], int(sys.argv[2]) / 1000.0, sys.argv[3]
+CAP = @CAP@
 SCHEMA = {"type": "object", "additionalProperties": False, "properties": {"commands": {
     "type": "array", "items": {"type": "integer", "minimum": 0},
     "description": "indexes of the commands to run, from 0; omit it to run them all"}}}
@@ -101,17 +102,21 @@ def answer(rid, nonce, k):
         return None
     return text(str(got.get("text")), got.get("error"))
 def call(rid, args):
-    n[0] += 1
-    k, nonce = n[0], secrets.token_hex(16)
+    k, nonce = n[0] + 1, secrets.token_hex(16)
+    body = {"n": k, "nonce": nonce, "commands": args.get("commands")}
+    if len(json.dumps(body).encode()) > CAP:    # the lane reads no more: refused here at once
+        return send({"jsonrpc": "2.0", "id": rid, "result": text(
+            "refused: request: over %d bytes; nothing ran" % CAP, True)})
     try:
         os.unlink(os.path.join(d, "response-%d.json" % k))
     except OSError:
         pass
     try:
-        put("request-%d.json" % k, {"n": k, "nonce": nonce, "commands": args.get("commands")})
-    except OSError as e:
+        put("request-%d.json" % k, body)
+    except OSError as e:    # no request written, so its number is not taken
         return send({"jsonrpc": "2.0", "id": rid, "result": text(
             "refused: the lane's folder: %s" % e.strerror, True)})
+    n[0] = k
     end = time.time() + own if own > 0 else None
     while True:
         got = answer(rid, nonce, k)
@@ -162,7 +167,7 @@ while True:
         one(held.pop(0))
     if not feed(None):
         break
-'''
+'''.replace("@CAP@", str(CAP))
 
 
 def about(shown):
@@ -302,12 +307,14 @@ class Serve(object):
         the seconds since the last tick a call was waiting or running."""
         now = self.clock()
         with self.lock:
-            spent, self.banked = self.banked, 0.0
+            spent = 0.0
             if self.active is not None:
                 spent += now - max(self.active, self.last)
             self.prev, self.last = self.last, now
         if self.fd is not None and self.ended is not None and not self.ended.is_set():
             self._scan()
+        with self.lock:     # review 1 F1: after the scan, so a pickup's wait moves this deadline
+            spent, self.banked = spent + self.banked, 0.0
         return max(0.0, spent)
 
     def _answer(self, n, nonce, text, error=True):
@@ -361,6 +368,10 @@ class Serve(object):
                 continue
             self.expected += 1
             if self._cancelled(n, nonce):     # n179: never read by the lane, so never run
+                continue
+            if busy and self.running is not None and self.running[2].is_set():
+                self._answer(n, nonce, "refused: busy: a cancelled check of yours is being "
+                             "ended; call again shortly")
                 continue
             if busy:    # review 1 B3: answered at once, its number taken, not one of the 20
                 self._answer(n, nonce, "refused: busy: a check of yours is running; call again "

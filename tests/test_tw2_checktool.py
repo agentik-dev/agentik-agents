@@ -89,6 +89,31 @@ class Lane(unittest.TestCase):
             time.sleep(0.02)
         return None
 
+    def live(self, own_ms=None):
+        """The real server on this lane's folder, with the lane ticking on a thread."""
+        conf = CT.config(python=PY, tool_dir=os.path.realpath(self.dir), shown=["a", "b"],
+                         cap_sec=5, own_ms=own_ms)
+        srv = Server(self, conf)
+        halt = threading.Event()
+
+        def ticks():
+            while not halt.is_set():
+                self.serve.tick()
+                time.sleep(0.05)
+        t = threading.Thread(target=ticks, daemon=True)
+        t.start()
+        self.addCleanup(t.join)
+        self.addCleanup(halt.set)
+        return srv
+
+    def call(self, srv, rid, commands, sec=10):
+        """(seconds, text) of one `tools/call` through the real server."""
+        srv.say({"jsonrpc": "2.0", "id": rid, "method": "tools/call",
+                 "params": {"name": "check", "arguments": {"commands": commands}}})
+        t0 = time.monotonic()
+        got = srv.hear(sec)
+        return time.monotonic() - t0, got["result"]["content"][0]["text"]
+
     def blocking(self):
         """A work that runs until its stop is set; (started, ended) events."""
         go, done = threading.Event(), threading.Event()
@@ -230,6 +255,72 @@ class PickupTest(Lane):
         self.assertGreater(spent, 0.45)     # the 0.4 s wait and the 0.1 s call
         self.assertLess(spent, 1.5)
         self.assertEqual(self.serve.tick(), 0.0)
+
+
+    def test_the_pickup_tick_itself_returns_the_wait(self):     # review 1 F1
+        self.serve.tick()
+        request(self.dir, 1)
+        time.sleep(0.3)
+        self.assertGreater(self.serve.tick(), 0.25)
+
+    def test_a_deadline_between_the_write_and_the_pickup_is_moved_by_the_wait(self):
+        # an instant call, so the seconds after it ends (run.py's half of n204) stay out of it
+        d = self.dir
+        script = ("sleep 1.05; printf '{\"n\": 1, \"nonce\": \"x\"}' > %s/.r; mv %s/.r "
+                  "%s/request-1.json; i=0; while [ ! -f %s/response-1.json ] && [ $i -lt 100 ]; "
+                  "do sleep 0.05; i=$((i+1)); done; echo done" % (d, d, d, d))
+        out, _err, cut = al22.read_turn(["/bin/sh", "-c", script], b"x", 1.2, tick=self.serve.tick)
+        self.assertEqual((cut, out, self.serve.total), (False, b"done\n", 1))
+
+
+# -- review 1 F2 and N1 --------------------------------------------------------------------------
+class StepTest(Lane):
+    def test_an_oversize_call_is_refused_at_once_and_the_numbering_stays_in_step(self):
+        srv = self.live(own_ms=4000)
+        secs, text = self.call(srv, 1, [0] * 1500)
+        self.assertLess(secs, 2)
+        self.assertEqual(text, "refused: request: over %d bytes; nothing ran" % CT.CAP)
+        for rid in range(2, CT.CALLS + 5):  # past the window and the bound: each at once
+            secs, text = self.call(srv, rid, [1])
+            want = "ran" if rid <= CT.CALLS + 1 else "refused: bound: %d calls a turn" % CT.CALLS
+            self.assertEqual((rid, text), (rid, want))
+            self.assertLess(secs, 2)
+            self.assertTrue(wait_for(lambda: not self.serve.thread.is_alive()))
+        self.assertEqual(self.serve.expected, CT.CALLS + 4)
+
+    def test_a_request_the_server_could_not_write_takes_no_number(self):
+        srv = self.live(own_ms=4000)
+        os.chmod(self.dir, 0o500)
+        try:
+            secs, text = self.call(srv, 1, [0])
+        finally:
+            os.chmod(self.dir, 0o700)
+        self.assertTrue(text.startswith("refused: the lane's folder"), text)
+        secs, text = self.call(srv, 2, [0])
+        self.assertEqual((text, self.serve.expected), ("ran", 2))
+        self.assertLess(secs, 2)
+
+    def test_a_call_while_a_cancelled_one_is_ended_is_told_to_call_again_shortly(self):
+        go, done = threading.Event(), threading.Event()
+
+        def work(idx, stop, n, *a):
+            go.set()
+            while not stop.is_set():
+                time.sleep(0.02)
+            time.sleep(1)       # the group's TERM grace
+            done.set()
+            return None
+        self.serve.work = work
+        request(self.dir, 1)
+        self.serve.tick()
+        self.assertTrue(go.wait(5))
+        put(self.dir, "cancel-1.json", json.dumps({"n": 1, "nonce": "n0"}))
+        self.serve.tick()
+        request(self.dir, 2)
+        self.serve.tick()
+        self.assertEqual(response(self.dir, 2)["text"], "refused: busy: a cancelled check of "
+                         "yours is being ended; call again shortly")
+        self.assertTrue(done.wait(5))
 
 
 # -- n181 --------------------------------------------------------------------------------------
