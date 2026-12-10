@@ -3,7 +3,7 @@
 review of the commit path). B1, a gated name spelled with a character the volume folds; B2, a
 git folder's layout committed under a plain folder; B3's write side, an attributes file that
 sets `merge=union`; B4, a screened file swapped between the screen and `git add`; B5, a file
-over the size bound; review 1 F1, a git folder's `HEAD` and its
+over the size bound (review 1 N3: `refused:size`); review 1 F1, a git folder's `HEAD` and its
 store split across two branches; n176's rest, a configured clean filter the listing's
 `git status` runs on a path a helper's attributes file routes.
 
@@ -238,7 +238,16 @@ class SizeTest(Screen):
         with mock.patch.object(W, "_scan", side_effect=AssertionError("read")):
             kind, leak = W.kinds(self.tree, ["data.bin"], None, strict=True)
         self.assertEqual((kind, leak), (["data.bin"], []))
-        self.assertEqual(self.settle()["commit"], "refused:kind")
+        for split in (True, False):     # review 1 N3: the refusal says it is the size
+            rec = self.settle(split=split)
+            self.assertEqual((rec["commit"], rec["refused"]), ("refused:size", ["data.bin"]), rec)
+
+    def test_n3_another_kind_beside_a_file_over_the_bound_is_refused_as_a_kind(self):
+        with open(os.path.join(self.tree, "data.bin"), "wb") as fh:
+            fh.truncate(W.SIZE_CAP + 1)
+        os.symlink("m.py", os.path.join(self.tree, "l"))
+        rec = self.settle()
+        self.assertEqual((rec["commit"], rec["refused"]), ("refused:kind", ["l"]), rec)
 
     def test_b5_a_key_across_two_chunks_is_found(self):
         self.put("k.txt", "x" * 13 + "AGE-SECRET-KEY-1ABC\n")

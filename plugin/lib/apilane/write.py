@@ -741,12 +741,13 @@ def _scan(fh, size, needles):
     return found, h.hexdigest() if n == size else None
 
 
-def kinds(tree, changed, key, strict=False, blobs=None):
+def kinds(tree, changed, key, strict=False, blobs=None, big=None):
     """R11 d: (kind, leak): each changed path not a regular file nor a deletion, or over
     SIZE_CAP by its `fstat` (adv-commit B5); each regular file holding the key's value or an age
     key's prefix, opened without following a link and read in CHUNKs. `strict`, a shard with a
     check, also refuses a path under a part that is a link or another kind (al21b review 1 B4).
-    `blobs`, a dict, gains each read file's blob id, which `commit_paths` checks (B4)."""
+    `blobs`, a dict, gains each read file's blob id, which `commit_paths` checks (B4). `big`, a
+    list, takes each file over SIZE_CAP in place of `kind` (tw14 review 1 N3)."""
     kind, leak = [], []
     needles = [KEY_PREFIX] + ([key.encode()] if key else [])
     for rel in changed:
@@ -769,7 +770,7 @@ def kinds(tree, changed, key, strict=False, blobs=None):
         with os.fdopen(fd, "rb") as fh:
             st = os.fstat(fh.fileno())
             if not stat.S_ISREG(st.st_mode) or st.st_size > SIZE_CAP:
-                kind.append(rel)
+                (big if big is not None and stat.S_ISREG(st.st_mode) else kind).append(rel)
                 continue
             found, blob = _scan(fh, st.st_size, needles)
         if found:
@@ -1100,11 +1101,14 @@ def _settle(w, *, state, label, run, key, home, commit_step, shard_type="impleme
     if bad:
         rec.update(commit="refused:gated", refused=bad)
         return rec
-    blobs = {}
-    kind, leak = kinds(tree, changed, key, strict=split, blobs=blobs)
+    blobs, big = {}, []
+    kind, leak = kinds(tree, changed, key, strict=split, blobs=blobs, big=big)
     kind = sorted(set(kind + strange))
     if kind:
         rec.update(commit="refused:kind", refused=kind)
+        return rec
+    if big:         # tw14 review 1 N3: a file over SIZE_CAP is refused by its own code
+        rec.update(commit="refused:size", refused=sorted(big))
         return rec
     if leak:
         rec.update(state="leak", refused=sorted(leak))
