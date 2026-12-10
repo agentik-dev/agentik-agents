@@ -1171,14 +1171,17 @@ def lost(rec, home=None, key=None):
     tree, repo = rec.get("worktree"), rec.get("repo")
     if not tree or not repo or not os.path.isdir(tree):
         return None
+    blind = False   # n306: no base read and a filter configured, so no plain status runs
     try:            # n274: no filter a helper's attributes file routes runs in the status
-        changed, ignored, _d = listing(tree, rec.get("head") or rec.get("from_sha"))
+        changed, ignored, _d = listing(tree, rec.get("head") or rec.get("from_sha") or "HEAD")
     except WriteError:
-        try:        # a git before 2.40, or a base it cannot read: the listing as before
-            changed, ignored, _d = listing(tree)
+        from apilane import trial as _trial
+        changed, ignored, blind = [], [], bool(_trial._config_routes(tree))
+        try:        # a git before 2.40, or a base it cannot read, and no filter: as before
+            changed, ignored, _d = ([], [], []) if blind else listing(tree)
         except WriteError:
             changed, ignored = [], []
-    refused = rec.get("state") == "leak" or any(_control(r) for r in changed + ignored)
+    refused = blind or rec.get("state") == "leak" or any(_control(r) for r in changed + ignored)
     if not refused:
         strange, gits = odd(tree)
         kind, leak = kinds(tree, changed, key)
