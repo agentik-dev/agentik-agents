@@ -267,5 +267,32 @@ class AttributesTest(Direct):
         self.assertEqual(self.one("*.txt text\n", filt=False)["commit"], "ok")
 
 
+# -- n189: the call before the commit ------------------------------------------------------------
+
+class BeforeCommitTest(Direct):
+    def w(self):
+        tree = os.path.join(self.root, "h1-tree")
+        self.git("worktree", "add", "-q", "-b", "h1", tree, "main")
+        return {"repo": self.repo, "worktree": tree, "branch": "h1",
+                "from_sha": self.git("rev-parse", "main")}
+
+    def test_n189_before_commit_is_called_once_before_the_commit_is_made(self):
+        w = self.w()
+        al9b.put(os.path.join(w["worktree"], "new.txt"), "x\n")
+        seen = []
+        rec = W.settle(w, state="ok", label="x", run="r1",
+                       before_commit=lambda paths: seen.append(
+                           (paths, self.git("rev-parse", "h1"))))
+        self.assertEqual(rec["commit"], "ok", rec)
+        self.assertEqual(seen, [(["new.txt"], w["from_sha"])])
+        self.assertNotEqual(rec["head"], w["from_sha"])
+
+    def test_n189_no_call_where_nothing_is_committed(self):
+        w = self.w()
+        seen = []
+        rec = W.settle(w, state="ok", label="x", run="r1", before_commit=seen.append)
+        self.assertEqual((rec["state"], seen), ("empty", []), rec)
+
+
 if __name__ == "__main__":
     unittest.main()

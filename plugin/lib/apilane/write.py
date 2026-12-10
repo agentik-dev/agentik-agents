@@ -840,7 +840,7 @@ def _routing(tree, changed):
 
 
 def settle(w, *, state, label, run, key=None, home=None, commit_step=None, kind="implement",
-           lock=None, split=False, expect=None, skip=None, check=None):
+           lock=None, split=False, expect=None, skip=None, check=None, before_commit=None):
     """After the shard (R10, R11): the record R12 names. A refused run commits nothing and
     leaves the worktree as it is; the shard's `state` stands but for `empty` and `leak`. A
     changed or ignored path holding a control character is `refused:kind`, and every path the
@@ -852,16 +852,18 @@ def settle(w, *, state, label, run, key=None, home=None, commit_step=None, kind=
     commit is made onto (review 2 B2). `skip`, the paths a check tool's call made in the turn
     (al22 review 2 B3), are left out of the listing as if absent; None leaves it as it was.
     `check`, the last check's result where the shard has a check (al25 R2), ends the message's
-    second line. An attributes file among the
+    second line. `before_commit(paths)`, where given, is called once the screen has passed and
+    before the commit is made (n189: a caller's `commit` phase). An attributes file among the
     changed paths, where the tree's configuration names a filter's command or a merge driver, is
     `refused:gated` (n176: the lane's `add` would run that command on the helper's files)."""
     return _shown_rec(_settle(w, state=state, label=label, run=run, key=key, home=home,
                               commit_step=commit_step, shard_type=kind, lock=lock, split=split,
-                              expect=expect, skip=skip, check=check))
+                              expect=expect, skip=skip, check=check,
+                              before_commit=before_commit))
 
 
 def _settle(w, *, state, label, run, key, home, commit_step, shard_type="implement", lock=None,
-            split=False, expect=None, skip=None, check=None):
+            split=False, expect=None, skip=None, check=None, before_commit=None):
     rec = dict(w, head=w.get("from_sha"), paths=[], ignored=[], commit="none", refused=[],
                state=state)
     tree = w["worktree"]
@@ -920,6 +922,8 @@ def _settle(w, *, state, label, run, key, home, commit_step, shard_type="impleme
     expect = expect or w.get("from_sha")
     step = commit_step or (lambda t, p, m: commit_paths(t, p, m, branch=w.get("branch"),
                                                         expect=expect))
+    if before_commit is not None:
+        before_commit(sorted(changed))
     with _held(lock):
         ok, err = step(tree, sorted(changed), message)
     if not ok:
