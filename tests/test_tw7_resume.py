@@ -187,6 +187,24 @@ class DetachTest(al25.Resume):
             self.assertIn("the child said no", got["text"])
             self.assertFalse(os.path.isdir(RUNS.folder(self.roots, "c1-r2")))
 
+    def test_a_child_that_reserves_then_ends_answers_detach_lost(self):
+        """n261: a stand-in child that appends a `reserve` line for its own pid to the day's
+        `usage.jsonl`, then ends before its start.json: rc 1, one `detach.lost` object, and the
+        run's folder kept, its reservation counting."""
+        self.first()
+        line = '{"fanout": "c1-r2", "kind": "reserve", "pid": %s}'
+        child = ["/bin/sh", "-c", "cat >/dev/null; printf '%s\\n' \"$(printf '" + line
+                 + "' $$)\" >> \"$1\"; echo the child reserved", "child",
+                 os.path.join(self.roots.state, "usage.jsonl")]
+        rc, lines, err = self.main("c1", "--yes", "--detach", "--json", child=child)
+        self.assertEqual((rc, len(lines)), (1, 1), (lines, err))
+        got = json.loads(lines[0])
+        self.assertEqual((got["schema"], got["code"], sorted(got["fields"])),
+                         (CLI.ERROR_SCHEMA, "detach.lost", ["budget_usd", "id"]), got)
+        self.assertEqual(got["fields"]["id"], "c1-r2")
+        self.assertIn("the child reserved", err)
+        self.assertTrue(os.path.isdir(RUNS.folder(self.roots, "c1-r2")))
+
     def test_without_json_stdout_stays_empty(self):
         self.first()
         child = ["/bin/sh", "-c", "cat >/dev/null; exit 0"]
