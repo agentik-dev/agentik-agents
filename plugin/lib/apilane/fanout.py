@@ -411,7 +411,8 @@ def check_probe(roots, wrap):
     """The names of the probe's check pass that failed, empty where it is proved (al21b R3). The
     pass is run where the record holds none of this platform, backend and plugin version, and
     kept in the record where there is one. Tw4 n239: an owed pass is made under the probe's
-    lock, after a second read under it, so jobs started together make it once."""
+    lock, after a second read under it, so jobs started together make it once, whatever the
+    record held before (n243)."""
     import sys
     from apilane import probe, wall
 
@@ -426,11 +427,12 @@ def check_probe(roots, wrap):
             rec = probe.read(roots) or {}
             if owed(rec):
                 rec = dict(rec, check=probe.check_pass(roots, wrap=wrap))
-                if rec.get("schema") == probe.SCHEMA:
-                    try:
-                        probe._write_private(os.path.join(roots.state, "probe.json"), rec)
-                    except OSError:
-                        pass
+                # n243: a missing record, or one of another schema, keeps the pass alone
+                kept = rec if rec.get("schema") == probe.SCHEMA else {"check": rec["check"]}
+                try:
+                    probe._write_private(os.path.join(roots.state, "probe.json"), kept)
+                except OSError:
+                    pass
     if probe.check_verdict(rec):
         return []
     return list(probe.check_failed(rec) or []) or ["the pass"]
