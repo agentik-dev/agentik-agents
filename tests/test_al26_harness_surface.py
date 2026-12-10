@@ -666,7 +666,7 @@ def stray_lines(text):
             fenced = not fenced
         elif fenced:
             continue
-        elif lead(bare).strip("`").startswith(verb) or [
+        elif lead(bare).startswith(verb) or bare.lstrip("$ ").strip("`").startswith(verb) or [
                 s for s in re.findall(r"`(agentik agents fanout[^`]*)`", bare)
                 if s.split()[3:] != ["--help"]]:
             got.append(bare)
@@ -746,6 +746,11 @@ class SkillTest(unittest.TestCase):
                      "> agentik agents fanout resume ID --yes --json",
                      "- agentik agents fanout status --json", "> - agentik agents fanout diff ID"):
             self.assertEqual(stray_lines("```\n```\n" + form + "\n"), [form], form)
+        # tw36 review 1 F1: a list item's or a quote's backticked `--help` stays allowed (n250)
+        for form in ("- `agentik agents fanout --help`", "1. `agentik agents fanout --help`",
+                     "> `agentik agents fanout --help`",
+                     "- `agentik agents fanout --help` gives its form"):
+            self.assertEqual(stray_lines("```\n```\n" + form + "\n"), [], form)
 
     def test_allowed_tools_name_only_the_verbs_that_start_nothing(self):
         """Build 4 (the gate's red): doclint asks every skill for `allowed-tools`; each Bash
