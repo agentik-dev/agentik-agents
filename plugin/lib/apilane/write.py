@@ -437,13 +437,16 @@ def _gitdirs(tree, rel, seen):
     return bad
 
 
-_HEX = frozenset(b"0123456789abcdefABCDEF")
+HEADLIKE_RE = re.compile(rb"ref:|[0-9a-fA-F]{40}")    # a 64-hex run holds a 40-hex one
 
 
 def _headlike(tree, rel):
-    """tw14 review 1 F1: a changed `commondir`, or a changed `HEAD` (each by `_key`) whose
-    bytes git takes for a head (`ref:`, spaces, `refs/`; or a 40- or 64-hex object id; a link
-    to `refs/`), whatever sits beside it, so no merge of two branches assembles a git folder."""
+    """tw14 review 1 F1: a changed `commondir`, or a changed `HEAD` (each by `_key`) that git
+    could take for a head, whatever sits beside it, so no merge of two branches assembles a git
+    folder. n275: since a clean merge of two line edits can move a `ref:` and a `refs/` onto
+    one head, a `HEAD` whose new bytes or whose base's (`HEAD:<rel>`) hold `ref:` or a 40-hex
+    run anywhere is refused, and a link to `refs/`; a deletion passes, other kinds go to
+    `kinds`."""
     name = _key(_parts(rel)[-1]) if _parts(rel) else ""
     if name == "commondir":
         return True
@@ -459,10 +462,11 @@ def _headlike(tree, rel):
     with os.fdopen(fd, "rb") as fh:
         if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
             return False
-        data = fh.read(256)
-    if data.startswith(b"ref:"):
-        return data[4:].lstrip(b" \t\n\v\f\r").startswith(b"refs/")
-    return any(len(data) >= n and set(data[:n]) <= _HEX for n in (40, 64))
+        data = fh.read(SIZE_CAP)
+    if HEADLIKE_RE.search(data):
+        return True
+    rc, base, _e = git(tree, "cat-file", "blob", "HEAD:" + rel)
+    return rc == 0 and bool(HEADLIKE_RE.search(base))
 
 
 def nested(tree, changed, ignored, strict=False):
