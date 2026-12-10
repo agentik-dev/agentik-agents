@@ -646,13 +646,23 @@ def skill_lines(text):
 
 def stray_lines(text):
     """n222: each line outside a fence that starts `agentik agents fanout`, in backticks or
-    not: a command line moved out of its fence, which `skill_lines` would drop in silence."""
-    got, fenced = [], False
-    for line in text.splitlines():
-        if line.strip().startswith("```"):
+    not: a command line moved out of its fence, which `skill_lines` would drop in silence.
+    n250: also a `$ ` prompt line, and any line with a backticked span that starts it and takes
+    more than `--help` (a list item, a sentence); the front matter is no step and is skipped."""
+    import re
+    got, fenced, lines = [], False, text.splitlines()
+    if lines[:1] == ["---"] and "---" in lines[1:]:
+        lines = lines[lines.index("---", 1) + 1:]
+    for line in lines:
+        bare = line.strip()
+        if bare.startswith("```"):
             fenced = not fenced
-        elif not fenced and line.strip().strip("`").startswith("agentik agents fanout"):
-            got.append(line.strip())
+        elif fenced:
+            continue
+        elif bare.lstrip("$ ").strip("`").startswith("agentik agents fanout") or [
+                s for s in re.findall(r"`(agentik agents fanout[^`]*)`", bare)
+                if s.split()[3:] != ["--help"]]:
+            got.append(bare)
     return got
 
 
@@ -715,6 +725,13 @@ class SkillTest(unittest.TestCase):
         self.assertEqual(skill_lines(moved), ["agentik agents fanout plan JOB --json"])
         self.assertEqual(stray_lines(moved), ["agentik agents fanout resume ID --yes --json",
                                               "`agentik agents fanout status --json`"])
+        # n250: the same move as a list item, a prompt line or a sentence's span is red too
+        for form in ("- `agentik agents fanout resume ID --yes --json`",
+                     "$ agentik agents fanout resume ID --yes --json",
+                     "Then run `agentik agents fanout resume ID --yes --json` to resume it."):
+            self.assertEqual(len(stray_lines("```\n```\n" + form + "\n")), 1, form)
+        self.assertEqual(stray_lines("---\ndescription: `agentik agents fanout plan`\n---\n"
+                                     "see `agentik agents fanout --help`\n"), [])
 
     def test_allowed_tools_name_only_the_verbs_that_start_nothing(self):
         """Build 4 (the gate's red): doclint asks every skill for `allowed-tools`; each Bash

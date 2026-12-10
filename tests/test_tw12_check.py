@@ -161,6 +161,9 @@ class EndTest(al22.Tool):
 
 class BoundTest(al22.Tool):
     def test_twenty_calls_each_cut_by_the_whole_bound_then_the_21st_is_refused(self):
+        """n185 at a patched bound: each call's cap is 3.0 s, not the real `LIMIT_SEC` (540 s),
+        and each command's wall is 1 s (`int` of what is left). The count of 20 and the 21st's
+        refusal are exact; the real bound is not covered here, only by a gate-length run (n265)."""
         texts, secs = [], []
 
         def script(h, n, turn):
@@ -193,6 +196,9 @@ class BoundTest(al22.Tool):
 
 class PlaceTest(al22.Tool):
     def test_a_call_that_waits_most_of_its_bound_for_a_place_answers_inside_it(self):
+        """At a patched 5 s cap and a 10 s `BUSY_SEC`: the second call waits about 2.5 s for its
+        place, then is cut inside its cap. Its upper check keeps about 1.3 s of margin, and the
+        real 540 s cap and 120 s `BUSY_SEC` are not covered here (n265)."""
         held, over = os.path.join(self.root, "held"), os.path.join(self.root, "over")
         got = {}
 

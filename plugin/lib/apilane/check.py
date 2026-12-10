@@ -43,17 +43,20 @@ The caps: past `wall_sec` on the monotonic clock the lane sends TERM to the comm
 group, then KILL after the shard's grace (`cut` `wall`); a thread samples once a second the
 resident memory of the command's process tree (`/proc` on Linux, `ps` elsewhere) and ends it past
 `memory_mb` (`cut` `memory`), a sampled cap against an accident and no kernel limit; a caller's
-`stop` ends it (`cut` `stopped`). Every end, a command's own exit included, ends what is left of
+`stop` ends it (`cut` `stopped`), and one set before its start starts none (the same record, no
+log; n256). Every end, a command's own exit included, ends what is left of
 its process group. On Linux the wrapper's end ends its whole process namespace. On macOS, where
 the call is to the platform's own wall, each command's profile carries a tag (row mc2): a fresh
 file `<run>/check-tag/<token>` it alone may read, beside an `other` it may not, both written by
 the lane before the command starts, and its signals and process reads stay in its own sandbox.
 After the group's end `sweep` finds by `sandbox_check` every process of that sandbox, whatever
-its group, session or parent, stops each, scans again until a scan finds nothing new (at most
-`SWEEP_SCANS`), checks each match once more (one that fails gets SIGCONT) and kills the rest. The
-record's `swept` is the count it ended; `null` where no sweep ran (Linux, a stand-in wall) or it
-could not run, a planted tag folder included. A check is never refused for it. Unclaimed: a chain
-that forks and exits faster than a scan (review 1 note 1) can outlive the sweep.
+its group, session or parent, stops each, scans again until `SWEEP_QUIET_SCANS` scans in a row
+have found nothing new (at most `SWEEP_SCANS` scans), checks each match once more (one that fails gets SIGCONT) and
+kills the rest. The record's `swept` is the count it ended, the count already ended where the
+recheck fails; `null` where no sweep ran (Linux, a stand-in wall) or it could not run, a planted
+tag folder included. A check is never refused for it. Unclaimed: a chain that forks and exits
+faster than a scan can outlive the sweep; the later scans meet it often, not always (n301: 7 of
+10 runs at a load near 120, the base 1 of 4).
 
 The output: stdout and stderr merged and read to their end, whatever the size. The first
 megabyte is kept for the log `<run>/log/round-<k>-<n>.log`, the last 16 KB or 200 lines, the
@@ -90,6 +93,7 @@ LOG = "log"
 TAG = "check-tag"
 OTHER = "other"
 SWEEP_SCANS = 10
+SWEEP_QUIET_SCANS = 3   # n301: the sweep ends after this many scans in a row found nothing new
 _LIBSYSTEM = "/usr/lib/libSystem.B.dylib"
 _SANDBOX_FILTER_PATH = 1
 LOG_CAP = 1 << 20
@@ -649,9 +653,11 @@ def _pids_default():
 def sweep(tag, *, says=None, pids=None, kill=os.kill):
     """End every process whose sandbox reads `tag` and not the `other` beside it; the count
     ended, or None where the sweep cannot run (no call, a failed self-test of the lane's own pid,
-    a scan of fewer than one pid, a fault), after a SIGCONT to what it stopped."""
+    a scan of fewer than one pid, a fault), after a SIGCONT to what it stopped. It scans until no
+    `SWEEP_QUIET_SCANS` scans in a row have found nothing new, at most `SWEEP_SCANS` (n301); a
+    fault in the recheck sends SIGCONT to what is left and returns the count already ended."""
     other = os.path.join(os.path.dirname(tag), OTHER)
-    held = []
+    held, ended = [], None
     try:
         says = says or _says_default()
         if says is None:
@@ -664,6 +670,7 @@ def sweep(tag, *, says=None, pids=None, kill=os.kill):
         def ours(pid):
             return says(pid, tag) == 0 and says(pid, other) == 1
 
+        quiet = 0
         for _scan in range(SWEEP_SCANS):
             listed = listing()
             if len(listed) < 1:
@@ -675,10 +682,12 @@ def sweep(tag, *, says=None, pids=None, kill=os.kill):
                     held.append(p)
                 except OSError:
                     pass
-            if not new:
+            quiet = 0 if new else quiet + 1
+            if quiet >= SWEEP_QUIET_SCANS:
                 break
         ended = 0
-        for p in held:
+        while held:
+            p = held[0]
             try:
                 if ours(p):
                     kill(p, signal.SIGKILL)
@@ -687,6 +696,7 @@ def sweep(tag, *, says=None, pids=None, kill=os.kill):
                     kill(p, signal.SIGCONT)     # N4: a pid reused since its scan goes on
             except OSError:
                 pass
+            held.pop(0)
         return ended
     except Exception:   # noqa: BLE001 -- a sweep that cannot finish ends nothing it stopped
         for p in held:
@@ -694,7 +704,7 @@ def sweep(tag, *, says=None, pids=None, kill=os.kill):
                 kill(p, signal.SIGCONT)
             except OSError:
                 pass
-        return None
+        return ended
 
 
 def _new_file(path):
@@ -900,6 +910,10 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
                     started(n, list(argv))
                 except Exception:   # noqa: BLE001 -- a view's fault never stops a check
                     pass
+            if stop is not None and stop.is_set():  # n256: a stop before the start starts none
+                out.append({"argv": argv, "exit": None, "seconds": 0.0, "cut": "stopped",
+                            "tail": None, "log": None, "swept": None})
+                break
             tag = tags[n - 1]
             if tag:
                 try:
@@ -923,6 +937,9 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
             e.fields.update(number=n, command=_shown(argv)[:200], ran=n - 1)
             e.records = list(out)
             raise
+        except BaseException as e:  # n259: any other raise carries the records of those that ran
+            e.records = list(out)
+            raise
         out.append(rec)
         if rec["cut"] or rec["exit"] != 0:
             break
@@ -940,8 +957,9 @@ SHOWN_BYTES = 200
 
 
 def shown_bytes(argv, limit=SHOWN_BYTES):
-    """`_shown(argv)` cut at `limit` bytes of UTF-8 on a character boundary (al28 review 1 N4)."""
-    return _shown(argv).encode("utf-8", "surrogatepass")[:limit].decode("utf-8", "ignore")
+    """`_shown(argv)` cut at `limit` bytes of UTF-8 on a character boundary (al28 review 1 N4);
+    a lone surrogate is shown as its escape (n296)."""
+    return _shown(argv).encode("utf-8", "backslashreplace")[:limit].decode("utf-8", "ignore")
 
 
 def _placeholders(worktree, tree):
@@ -993,4 +1011,29 @@ def start(argv, *, dirs, env=(), memory_mb, home=None, path=None, wrap=None, wal
     except (CheckError, OSError):
         return None
     finally:
-        shutil.rmtree(top, True)
+        _remove(top)
+
+
+def _remove(top):
+    """n295: `top` removed; where that fails, each folder left under it is made readable and
+    writable again, since a check may have run `chmod 000` on one, and removed once more; a
+    failure then is written to stderr, never raised."""
+    try:
+        shutil.rmtree(top)
+        return
+    except OSError:
+        pass
+    folders = [top]
+    while folders:
+        here = folders.pop()
+        try:
+            os.chmod(here, 0o700)
+            with os.scandir(here) as items:
+                folders.extend(e.path for e in items if e.is_dir(follow_symlinks=False))
+        except OSError:
+            continue
+    try:
+        shutil.rmtree(top)
+    except OSError as e:
+        sys.stderr.write("apilane: the start's temporary folder %s was not removed: %s\n"
+                         % (top, e))

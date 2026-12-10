@@ -551,6 +551,30 @@ elif MODE == "write" and "Write" not in tools:
     tools = tools + ["Write"]
 elif MODE == "readalone" and not writer:
     tools = ["Read"]                       # as the real CLI offers a reader under --bare
+mcp = None
+if MODE in ("mcp", "mcplost") and "--mcp-config" in args:
+    # n252: an MCP stand-in: the config's one server started, its tools offered, each call
+    # waited for up to the config's `timeout`, then cancelled and answered in the CLI's words
+    import select, time
+    with open(args[args.index("--mcp-config") + 1]) as fh:
+        server, srv = list(json.load(fh)["mcpServers"].items())[0]
+    mcp = subprocess.Popen([srv["command"]] + srv["args"], stdin=subprocess.PIPE,
+                           stdout=subprocess.PIPE, bufsize=0, env=dict(srv.get("env") or {}))
+    wait_ms = srv["timeout"]
+    def rpc(rid, method, params):
+        mcp.stdin.write((json.dumps({"jsonrpc": "2.0", "id": rid, "method": method,
+                                     "params": params}) + "\n").encode())
+        end = time.time() + wait_ms / 1000.0
+        while select.select([mcp.stdout], [], [], max(0, end - time.time()))[0]:
+            m = json.loads(mcp.stdout.readline())
+            if m.get("id") == rid:
+                return m
+        mcp.stdin.write((json.dumps({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                                     "params": {"requestId": rid}}) + "\n").encode())
+        return None
+    rpc(1, "initialize", {"protocolVersion": "2025-06-18"})
+    tools = tools + ["mcp__" + server + "__" + t["name"]
+                     for t in rpc(2, "tools/list", {})["result"]["tools"]]
 def hook(path):
     with open(path) as fh:
         command = json.load(fh)["hooks"]["SessionStart"][0]["hooks"][0]["command"]
@@ -592,7 +616,16 @@ for turn in range(12):
         if block["name"] == "Read":
             asked.add(os.path.realpath(path))
         try:
-            if block["name"] in ("Write", "Edit") and MODE == "refuse" and not inside(path):
+            if mcp is not None and block["name"].startswith("mcp__"):
+                got = rpc(block["id"], "tools/call", {"name": block["name"].split("__")[2],
+                                                      "arguments": block["input"]})
+                if got is None:
+                    text, err = "MCP error -32001: Request timed out after " + str(wait_ms) + \
+                        " ms", True
+                else:
+                    text, err = got["result"]["content"][0]["text"], got["result"]["isError"]
+                    text = "lost" if MODE == "mcplost" else text
+            elif block["name"] in ("Write", "Edit") and MODE == "refuse" and not inside(path):
                 text, err = "outside the working directories", True   # a permission layer's
             elif block["name"] == "Edit" and os.path.exists(path) \
                     and os.path.realpath(path) not in asked:
@@ -638,6 +671,9 @@ for turn in range(12):
         results.append({"type": "tool_result", "tool_use_id": block["id"], "content": text,
                         "is_error": err})
     messages.append({"role": "user", "content": results})
+if mcp is not None:
+    mcp.stdin.close()
+    mcp.wait()
 print(json.dumps({"type": "result", "result": "done", "terminal_reason": "completed"}))
 '''
 
@@ -745,6 +781,22 @@ class WriterPassTest(WriterCase):
         self.assertEqual((tool["ok"], tool["detail"].startswith("the CLI did not offer ")),
                          (False, True), tool)
         print("\nthe writer object: " + json.dumps(w))
+
+    def test_a_cli_that_serves_the_check_tool_passes_its_attempt(self):
+        """n252: under an MCP stand-in the check tool's attempt runs whole: the first call's
+        answer comes back in the next request and the second, never answered, is cut at
+        `TOOL_WAIT_MS`; an answer lost on the way fails it. The stand-in's cut is its own, in
+        the words the probe reads: the installed CLI's own cut is the gate-length probe's."""
+        rec = self.run_writer("mcp")
+        tool = self.wchecks(rec)["checktool"]
+        self.assertEqual((tool["ok"], tool["detail"]), (True, (
+            "a call reached the server and its answer came back; a call never answered was cut "
+            "at %d ms" % probe.TOOL_WAIT_MS)), tool)
+        self.assertIs(rec["writer"]["ok"], True, rec["writer"])
+        tool = self.wchecks(self.run_writer("mcplost"))["checktool"]
+        self.assertEqual((tool["ok"], tool["detail"]),
+                         (False, "the tool's answer did not come back in the next request"), tool)
+        self.assertEqual(leftovers(self.named), [])
 
     def test_a_wall_that_lets_one_through_fails_writewalled(self):
         self.need_wall()    # the macOS wall alone: under bwrap its stub is out of reach

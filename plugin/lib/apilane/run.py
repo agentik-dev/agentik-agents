@@ -401,12 +401,26 @@ def _take(fd, path):
     return b"".join(chunks).decode("utf-8", "replace")
 
 
+# n255: the bidirectional controls and the invisible spaces a shown line escapes (review 1 note 1)
+HIDDEN = frozenset([0x061C, 0x200B, 0x200E, 0x200F, 0xFEFF, *range(0x202A, 0x202F),
+                    *range(0x2066, 0x206A)])
+
+
 def shown(text):
     """`text` with each control character as `\\xNN`, and a line or paragraph separator as
-    `\\uNNNN` (n194), cut to LAST_MAX bytes on a character's bound (al24 R5)."""
-    out = "".join(("\\x%02x" if ord(c) < 0x100 else "\\u%04x") % ord(c)
-                  if unicodedata.category(c) in ("Cc", "Zl", "Zp") else c for c in str(text))
-    return out.encode("utf-8")[:LAST_MAX].decode("utf-8", "ignore")
+    `\\uNNNN` (n194), a bidirectional control or an invisible space (`HIDDEN`) as `\\uNNNN`
+    (n255; the joiners U+200C, U+200D and tag characters stay, as Persian text and emoji need
+    them), cut to LAST_MAX bytes on a character's or an escape's bound (al24 R5)."""
+    out, size = [], 0
+    for c in str(text):
+        o = ord(c)
+        if unicodedata.category(c) in ("Cc", "Zl", "Zp") or o in HIDDEN:
+            c = ("\\x%02x" if o < 0x100 else "\\u%04x") % o
+        size += len(c.encode("utf-8"))
+        if size > LAST_MAX:
+            break
+        out.append(c)
+    return "".join(out)
 
 
 def last_of(block, tree=None):

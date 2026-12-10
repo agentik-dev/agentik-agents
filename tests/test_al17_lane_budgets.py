@@ -14,6 +14,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import types as pytypes
 import unittest
 
@@ -166,10 +167,10 @@ def fake_shard(shard, grant_usd, fanout, number, **_kw):
     return F.ShardResult(shard.label, shard.type, "ok", 0.01, False, None, None, None)
 
 
-def run(tmp, j, ln):
+def run(tmp, j, ln, shard=fake_shard):
     seen = []
     r = F.run(j, lane=ln, roots=roots_in(tmp), session="s-1", claude="/x/claude",
-              run_shard=fake_shard, wrap=lambda *a, **k: None, key=lambda: "k",
+              run_shard=shard, wrap=lambda *a, **k: None, key=lambda: "k",
               ensure_probe=lambda c: {}, started=lambda pid: 1, check_dirs=lambda d, home: list(d),
               emit=lambda event, **f: seen.append((event, f)))
     return r, seen
@@ -553,10 +554,17 @@ class ShardFloorTest(unittest.TestCase):
             g = orig(pool, want)
             granted.append(round(g, 6))
             return g
+        # n300: no shard ends before every shard has reserved, so the run meets the plan's worst
+        # case whatever the load; a shard that ended first gave its room back to the next
+        together = threading.Barrier(len(shards), timeout=10)
+
+        def shard(*a, **k):
+            together.wait()
+            return fake_shard(*a, **k)
         with tempfile.TemporaryDirectory() as tmp:
             p = plan(tmp, j)
             with mock.patch.object(F.pools.BudgetPool, "reserve", spy):
-                r, _seen = run(tmp, j, lane())
+                r, _seen = run(tmp, j, lane(), shard)
         self.assertEqual(r.rc, 0)
         return [s["grant_usd"] for s in p["shards"]], granted[-len(shards):]
 

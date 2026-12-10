@@ -1084,7 +1084,16 @@ def run_verbs(picked, roots, parts, stdout, err):
             stdout.flush()
             return 0
         if verb == "wait":
-            res = runs.wait(roots, word, session=session, timeout=timeout, alive=parts.alive)
+            try:
+                res = runs.wait(roots, word, session=session, timeout=timeout, alive=parts.alive)
+            except KeyboardInterrupt:
+                # n267: a ^C ends the wait as it ends `watch`: by the signal, no traceback
+                try:
+                    signal.signal(signal.SIGINT, signal.SIG_DFL)
+                    os.kill(os.getpid(), signal.SIGINT)
+                except (OSError, ValueError):   # not the main thread: the code the shell reads
+                    pass
+                return 130
         else:
             res = runs.stop(roots, word, session=session, alive=parts.alive)
     except runs.RunError as e:
