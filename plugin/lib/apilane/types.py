@@ -57,7 +57,9 @@ fails. There is no shell, no test run, no way to invoke a binary or observe
 runtime behaviour; Bash and Edit are refused, so attempting any of these spends
 budget and returns nothing.
 Navigate by Reading the exact paths the prompt names, and the paths those files
-name in turn (imports, links, includes). When you need a file you cannot locate,
+name in turn (imports, links, includes). When you already know several paths
+you need, send their Read calls together in one turn, not one a turn: every
+turn sends the whole conversation again. When you need a file you cannot locate,
 or a listing only a shell could produce, say so in your report and name the
 paths or globs you needed: reporting the limit is a useful answer, and it beats
 guessing or abandoning the task.'''

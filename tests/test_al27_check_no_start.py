@@ -213,5 +213,32 @@ class DocsTest(unittest.TestCase):
                 self.assertIn(words, text, rel)
 
 
+class FollowTest(unittest.TestCase):
+    """n240, n237: the resume's prompt after `check-no-start`, and the reading role's text."""
+
+    def test_a_resume_after_no_start_says_no_edit_mends_it(self):
+        from apilane import resume as R
+        v = {"proof": "unverified", "why": "check-no-start:127", "rounds": 1,
+             "commands": [{"argv": ["tool", "-m", "x"], "exit": 127, "tail": "no tool\n"}]}
+        import types as _t
+        roots = _t.SimpleNamespace(state=tempfile.gettempdir())
+        bad = R.failed_check(roots, [], "r1", v)
+        self.assertIs(bad["no_start"], True)
+        text = R.section("j1", "/nowhere", "0" * 40, None, [], 1, bad)
+        self.assertIn('The last check did not start: ["tool", "-m", "x"] exited 127', text)
+        self.assertIn("leave working code as it is", text)
+        self.assertNotIn("The last check failed", text)
+        v["why"] = "rounds"
+        bad = R.failed_check(roots, [], "r1", v)
+        self.assertIs(bad["no_start"], False)
+        self.assertIn('The last check failed: ["tool", "-m", "x"] exited 127.',
+                      R.section("j1", "/nowhere", "0" * 40, None, [], 1, bad))
+
+    def test_the_reading_roles_say_to_send_known_reads_in_one_turn(self):
+        from apilane import types as T
+        self.assertIn("send their Read calls together in one turn", T.TOOL_LIMITS)
+        self.assertTrue(T.ROLES["explore"].endswith(T.TOOL_LIMITS))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
