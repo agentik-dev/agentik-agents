@@ -403,6 +403,9 @@ def _run(rec, tried, *, job, repo, from_sha, helpers, lock, home, key, ctx, chec
         finally:
             rec["untried"].remove(h["branch"])
     rec["head"] = _write.head(tree) or from_sha
+    keys = [] if halt() else routed(tree)   # n279: what the last merged helper's file defines
+    if keys:
+        return skip("config", keys=keys)
     if halt():      # B4: a halt that cut the merges skipped the trial; one after them did not
         reason = halt()
         if rec["untried"]:
