@@ -1413,12 +1413,19 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
                 done = [(s, r) for s, r in zip(slots, wrecs) if r.get("commit") == "ok"]
                 # al25 R6: a resumed job's kept helpers count toward its trial
                 if len(done) + len(_kept(job)) >= 2:
-                    over = _overlap_of(ws[0], done, _base(job, ws[0]))
+                    try:
+                        base = _base(job, ws[0])
+                    except Exception:   # noqa: BLE001 -- n244: the trial's record says it
+                        base = None
+                    over = _overlap_of(ws[0], done, base)
                     _progress.overlap(events, over)     # al24 R6, phase 2: each its event
                     state.trial_phase("trial")
                     try:
                         tried = _trial_of(job, ws[0], done, ctx, lock, roots, value, state,
                                           p.get("check") is not None)
+                    except Exception as e:  # noqa: BLE001 -- n244: as a raise in it (n202)
+                        tried = _trial_error(job, ws[0], base or ws[0]["from_sha"], [
+                            {"branch": r["branch"]} for _s, r in done], e)
                     finally:
                         state.trial_phase(None)
                     _progress.trial(events, tried)
@@ -1504,6 +1511,17 @@ def _overlap_of(w, done, base=None):
                 "error": "error:%s" % type(e).__name__}
 
 
+def _trial_error(job, w, base, helpers, e):
+    """The trial's record of a raise `e` before or in its merges: nothing merged or tried."""
+    from apilane import trial as _trial
+    why = "error:%s" % type(e).__name__
+    return {"worktree": os.path.join(w["repo"], ".claude", "worktrees", job.id + _trial.SUFFIX),
+            "branch": job.id + _trial.SUFFIX, "from_sha": base, "head": None,
+            "merged": [], "conflicts": [], "untried": [h["branch"] for h in helpers],
+            "error": why, "verify": {"proof": "unverified", "why": why, "rounds": 0,
+                                     "commands": []}}
+
+
 def _trial_of(job, w, done, ctx, lock, roots, key, state, proved):
     """The record's `trial` (al23 R3 to R6): the committed helpers' branches merged in shard
     order; the job-level check run on the result where the probe proved the check (R5). A raise
@@ -1513,7 +1531,8 @@ def _trial_of(job, w, done, ctx, lock, roots, key, state, proved):
     base, helpers, kept = w.get("from_sha"), [], []
     try:
         c = getattr(job, "check", None) or {}
-        base, helpers = _base(job, w), _merges(job, done)
+        base = _base(job, w)    # n258: kept where `_merges` then raises
+        helpers = _merges(job, done)
         return _trial.run(
             job=job, repo=w["repo"], from_sha=base,
             helpers=helpers, lock=lock, home=roots.home,
@@ -1524,12 +1543,7 @@ def _trial_of(job, w, done, ctx, lock, roots, key, state, proved):
             run_dir=os.path.realpath(os.path.join(roots.state, "runs", job.id + _trial.SUFFIX)),
             kept=kept)
     except Exception as e:  # noqa: BLE001 -- the record says it; the exit code reads no trial
-        why = "error:%s" % type(e).__name__     # review 1 B2: `trial.run` keeps its own record
-        return {"worktree": os.path.join(w["repo"], ".claude", "worktrees", job.id + _trial.SUFFIX),
-                "branch": job.id + _trial.SUFFIX, "from_sha": base, "head": None,
-                "merged": [], "conflicts": [], "untried": [h["branch"] for h in helpers],
-                "error": why, "verify": {"proof": "unverified", "why": why, "rounds": 0,
-                                         "commands": []}}
+        return _trial_error(job, w, base, helpers, e)  # review 1 B2: `trial.run` keeps its own
     except BaseException:
         try:
             if kept:

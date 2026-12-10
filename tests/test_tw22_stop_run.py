@@ -16,6 +16,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from unittest import mock
 
@@ -26,6 +27,7 @@ os.environ.update(GIT_AUTHOR_DATE="2026-01-01T00:00:00Z", GIT_COMMITTER_DATE="20
 import test_al20_writers_job as al20  # noqa: E402
 import test_al3_fanout as al3  # noqa: E402
 import test_tw17_stop_window as tw17  # noqa: E402
+import test_tw6_trial as tw6  # noqa: E402
 from apilane import fanout as F  # noqa: E402
 from apilane import ledger as L  # noqa: E402
 
@@ -180,6 +182,43 @@ class RaiseAfterReserveTest(tw17._Caught, al3.Base):
         self.assertEqual(al3.log_lines(self.roots)[-1]["spent_usd"], 0.0)
         self.assertIs(signal.getsignal(signal.SIGTERM), mine)
         self.assertEqual(self.stray, [])
+
+
+class ErrorBaseTest(al3.Base):
+    """n258: the trial's error record names a resumed job's first base when `_merges` raises."""
+
+    def test_from_sha_is_the_first_base(self):
+        job = types.SimpleNamespace(id="c1", check=None, resume={"base": "b" * 40})
+        w = {"repo": self.tmp, "from_sha": "f" * 40}
+        with mock.patch.object(F, "_merges", side_effect=RuntimeError("x")):
+            rec = F._trial_of(job, w, [], None, None, self.roots, None, None, False)
+        self.assertEqual((rec["error"], rec["from_sha"]), ("error:RuntimeError", "b" * 40))
+
+
+class TrialRaiseTest(tw6.World):
+    """n244: a raise out of `_trial_of` or `_base` reads as the trial's error; the job ends with
+    its `done`, settled once."""
+
+    def ends(self, res, obj):
+        self.assertEqual(self.names()[-1], "done", self.names())
+        self.assertEqual(self.names().count("trial"), 1, self.names())
+        self.assertEqual((res.trial["error"], res.trial["verify"]["why"]),
+                         ("error:RuntimeError", "error:RuntimeError"))
+        self.assertEqual(obj["trial"]["error"], "error:RuntimeError")
+        self.assertEqual(tw17.kinds(self.roots)[-1], "settle")
+        self.assertEqual(tw17.kinds(self.roots).count("settle"), 1)
+
+    def test_a_raise_out_of_the_trial(self):
+        with mock.patch.object(F, "_trial_of", side_effect=RuntimeError("x")):
+            res, obj = self.run_job(tw6.two())
+        self.ends(res, obj)
+        self.assertEqual(sorted(res.trial["untried"]), sorted(w["branch"] for w in res.write))
+
+    def test_a_raise_in_the_base(self):
+        with mock.patch.object(F, "_base", side_effect=RuntimeError("x")):
+            res, obj = self.run_job(tw6.two())
+        self.ends(res, obj)
+        self.assertIsNotNone(res.overlap)
 
 
 if __name__ == "__main__":
