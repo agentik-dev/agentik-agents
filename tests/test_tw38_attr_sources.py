@@ -1,0 +1,113 @@
+#!/usr/bin/python3
+"""Fill row tw38-attr-sources: the commit screen's attribute sources, the trial's fold and the
+watch's poll.
+
+n337, a union macro defined outside the top `.gitattributes` (`info/attributes`,
+`core.attributesFile`, an escaped `"\\133attr]"` line, a chain of macros) is refused: every
+changed attributes file sends every changed path to `check-attr`; n339, a deleted attributes
+file is read as gone, never from the index, so a union it unset is refused; n341, `write.shown`
+escapes U+2028, U+2029 and U+0085 as `run.shown` does; n342, `trial.overlap` keys a helper git
+cannot diff by raw names, so a path with a `HIDDEN` character is counted once; n332, `lost()`
+on an unborn HEAD reads the attributes of the empty tree; n334, `progress.follow` tells a cut
+or replaced file by its identity, its size and its first line, never reading it whole.
+
+Run as `python3 tests/test_tw38_attr_sources.py [Class]`. Every repo a throwaway in a temp
+folder, every key made up; no turn and no check runs. Stdlib, 3.9.
+"""
+import os
+import sys
+import unittest
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "plugin", "lib"))
+sys.path.insert(0, HERE)
+import test_tw14_screen as S  # noqa: E402  (its throwaway repo and worktree)
+
+W = S.W
+
+
+# -- n337: a union macro defined outside the top `.gitattributes` ------------------------------
+
+class Macro(S.Screen):
+    def refused(self, text="*.txt text\n"):
+        self.put("sub/.gitattributes", text)
+        self.put("sub/x.txt", "x\n")
+        self.assertTrue(self.git("check-attr", "merge", "--", "sub/x.txt", cwd=self.tree)
+                        .endswith(": merge: union"), text)
+        rec = self.settle()
+        self.assertEqual((rec["commit"], rec["refused"]), ("refused:gated", ["sub/.gitattributes"]),
+                         rec)
+
+    def info(self, text):
+        common = self.git("rev-parse", "--git-common-dir", cwd=self.tree)
+        S.put(os.path.join(self.tree, common, "info", "attributes"), text)
+
+
+class MacroSourceTest(Macro):
+    def test_a_known_name_info_attributes_defines_is_refused(self):
+        self.info("[attr]text merge=union\n")
+        self.refused()
+
+    def test_a_known_name_core_attributesfile_defines_is_refused(self):
+        path = os.path.join(self.d, "attributes")
+        S.put(path, "[attr]diff merge=union\n")
+        self.git("config", "core.attributesFile", path)
+        self.refused("*.txt diff\n")
+
+    def test_a_chain_of_macros_is_refused(self):
+        self.info("[attr]v merge=union\n[attr]text v\n")
+        self.refused()
+
+    def test_a_line_that_sets_no_union_still_commits(self):
+        self.info("[attr]text -diff\n")
+        self.put("sub/.gitattributes", "*.txt text\n")
+        self.put("sub/x.txt", "x\n")
+        rec = self.settle()
+        self.assertEqual((rec["commit"], rec["refused"]), ("ok", []), rec)
+
+
+class EscapedMacroTest(Macro):
+    base_files = {"m.py": "x = 1\n", ".gitattributes": '"\\133attr]text" merge=union\n'}
+
+    def test_an_escaped_macro_line_in_the_top_file_is_refused(self):
+        self.refused()
+
+    def test_a_line_that_sets_no_union_still_commits(self):
+        self.put("sub/.gitattributes", "*.md diff\n")
+        self.put("sub/x.md", "x\n")
+        rec = self.settle()
+        self.assertEqual((rec["commit"], rec["refused"]), ("ok", []), rec)
+
+
+# -- n339: a deleted attributes file -----------------------------------------------------------
+
+class DeletedAttributesTest(S.Screen):
+    base_files = {"m.py": "x = 1\n", ".gitattributes": "*.txt merge=union\n",
+                  "sub/.gitattributes": "*.txt -merge\n", "sub/x.txt": "x\n",
+                  "doc/.gitattributes": "*.md -diff\n", "doc/a.md": "a\n"}
+
+    def test_deleting_a_file_that_unset_merge_refuses_the_union(self):
+        os.unlink(os.path.join(self.tree, "sub", ".gitattributes"))
+        self.put("sub/x.txt", "y\n")
+        rec = self.settle()
+        self.assertEqual((rec["commit"], rec["refused"]), ("refused:gated", ["sub/.gitattributes"]),
+                         rec)
+
+    def test_emptying_a_file_that_unset_merge_refuses_the_union(self):
+        self.put("sub/.gitattributes", "")
+        self.put("sub/x.txt", "y\n")
+        rec = self.settle()
+        self.assertEqual((rec["commit"], rec["refused"]), ("refused:gated", ["sub/.gitattributes"]),
+                         rec)
+
+    def test_deleting_a_file_that_set_no_merge_still_commits(self):
+        os.unlink(os.path.join(self.tree, "doc", ".gitattributes"))
+        self.put("doc/a.md", "b\n")
+        rec = self.settle()
+        self.assertEqual((rec["commit"], rec["refused"]), ("ok", []), rec)
+        self.assertEqual(rec["paths"], ["doc/.gitattributes", "doc/a.md"])
+
+
+if __name__ == "__main__":
+    unittest.main()

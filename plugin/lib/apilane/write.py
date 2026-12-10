@@ -49,8 +49,6 @@ SIZE_CAP = 50 * 1024 * 1024   # adv-commit B5: a changed file over it is refused
 CHUNK = 1024 * 1024           # the screen reads a file this much at a time
 QUOTED_RE = re.compile(rb'"(?:[^"\\]|\\[abfnrtv\\"]|\\[0-3][0-7][0-7])*"')   # git's unquote_c_style
 PATTERN_RE = re.compile(rb"[^ \t\r\n]*")
-KNOWN = frozenset(b"binary conflict-marker-size crlf delta diff encoding eol export-ignore "
-                  b"export-subst filter ident merge text whitespace working-tree-encoding".split())
 BLANK_RE = re.compile(rb"[ \t\r\n]+")      # n271: git's blanks in an attributes line, no other
 STATE_RE = re.compile(rb"[-!]?[A-Za-z0-9_.][-A-Za-z0-9_.]*(?:=.*)?\Z", re.S)   # a name git takes
 # n323: the bidirectional controls and invisible spaces `shown` escapes, as `run.HIDDEN`
@@ -824,9 +822,9 @@ def kinds(tree, changed, key, strict=False, blobs=None, big=None, plain=None):
 def unions(tree, changed, base=None):
     """adv-commit B3: each changed attributes file (`.gitattributes` by `_key`) with a line that
     sets `merge=union`, read without following a link; one over SIZE_CAP is left to `kinds`.
-    tw33 review 1 B3: one naming an attribute git does not document (a macro, it may be), or any
-    where the worktree's top `.gitattributes` defines a macro naming `merge`, is refused where
-    `check-attr` reads `merge=union` on a changed path that `base` does not."""
+    tw33 review 1 B3, tw38 (n337, n339): every other changed one, deleted or emptied among them,
+    is refused where `check-attr`, reading the worktree's files and no index, reads `merge=union`
+    on a changed path that `base` does not, so a macro from any attributes source counts."""
     bad, odd = [], []
     for rel in changed:
         parts = _parts(rel)
@@ -835,15 +833,13 @@ def unions(tree, changed, base=None):
         lines = _attr_lines(os.path.join(tree, rel))
         if any(b"merge=union" in w for _p, w in lines or ()):
             bad.append(rel)
-        elif lines:
-            odd.append((rel, {_attr_name(x) for _p, w in lines for x in w}))
+        elif lines is not None:
+            odd.append(rel)
     if bad or not odd:
         return bad
-    top = _attr_lines(os.path.join(tree, ".gitattributes"), big=[(b"[attr]", [b"merge"])])
-    macro = any(p.startswith((b"[attr]", b'"[attr]')) and b"merge" in map(_attr_name, w)
-                for p, w in top or ())
-    odd = [rel for rel, names in odd if macro or names - KNOWN]
-    now, was = _now_was(tree, changed, base, ("merge",)) if odd else ({}, {})
+    with tempfile.TemporaryDirectory(prefix="apilane-attrs-") as d:
+        now, was = _now_was(tree, changed, base, ("merge",), index=os.path.join(d, "none"),
+                            union=True)
     new = now is None or any(v == "union" and was.get(k) != "union" for k, v in now.items())
     return odd if new else []
 
@@ -864,10 +860,6 @@ def _attr_lines(path, big=None):
         data = fh.read()
     lines = data[3 * data.startswith(b"\xef\xbb\xbf"):].split(b"\n")   # git skips a BOM
     return [got for got in map(_attr_line, lines) if got]
-
-
-def _attr_name(word):
-    return word[1:].split(b"=")[0] if word[:1] in (b"-", b"!") else word.split(b"=")[0]
 
 
 def _attr_line(line):
@@ -1117,12 +1109,14 @@ def _check_attrs(tree, paths, which, *src, index=None):
             for n in range(0, len(f) - 2, 3)} if rc == 0 else None
 
 
-def _now_was(tree, paths, base, which):
+def _now_was(tree, paths, base, which, index=None, union=False):
     """`check-attr`'s `which` on `paths` at `tree`, None where git cannot say, and at `base`,
-    {} where git cannot say; the paths go on its standard input, so no list is too long."""
-    now = _check_attrs(tree, paths, which)
-    if now is None:
-        return None, {}
+    {} where git cannot say; the paths go on its standard input, so no list is too long.
+    `index`, an index file the reading at `tree` takes in place of the worktree's (n339);
+    `union`, `base` is read only where `tree` reads some `union` (n337's cost)."""
+    now = _check_attrs(tree, paths, which, index=index)
+    if now is None or union and "union" not in now.values():
+        return now, {}
     attrs = functools.partial(_check_attrs, tree, paths, which)
     return now, (attrs("--source", base) or _base_attrs(tree, base, attrs) if base else None) or {}
 
