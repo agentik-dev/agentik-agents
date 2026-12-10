@@ -65,9 +65,15 @@ class ShownTest(unittest.TestCase):
             self.assertEqual(got, "a" * len(text[:-1]), got)
         self.assertEqual(RUN.shown("a" * 114 + "\x1b"), "a" * 114 + "\\x1b")
 
-    def test_a_format_character_is_escaped(self):
-        self.assertEqual(RUN.shown("ab‮cd​­"), "ab\\u202ecd\\u200b\\xad")
-        self.assertEqual(RUN.shown("x\U000e0001"), "x\\U000e0001")
+    def test_a_bidirectional_control_or_an_invisible_space_is_escaped(self):
+        self.assertEqual(RUN.shown("ab‮cd​⁦﻿"),
+                         "ab\\u202ecd\\u200b\\u2066\\ufeff")
+
+    def test_joiners_and_tags_stay_as_ordinary_text_needs_them(self):     # review 1 note 1
+        for text in ("می‌خواهم",
+                     "👨‍👩‍👧",
+                     "🏴󠁧󠁢󠁿", "co­op"):
+            self.assertEqual(RUN.shown(text), text)
 
     def test_other_text_reads_as_at_main(self):
         self.assertEqual(RUN.shown("Edit a.py é\t"), "Edit a.py é\\x09")
