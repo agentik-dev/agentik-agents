@@ -790,7 +790,7 @@ def _tool_cmds(ctx, slot, serve, cmds, w, run_dir, deadline, stop, results, call
     (review 3 B1); the helper's view names the command running and its seconds while its
     phase stays `turn`."""
     import time
-    code, short, k = None, False, _round(slot, run_dir)
+    code, short, k, naming = None, False, _round(slot, run_dir), True
     nums = list(nums) if nums is not None else list(range(1, len(cmds) + 1))
     for j, (i, argv) in enumerate(zip(nums, cmds), 1):
         left = deadline - _kept_sec() - time.monotonic()
@@ -808,8 +808,8 @@ def _tool_cmds(ctx, slot, serve, cmds, w, run_dir, deadline, stop, results, call
                                     started=started)
         finally:
             ctx.progress(slot, check=None)
-        if j > 1:
-            _log_as(slot, got, k, j)
+        if j > 1 and naming:
+            naming = _log_as(slot, got, k, j)
         told(got)
         results += got
         if stop.is_set():
@@ -824,17 +824,20 @@ def _tool_cmds(ctx, slot, serve, cmds, w, run_dir, deadline, stop, results, call
 
 def _log_as(slot, got, k, n):
     """n180: the call's command `n` has its log as `round-<k>-<n>.log`, k the call's round, as
-    `check.run` names a round's logs; it ran as the round after k, which the next run takes."""
+    `check.run` names a round's logs; it ran as the round after k, which the next run takes.
+    False where a rename failed: that log keeps its name, the shard its round, and the call renames
+    no later log, so no later run reuses that round's name (review 1 B1)."""
     for r in got:
         if r.get("log"):
             new = os.path.join(os.path.dirname(r["log"]), "round-%d-%d.log" % (k, n))
             try:
                 os.rename(r["log"], new)
             except OSError:
-                return      # the log keeps its name, and the shard its round
+                return False    # the log keeps its name, and the shard its round
             r["log"] = new
     if getattr(slot, "check_runs", 0) > k:
         slot.check_runs = k
+    return True
 
 
 NO_START_TOOL = ("The lane's note: this command did not start inside the lane's sandbox, "

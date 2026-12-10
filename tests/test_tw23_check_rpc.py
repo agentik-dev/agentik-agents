@@ -79,5 +79,46 @@ class LogNameTest(al22.Tool):
                                "round-3-1.log", "round-3-2.log", "round-3-3.log"])
 
 
+class LogRenameFailsTest(al22.Tool):
+    """Review 1 B1: a call whose second log cannot be renamed renames no later log, so every
+    `check.end` names a log holding its own command's output."""
+
+    def test_each_log_holds_its_own_commands_output(self):
+        import json
+        from unittest import mock
+        from apilane import runs as RUNS
+        real, failed = os.rename, []
+
+        def rename(src, dst, *a, **k):
+            if dst.endswith("round-1-2.log") and not failed:
+                failed.append(dst)
+                raise OSError(5, "injected")
+            return real(src, dst, *a, **k)
+
+        os.makedirs(RUNS.folder(self.roots, "c1"), mode=0o700)
+        cmds = [al22.sh("echo A; true"), al22.sh("echo B; true"), al22.sh("echo C; true")]
+
+        def script(h, n, turn):
+            al22.put(h.tree, "ok.txt")
+            with mock.patch("os.rename", rename):
+                h.ask()
+        self.tool({"commands": cmds, "rounds": 1}, script)
+        self.assertTrue(failed)
+        seen = 0
+        for root, _d, files in os.walk(self.roots.state):
+            if "events.jsonl" not in files:
+                continue
+            with open(os.path.join(root, "events.jsonl")) as fh:
+                for line in fh:
+                    o = json.loads(line)
+                    if o.get("event") != "check.end" or not o.get("log"):
+                        continue
+                    want = (o.get("argv") or [""])[-1].split()[1].rstrip(";").encode()
+                    with open(o["log"], "rb") as f:
+                        self.assertEqual(f.read().splitlines()[:1], [want], o["log"])
+                    seen += 1
+        self.assertGreaterEqual(seen, 3)
+
+
 if __name__ == "__main__":
     unittest.main()
