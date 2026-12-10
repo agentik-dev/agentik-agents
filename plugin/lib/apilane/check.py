@@ -1002,4 +1002,24 @@ def start(argv, *, dirs, env=(), memory_mb, home=None, path=None, wrap=None, wal
     except (CheckError, OSError):
         return None
     finally:
-        shutil.rmtree(top, True)
+        _remove(top)
+
+
+def _remove(top):
+    """n295: `top` removed, each folder under it first made readable and writable again, since a
+    check may have run `chmod 000` on one; a failure to remove is written to stderr, never
+    raised."""
+    folders = [top]
+    while folders:
+        here = folders.pop()
+        try:
+            os.chmod(here, 0o700)
+            with os.scandir(here) as items:
+                folders.extend(e.path for e in items if e.is_dir(follow_symlinks=False))
+        except OSError:
+            continue
+    try:
+        shutil.rmtree(top)
+    except OSError as e:
+        sys.stderr.write("apilane: the start's temporary folder %s was not removed: %s\n"
+                         % (top, e))
