@@ -332,9 +332,13 @@ class WatchSigintTest(Fg):
 
     def interrupted(self, argv):
         """`argv` started in a session of its own, its stdout's first line read, then SIGINT to
-        its process group as a terminal's ^C sends it: (returncode, stdout after, stderr)."""
+        its process group as a terminal's ^C sends it: (returncode, stdout after, stderr).
+        SIGINT starts at its default, as from a terminal: a suite run as a shell's background
+        job (make test's halves and floor) starts every child with it ignored, and a program
+        keeps an inherited ignore, as `nohup` relies on."""
         proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, start_new_session=True)
+                                stderr=subprocess.PIPE, start_new_session=True,
+                                preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
         ready = until(lambda: select.select([proc.stdout], [], [], 0)[0], 20)
         self.assertTrue(ready, "the watch printed nothing")
         proc.stdout.readline()
