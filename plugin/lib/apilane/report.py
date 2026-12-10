@@ -93,7 +93,9 @@ def _running(roots, rec, alive, starting=None):
 
 def _types(names, phases=None):
     """`2 explore, 1 review`; al24 R5: a writing helper's phase after its type, `1 implement:
-    check`, several joined by `/` in the order they run."""
+    check`, several joined by `/` in the order they run. n192: where writers share a phase,
+    each phase is counted once (`8 implement: 5 turn/2 check/1 screen`), so the line is
+    bounded by the phases, not by the writers."""
     counts = {}
     for n in names:
         counts[n] = counts.get(n, 0) + 1
@@ -101,7 +103,12 @@ def _types(names, phases=None):
     phases = list(phases or []) + [None] * len(names)
 
     def ph(kind):
-        got = [p for n, p in zip(names, phases) if n == kind and isinstance(p, str) and p]
+        got = {}
+        for n, p in zip(names, phases):
+            if n == kind and isinstance(p, str) and p:
+                got[p] = got.get(p, 0) + 1
+        if len(got) < sum(got.values()):
+            return ": " + "/".join("%d %s" % (c, p) for p, c in got.items())
         return ": " + "/".join(got) if got else ""
     if len(names) == 1:
         return order[0][0] + ph(order[0][0])

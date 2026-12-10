@@ -75,9 +75,10 @@ TEXTS = {
     "resume.live": "%s fanout resume: job {id} has not ended ({running} runs). Nothing ran; "
                    "resume it once {running} has ended." % DOOR,
     "resume.budget": "%s fanout resume: job {id} has {left_usd_text} of its {budget_usd_text} left "
-                     "after the {spent_usd_text} its helpers booked, under the {need_usd_text} the "
-                     "helpers to resume need. Nothing ran; give the new job its budget with "
-                     "--budget-usd." % DOOR,
+                     "after the {spent_usd_text} its helpers booked{need_text}. Nothing ran; give "
+                     "the new job its budget with --budget-usd." % DOOR,
+    "resume.from": "%s fanout resume: the base {sha} of job {id} is not in {repo}. Nothing ran; "
+                   "the old job's records name a commit this repository no longer holds." % DOOR,
     "resume.done": "%s fanout resume: every helper of job {id} is kept ({kept}). Nothing to "
                    "resume." % DOOR,
     "resume.only": "%s fanout resume: {count} helpers of job {id} share the label {label}, and "
@@ -333,6 +334,9 @@ def _texts(fields):
               "pace_usd", "max_month_usd", "left_usd", "need_usd"):
         if k in fields:
             out[k + "_text"] = cents(fields[k])
+    need = fields.get("need_usd")    # n212: a need of 0 is not said
+    out["need_text"] = "" if isinstance(need, (int, float)) and need <= 0 else (
+        ", under the %s the helpers to resume need" % cents(need))
     if "why" in fields:
         out["why_text"] = WALL_DIR.get(fields["why"], fields["why"])
     out["trial_text"] = (", then the trial merge's check of %s s" % fields["trial"]
