@@ -649,16 +649,17 @@ def stray_lines(text):
     not: a command line moved out of its fence, which `skill_lines` would drop in silence.
     n250: also a `$ ` prompt line, and any line with a backticked span that starts it and takes
     more than `--help` (a list item, a sentence). n318: a list item's or a quote's marks are read
-    past, and in the front matter, otherwise no step, a bare command line is flagged too."""
+    past, and in the front matter, otherwise no step, a bare command line is flagged too. N360: a
+    quote's `>` with no space after it is read past, and a front-matter line in backticks too."""
     import re
     verb = "agentik agents fanout"
 
     def lead(bare):     # a list item's, a quote's and a prompt's marks, read past
-        return re.sub(r"^(?:(?:[-*+>]|\d+[.)]|\$)\s+)+", "", bare)
+        return re.sub(r"^(?:(?:[-*+]|\d+[.)]|\$)\s+|>\s*)+", "", bare)
     got, fenced, lines = [], False, text.splitlines()
     if lines[:1] == ["---"] and "---" in lines[1:]:
         end = lines.index("---", 1)
-        got = [ln.strip() for ln in lines[1:end] if lead(ln.strip()).startswith(verb)]
+        got = [ln.strip() for ln in lines[1:end] if lead(ln.strip()).lstrip("`").startswith(verb)]
         lines = lines[end + 1:]
     for line in lines:
         bare = line.strip()
