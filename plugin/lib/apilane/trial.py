@@ -418,7 +418,8 @@ def _run(rec, tried, *, job, repo, from_sha, helpers, lock, home, key, ctx, chec
             rec["head"] = _write.head(tree) or from_sha
             return skip("config", keys=keys)
         try:
-            _merge_one(rec, tree, h["branch"], lock)
+            if not _merge_one(rec, tree, h["branch"], lock):
+                seen = -1   # n308: a failed abort may leave the merge's files; read again
         except Exception as e:      # review 2 B1: the branch is recorded before the raise goes on
             _merge_raised(rec, tree, h["branch"], e)
             raise
@@ -443,7 +444,8 @@ def _run(rec, tried, *, job, repo, from_sha, helpers, lock, home, key, ctx, chec
 
 
 def _merge_one(rec, tree, branch, lock):
-    """One branch merged and recorded in `merged`, or taken back and recorded in `conflicts`."""
+    """One branch merged and recorded in `merged`, or taken back and recorded in `conflicts`;
+    False where `merge --abort` failed."""
     from apilane import write as _write
     with _held(lock):
         rc, _o, err = _write.git(tree, "-c", TEXT % shlex.quote(_write._git()),
@@ -452,14 +454,15 @@ def _merge_one(rec, tree, branch, lock):
     if rc == 0:
         rec["merged"].append(branch)
         rec["head"] = _write.head(tree) or rec["head"]
-        return
+        return True
     paths = _unmerged(tree)
     with _held(lock):
-        _write.git(tree, *(NOREC + ("merge", "--abort")))
+        aborted = _write.git(tree, *(NOREC + ("merge", "--abort")))[0] == 0
     c = {"branch": branch, "paths": paths}
     if not paths:
         c["error"] = _write._fatal(err) or "git exit %d" % rc
     rec["conflicts"].append(c)
+    return aborted
 
 
 def _merge_raised(rec, tree, branch, e):

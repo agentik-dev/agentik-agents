@@ -5,7 +5,7 @@ n306, `lost()` with neither `head` nor `from_sha` reads the attributes at the wo
 `HEAD`, and where no base can be read it runs no plain `git status` while a filter is
 configured (a git before 2.40, whose fallback the tests stand in for); n307, the trial's
 swap check refuses two names of the merged tree that fold alike as `fold`, and passes a CRLF
-blob under `core.autocrlf=true`.
+blob under `core.autocrlf=true`; n308, where `merge --abort` failed the last route read runs.
 
 Run as `python3 tests/test_tw29_screen_trial.py [Class]`. Every repo a throwaway in a temp
 folder, every key made up; no turn runs and no check but a stand-in. Stdlib, 3.9.
@@ -112,6 +112,29 @@ class FoldTest(U.Fixture):
         with open(os.path.join(self.repo, "w.txt"), "rb") as fh:
             self.assertEqual(fh.read(), b"a\r\nb\r\n")
         self.assertEqual(self.screen(["w.txt", "m.py"]), (None, []))
+
+
+# -- n308: the last route read where `merge --abort` failed ---------------------------------------
+
+class AbortTest(U.Fixture):
+    reads = V.Count.reads
+
+    def test_n308_a_last_conflict_whose_abort_failed_is_read_after_the_loop(self):
+        real = W.git
+
+        def git(cwd, *a, **k):
+            if a[-2:] == ("merge", "--abort"):
+                return 128, b"", b"fatal: an abort that failed\n"
+            return real(cwd, *a, **k)
+        with mock.patch.object(W, "git", git):
+            rec, n = self.reads({"m.py": "x = 3\n"})
+        self.assertEqual((rec["merged"], [c["branch"] for c in rec["conflicts"]]),
+                         (["c1-01"], ["c1-02"]))
+        self.assertEqual(n, 5)      # the repo, the trial, one before each merge, the last read
+
+    def test_n308_a_last_conflict_whose_abort_held_is_not_read_again(self):
+        rec, n = self.reads({"m.py": "x = 3\n"})
+        self.assertEqual(n, 4)
 
 
 if __name__ == "__main__":
