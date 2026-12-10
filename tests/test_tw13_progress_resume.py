@@ -396,6 +396,161 @@ class WaitJsonTest(Fg):
         self.assertIn("c1", err)
 
 
+# == n218: fanout resume (al25) ====================================================================
+
+class StoppedResumeTest(Fg):
+    def test_a_stopped_job_resumes_its_helpers_not_kept(self):
+        rc, _o, err = self.main(self.jobfile(jobs=1), "--yes", stop_in="s1")
+        self.assertEqual(rc, 1, err)
+        rc, plan, err = self.one("resume", "c1", "--dry-run", "--json")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual((plan["plan"]["id"], plan["plan"]["resume"]["kept"]), ("c1-r2", []))
+        self.assertEqual([s["label"] for s in plan["plan"]["shards"]], ["s1", "s2"])
+        rc, end, err = self.one("resume", "c1", "--yes", "--json")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual((end["id"], [s["state"] for s in end["shards"]]), ("c1-r2", ["ok", "ok"]))
+
+
+class LostR2Test(al25.Resume):
+    def test_a_lost_r2_is_no_live_resume_and_the_next_is_r3(self):
+        self.first(ended=True)
+        new, _i = self.plan()
+        self.assertEqual(new["id"], "c1-r2")
+        self.lost("c1-r2", job=new)
+        self.assertEqual(self.plan()[0]["id"], "c1-r3")
+        again, _i = self.plan("c1-r2")
+        self.assertEqual(again["id"], "c1-r3")
+        self.assertEqual(again["resume"]["from"], "c1-r2")
+
+
+class LinkResumeTest(al25.Resume):
+    """The old job's files as links to files outside that say otherwise: never followed."""
+
+    def outside(self, name, obj):
+        path = os.path.join(self.root, "outside-" + name)
+        with open(path, "w") as fh:
+            fh.write(obj if isinstance(obj, str) else json.dumps(obj))
+        return path
+
+    def swap(self, name, target):
+        path = os.path.join(RUNS.folder(self.roots, "c1"), name)
+        if os.path.lexists(path):
+            os.unlink(path)
+        os.symlink(target, path)
+
+    def labels(self, new, info):
+        return [s["label"] for s in new["shards"]], [k["label"] for k in info["kept"]]
+
+    def test_fanout_json_and_events_as_links_keep_no_one_on_their_word(self):
+        self.first()
+        base = self.labels(*self.plan())
+        self.assertEqual(base, (["s2"], ["s1"]))
+        verified = {"id": "c1", "rc": 0, "shards": [
+            {"label": s, "state": "ok", "write": {"state": "ok", "commit": "ok",
+                                                  "verify": {"proof": "verified"}}}
+            for s in ("s1", "s2")]}
+        self.swap("fanout.json", self.outside("fanout.json", verified))
+        self.assertEqual(self.labels(*self.plan()), base)
+        evs = "".join(json.dumps({"n": i, "event": "shard.end", "run": "c1-0%d" % i,
+                                  "record": verified["shards"][i - 1]}) + "\n" for i in (1, 2))
+        self.swap("events.jsonl", self.outside("events.jsonl", evs))
+        new, info = self.plan()
+        self.assertIn("s2", self.labels(new, info)[0])
+        self.assertNotIn("s2", self.labels(new, info)[1])
+
+    def test_start_json_as_a_link_is_no_start_of_the_job(self):
+        self.first(ended=True)
+        self.swap("start.json", self.outside("start.json", {
+            "schema": RUNS.START_SCHEMA, "id": "c1", "pid": os.getpid(), "pid_started": "x",
+            "budget_usd": 999.0}))
+        got = al25.bounded(self, lambda: self.plan(alive=lambda pid, started: True),
+                           lambda: None, sec=5)
+        if isinstance(got, Exception):
+            self.assertNotEqual(getattr(got, "fields", {}).get("running"), "c1", got)
+        else:
+            self.assertNotEqual(got[0].get("budget_usd"), 999.0)
+
+    def test_a_checks_log_as_a_link_or_fifo_is_read_never_followed(self):
+        new, _i = al25.KillTest.killed(self)
+        self.assertIn("NO-CHECK-SAID", new["shards"][0]["prompt"])
+        log = os.path.join(self.roots.state, "runs", "c1-02", "log", "round-1-1.log")
+        self.assertTrue(os.path.isfile(log))
+        secret = self.outside("log", "OUTSIDE-LOG-SAID\n")
+        os.unlink(log)
+        os.symlink(secret, log)
+        p = self.plan()[0]["shards"][0]["prompt"]
+        self.assertNotIn("OUTSIDE-LOG-SAID", p)
+        self.assertIn("The last check failed", p)
+        os.unlink(log)
+        os.mkfifo(log)
+        got = al25.bounded(self, self.plan, al25.poke(log), sec=5)
+        self.assertIsInstance(got, tuple, got)
+
+
+class BigJsonTest(al25.Resume):
+    """Valid JSON of 100 MB at the old job's records: past the reader's 64 MiB, read as none."""
+
+    def big(self, name, text):
+        path = os.path.join(RUNS.folder(self.roots, "c1"), name)
+        with open(path, "w") as fh:
+            fh.write(text)
+        self.assertGreater(os.path.getsize(path), 100 * 1000 * 1000)
+
+    def test_a_100_mb_fanout_json_or_events_file_is_answered_and_keeps_no_one(self):
+        self.first(ended=True)
+        pad = "x" * (100 * 1000 * 1000)
+        self.big("fanout.json", json.dumps({"id": "c1", "rc": 0, "pad": pad}))
+        t0 = time.monotonic()
+        new, info = self.plan()
+        self.assertEqual([s["label"] for s in new["shards"]], ["s2"])
+        line = json.dumps({"n": 1, "event": "plan", "pad": "y" * 1000}) + "\n"
+        self.big("events.jsonl", line * (100 * 1000 + 10))
+        new, info = self.plan()
+        self.assertEqual(info["kept"], [])
+        self.assertEqual(sorted(s["label"] for s in new["shards"]), ["s1", "s2"])
+        self.assertLess(time.monotonic() - t0, 30)
+
+
+class ResumedKillTest(al25.Resume):
+    """A kill in a resumed job's mend turn, then `fanout resume` of the resumed job."""
+
+    def test_a_kill_in_a_resumed_mend_turn_resumes_from_its_round(self):
+        new, _i = al25.KillTest.killed(self)
+        self.assertEqual(new["id"], "c1-r2")
+        RUNS.make(self.roots, "c1-r2")
+        RUNS.write(self.roots, "c1-r2", "start.json", {
+            "schema": RUNS.START_SCHEMA, "id": "c1-r2", "pid": 1, "pid_started": "x",
+            "budget_usd": 3.0, "resumed_from": "c1"})
+        self.fan(J.from_obj(new), writes=lambda t, n, k: put(t, "still-%d.txt" % k))
+        run = "c1-r2-01"
+        cut = {}
+
+        def go(e):
+            if e.get("run") == run and "n" in cut or e["event"] in ("trial", "done"):
+                return None
+            if (e["event"], e.get("run")) == ("check.end", run):
+                cut["n"] = e["n"]
+            return e
+        self.events_edit(go, fid="c1-r2")
+        self.assertIn("n", cut, "round 1's check of the resumed helper")
+        path = os.path.join(self.roots.state, "runs", run, "run.json")
+        rec = self.run_json(run)
+        for k in ("verify", "cost_usd"):
+            rec.pop(k, None)
+        rec.update(state="running", grant_usd=1.0, checkpoint=dict(
+            rec["checkpoint"], phase="turn", round=2))
+        al21b.RUN._write_json(path, rec)
+        again, info = self.plan("c1-r2")
+        self.assertEqual(again["id"], "c1-r3")
+        s = again["shards"][0]
+        self.assertEqual(s["label"], "s2")
+        self.assertEqual(s["from"], rec["checkpoint"]["head"])
+        self.assertIn("The last check failed", s["prompt"])
+        self.assertIn("NO-CHECK-SAID", s["prompt"].split("The last check failed")[1])
+        # s1, kept by c1, stays kept: the resume key accumulates; c1-r2 kept no one of its own
+        self.assertEqual((again["resume"]["kept"], info["kept"]), (["c1-01"], []))
+
+
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--child"]:
         sys.exit(child_main(sys.argv[2], sys.argv[3:]))
