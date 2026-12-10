@@ -283,6 +283,9 @@ def check_plan(job, lane, roots, refusals=None, start=None):
     return out
 
 
+_STARTED = {}     # n294: the starts that passed, each taken once by the next alike in-process
+
+
 def check_starts(job, roots, ck, *, refusals=None, start=None):
     """Al28: each distinct resolved command of `ck`, the plan's `check`, started once in the
     runner's sandbox (`check.start`: the platform's own wall, never a stand-in a run was given,
@@ -290,11 +293,15 @@ def check_starts(job, roots, ck, *, refusals=None, start=None):
     cut at `check.START_SEC`, its output discarded); an exit of 126 or 127 with no cut is
     `check.start`, the command could not start there. Any other exit, a cut and a refusal of the
     runner pass. Where the base is not read, or tracks more than `check.START_PATHS` paths, its
-    shards' commands are not started: the plan passes, as where nothing is proved."""
+    shards' commands are not started: the plan passes, as where nothing is proved. N294: a start
+    that passed is kept in `_STARTED` for the next call in this process with the same start,
+    command, base and caps (the CLI's run after its plan), which takes it in place of a second
+    start; a refused start is never kept."""
     from apilane import check as _check
     if start is None:
         start = _check.start
     c = getattr(job, "check", None) or {}
+    dirs, env = list(getattr(job, "dirs", ()) or ()), c.get("env") or {}
     seen, trees = [], {}
     for shard, got in zip(job.shards, ck.get("shards") or ()):
         base = _start_base(job, shard) if got else None
@@ -308,12 +315,17 @@ def check_starts(job, roots, ck, *, refusals=None, start=None):
             if (argv, base) in seen:
                 continue
             seen.append((argv, base))
-            rec = start(list(argv), dirs=list(getattr(job, "dirs", ()) or ()),
-                        env=c.get("env") or {}, memory_mb=ck.get("memory_mb") or 4096,
+            key = (start, repr((argv, base, dirs, sorted(env.items()), ck.get("memory_mb"),
+                                roots.home)))
+            if _STARTED.pop(key, None) is not None:
+                continue
+            rec = start(list(argv), dirs=dirs, env=env, memory_mb=ck.get("memory_mb") or 4096,
                         home=roots.home, tree=trees[base])
             if isinstance(rec, dict) and not rec.get("cut") and rec.get("exit") in (126, 127):
                 _refuse(refusals, FanoutError("check.start", command=_check.shown_bytes(argv),
                                               exit=rec["exit"]))
+            else:
+                _STARTED[key] = True
 
 
 def _start_base(job, shard):

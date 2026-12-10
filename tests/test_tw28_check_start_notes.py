@@ -149,7 +149,7 @@ class ReuseTest(al28.Bin, al28.al21b.Checks):
         patch = mock.patch.object(F, "check_on_file", return_value=[])
         patch.start()
         self.addCleanup(patch.stop)
-        self.addCleanup(F._STARTED.clear)
+        self.addCleanup(lambda: getattr(F, "_STARTED", {}).clear())
 
     def start(self, argv, **k):
         self.started.append(list(argv))
@@ -165,7 +165,7 @@ class ReuseTest(al28.Bin, al28.al21b.Checks):
         self.assertEqual(len(self.started), 1)
         self.fan(job, check_start=self.start)
         self.assertEqual(len(self.started), 1)
-        self.fan(job, check_start=self.start)
+        self.fan(self.cjob({"commands": [[SH, "-c", "exit 0"]]}, id="c2"), check_start=self.start)
         self.assertEqual(len(self.started), 2, "a kept start is used once")
 
     def test_a_refused_start_is_never_kept(self):
