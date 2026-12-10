@@ -5,7 +5,8 @@ n306, `lost()` with neither `head` nor `from_sha` reads the attributes at the wo
 `HEAD`, and where no base can be read it runs no plain `git status` while a filter is
 configured (a git before 2.40, whose fallback the tests stand in for); n307, the trial's
 swap check refuses two names of the merged tree that fold alike as `fold`, and passes a CRLF
-blob under `core.autocrlf=true`; n308, where `merge --abort` failed the last route read runs.
+blob under `core.autocrlf=true`; n308, where `merge --abort` failed the last route read runs; n309, an explicit `rounds: 0` is read
+as no round made only where `why` is `state:timeout`, else the checkpoint's round is.
 
 Run as `python3 tests/test_tw29_screen_trial.py [Class]`. Every repo a throwaway in a temp
 folder, every key made up; no turn runs and no check but a stand-in. Stdlib, 3.9.
@@ -135,6 +136,32 @@ class AbortTest(U.Fixture):
     def test_n308_a_last_conflict_whose_abort_held_is_not_read_again(self):
         rec, n = self.reads({"m.py": "x = 3\n"})
         self.assertEqual(n, 4)
+
+
+# -- n309: an explicit `rounds: 0` read as a count only for a timed-out turn ----------------------
+
+class RoundsTest(unittest.TestCase):
+    CP = {"round": 3, "phase": "commit"}
+
+    def rounds(self, v, cp=None):
+        from apilane import resume as RES
+        return RES._rounds(v, self.CP if cp is None else cp)
+
+    def test_n309_an_error_records_rounds_0_reads_the_checkpoint(self):
+        """fanout's `failed()` and its `state:failed` records carry the lane's `rounds: 0`."""
+        for why in ("state:failed", "error:RuntimeError", "error:record"):
+            self.assertEqual(self.rounds({"why": why, "rounds": 0}), 3, why)
+        self.assertEqual(self.rounds({"why": "state:failed", "rounds": 0},
+                                     {"round": 3, "phase": "turn"}), 2)
+
+    def test_n309_a_timed_out_turns_rounds_0_is_no_round_made(self):
+        self.assertEqual(self.rounds({"why": "state:timeout", "rounds": 0}), 0)
+
+    def test_n309_a_count_or_no_count_reads_as_before(self):
+        self.assertEqual(self.rounds({"why": "failed", "rounds": 2}), 2)
+        self.assertEqual(self.rounds({"proof": "verified", "rounds": 1}), 1)
+        self.assertEqual(self.rounds({}), 3)
+        self.assertEqual(self.rounds({}, {"round": 1, "phase": "screen"}), 0)
 
 
 if __name__ == "__main__":
