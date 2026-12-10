@@ -130,5 +130,45 @@ class LostQueuedTest(tw16.Base):
         self.assertEqual((got["s2"]["state"], got["s2"]["next"]), ("lost", [RESUME]))
 
 
+def lane_validate():
+    path = os.path.join(REPO, "scripts", "lane-validate")
+    loader = importlib.machinery.SourceFileLoader("lane_validate_tw21", path)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(mod)
+    return mod
+
+
+class WordsTest(unittest.TestCase):
+    def test_n287_n3_resume_live_names_the_stop_that_ends_it(self):
+        for running, stop in (("c1", "c1"), ("c1-02", "c1"), ("c1-r2", "c1-r2"),
+                              ("c1-r2-01", "c1-r2-01")):
+            text = MSG.say("resume.live", id="c1", running=running)
+            self.assertIn("agentik agents fanout stop %s ends it." % stop, text)
+        self.assertIn("job c1-r2 has not ended (c1-r2-01 runs)",
+                      MSG.say("resume.live", id="c1-r2", running="c1-r2-01"))
+        self.assertIn("fanout stop c1-r2 ends it",
+                      MSG.say("resume.live", id="c1-r2", running="c1-r2-01"))
+
+    def test_n253_resume_from_has_its_fix_and_its_validate_code(self):
+        fields = {"repo": "/r", "sha": "a" * 40, "id": "c1"}
+        o = CLI.error_obj("resume.from", fields)
+        self.assertEqual(o["fix"], "agentik agents fanout plan JOB")
+        self.assertEqual(lane_validate().refusal(MSG.say("resume.from", **fields)), "resume.from")
+
+    def test_n253_n285_the_readme_names_resume_from_and_the_codes_branch_rule(self):
+        with open(os.path.join(REPO, "README.md"), "rb") as fh:
+            raw = fh.read()
+        with open(os.path.join(REPO, "design", "readme", "source.md"), "rb") as fh:
+            self.assertEqual(fh.read(), raw)
+        text = raw.decode("utf-8")
+        self.assertIn("`resume.budget`", text)
+        self.assertIn("`resume.from`", text)
+        self.assertNotIn("left out where another helper of the job is not kept", text)
+        self.assertIn("left out where another helper's `next` names `fanout resume`", text)
+        want = hashlib.sha256(raw).hexdigest()
+        with open(os.path.join(REPO, "design", "readme", "rendered.sha256")) as fh:
+            self.assertEqual({ln.split()[0] for ln in fh if ln.strip()}, {want})
+
+
 if __name__ == "__main__":
     unittest.main()
