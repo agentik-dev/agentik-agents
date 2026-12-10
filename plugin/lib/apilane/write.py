@@ -362,9 +362,10 @@ def make(w, check_dirs=None, home=None, lock=None, held=False):
 
 # -- the list, and what refuses it (E15 a to d) ---------------------------------------------
 
-def listing(tree):
-    """(changed, ignored, deleted): the paths `G status` lists, worktree-relative."""
-    rc, out, err = git(tree, *STATUS)
+def listing(tree, attrs=None):
+    """(changed, ignored, deleted): the paths `G status` lists, worktree-relative; `attrs`, a
+    commit whose attributes git reads in place of the worktree's (`--attr-source`, git 2.40)."""
+    rc, out, err = git(tree, *(("--attr-source=" + attrs,) if attrs else ()) + STATUS)
     if rc != 0:
         raise WriteError("write.list", path=tree, why=_first(err))
     changed, ignored, deleted = [], [], []
@@ -411,15 +412,16 @@ def _gitpart(rel):
 
 
 def _gitdir(p):
-    """adv-commit B2: a folder, by `lstat`, that git takes for a git folder: a `HEAD` beside
-    `objects`, `refs` or `commondir`, each name by `_key`."""
+    """adv-commit B2: a folder, by `lstat`, that git takes for a git folder, as git's own test
+    reads one (n269): a `HEAD` beside `objects` and `refs`, or beside `commondir`, each name by
+    `_key`."""
     try:
         if not stat.S_ISDIR(os.lstat(p).st_mode):
             return False
         names = {_key(n) for n in os.listdir(p)}
     except OSError:
         return False
-    return "head" in names and bool(names & {"objects", "refs", "commondir"})
+    return "head" in names and ({"objects", "refs"} <= names or "commondir" in names)
 
 
 def _gitdirs(tree, rel, seen):
@@ -745,13 +747,14 @@ def _scan(fh, size, needles):
     return found, h.hexdigest() if n == size else None
 
 
-def kinds(tree, changed, key, strict=False, blobs=None, big=None):
+def kinds(tree, changed, key, strict=False, blobs=None, big=None, plain=None):
     """R11 d: (kind, leak): each changed path not a regular file nor a deletion, or over
     SIZE_CAP by its `fstat` (adv-commit B5); each regular file holding the key's value or an age
     key's prefix, opened without following a link and read in CHUNKs. `strict`, a shard with a
     check, also refuses a path under a part that is a link or another kind (al21b review 1 B4).
     `blobs`, a dict, gains each read file's blob id, which `commit_paths` checks (B4). `big`, a
-    list, takes each file over SIZE_CAP in place of `kind` (tw14 review 1 N3)."""
+    list, takes each file over SIZE_CAP in place of `kind` (tw14 review 1 N3). `plain`, a set,
+    gains each read file with no owner's execute bit, which `commit_paths` checks (n270)."""
     kind, leak = [], []
     needles = [KEY_PREFIX] + ([key.encode()] if key else [])
     for rel in changed:
@@ -781,6 +784,8 @@ def kinds(tree, changed, key, strict=False, blobs=None, big=None):
             leak.append(rel)
         if blobs is not None:
             blobs[rel] = blob
+        if plain is not None and not st.st_mode & stat.S_IXUSR:
+            plain.add(rel)
     return kind, leak
 
 
@@ -884,11 +889,12 @@ def _expected(tree, branch, expect):
     return ref, expect, None
 
 
-def _swapped(tree, new, paths, blobs):
+def _swapped(tree, new, paths, blobs, plain=(), base=None):
     """adv-commit B4: the first of `paths` whose entry in the tree `new` is not what the screen
     read: a regular file's blob of the id in `blobs`, or of the id `hash-object --path` gives
     the bytes read where a filter or an end-of-line rule the base sets converts them; a path
-    the screen read as deleted holds no entry. None where every one is."""
+    the screen read as deleted holds no entry; a `100755` entry of a file the screen read in
+    `plain` (no execute bit) where `base` holds no `100755` (n270). None where every one is."""
     rc, out, _e = git(tree, "ls-tree", "-r", "-z", new)
     if rc != 0:
         return paths[0] if paths else None
@@ -907,7 +913,15 @@ def _swapped(tree, new, paths, blobs):
             return rel
         if e[2] != want and e[2] != _converted(tree, rel, want):
             return rel
+        if e[0] == "100755" and rel in plain and _mode(tree, base, rel) != "100755":
+            return rel
     return None
+
+
+def _mode(tree, base, rel):
+    """The mode `base` holds at `rel`, or None."""
+    rc, out, _e = git(tree, "ls-tree", "-z", base or "HEAD", "--", rel)
+    return out.split(b" ", 1)[0].decode() if rc == 0 and out else None
 
 
 def _converted(tree, rel, want):
@@ -928,7 +942,7 @@ def _converted(tree, rel, want):
     return out.decode().strip() if rc == 0 else None
 
 
-def commit_paths(tree, paths, message, branch=None, expect=None, blobs=None):
+def commit_paths(tree, paths, message, branch=None, expect=None, blobs=None, plain=()):
     """`G add -- <paths>`, then the commit made onto the head the lane last saw and nowhere else
     (al21b review 2 B2): the index's tree written, a commit of it made with `expect` its one
     parent, and the branch's ref moved from `expect` to it by one compare-and-swap
@@ -936,7 +950,7 @@ def commit_paths(tree, paths, message, branch=None, expect=None, blobs=None):
     never made again as a root commit. (ok, git's first stderr line or the line that says the
     branch is gone or moved). The message is the two paragraphs `git commit -m -m` would write.
     `blobs`, the screen's ids (`kinds`), refuses a tree whose changed paths hold other than
-    those files (adv-commit B4)."""
+    those files (adv-commit B4), or one made executable since (`plain`, n270)."""
     ref, expect, line = _expected(tree, branch, expect)
     if line:
         return False, line
@@ -946,7 +960,8 @@ def commit_paths(tree, paths, message, branch=None, expect=None, blobs=None):
     rc, out, err = _locked_git(tree, "write-tree")
     if rc != 0:
         return False, _first(err) or "git write-tree exit %d" % rc
-    bad = _swapped(tree, out.decode().strip(), paths, blobs) if blobs is not None else None
+    bad = _swapped(tree, out.decode().strip(), paths, blobs, plain, expect) \
+        if blobs is not None else None
     if bad is not None:
         return False, "%s changed after the screen" % shown(bad)
     rc, new, err = git(tree, "commit-tree", out.decode().strip(), "-p", expect,
@@ -1105,8 +1120,8 @@ def _settle(w, *, state, label, run, key, home, commit_step, shard_type="impleme
     if bad:
         rec.update(commit="refused:gated", refused=bad)
         return rec
-    blobs, big = {}, []
-    kind, leak = kinds(tree, changed, key, strict=split, blobs=blobs, big=big)
+    blobs, big, plain = {}, [], set()
+    kind, leak = kinds(tree, changed, key, strict=split, blobs=blobs, big=big, plain=plain)
     kind = sorted(set(kind + strange))
     if kind:
         rec.update(commit="refused:kind", refused=kind)
@@ -1126,7 +1141,8 @@ def _settle(w, *, state, label, run, key, home, commit_step, shard_type="impleme
                + ("" if check is None else ", check %s" % check))
     expect = expect or w.get("from_sha")
     step = commit_step or (lambda t, p, m: commit_paths(t, p, m, branch=w.get("branch"),
-                                                        expect=expect, blobs=blobs))
+                                                        expect=expect, blobs=blobs,
+                                                        plain=plain))
     if before_commit is not None:
         before_commit(sorted(changed))
     with _held(lock):
@@ -1155,10 +1171,13 @@ def lost(rec, home=None, key=None):
     tree, repo = rec.get("worktree"), rec.get("repo")
     if not tree or not repo or not os.path.isdir(tree):
         return None
-    try:
-        changed, ignored, _d = listing(tree)
+    try:            # n274: no filter a helper's attributes file routes runs in the status
+        changed, ignored, _d = listing(tree, rec.get("head") or rec.get("from_sha"))
     except WriteError:
-        changed, ignored = [], []
+        try:        # a git before 2.40, or a base it cannot read: the listing as before
+            changed, ignored, _d = listing(tree)
+        except WriteError:
+            changed, ignored = [], []
     refused = rec.get("state") == "leak" or any(_control(r) for r in changed + ignored)
     if not refused:
         strange, gits = odd(tree)
