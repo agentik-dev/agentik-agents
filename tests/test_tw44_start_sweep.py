@@ -1,16 +1,18 @@
 #!/usr/bin/python3
-"""Fill row tw44-start-sweep: the start's folder sweep after tw42, n386, n387, n389.
+"""Fill row tw44-start-sweep: the start's folder sweep after tw42, n386, n387, n389, n390.
 
 n386: a dead start's folder the sweep cannot remove gets no stderr line from a start that does
 not own it; a start's own folder that is not removed still says so. n387: the sweep keeps a dead
 start's folder while the command group it recorded (`check.group_at`) still runs, and removes it
 at the first start after that group ends. n389: a folder whose pid is taken by a live process
-stays until that process ends, and the next start then removes it.
+stays until that process ends, and the next start then removes it. n390: no line of `probe.py`'s
+module docstring is over 100 characters.
 
 Run as `python3 tests/test_tw44_start_sweep.py [Class]`. No test starts the real claude: the
 starts run `/bin/sh` under a list's copy for a wall, in a temp folder of their own, and each
 group a test leaves is ended in its cleanup. Stdlib, 3.9.
 """
+import ast
 import contextlib
 import io
 import json
@@ -28,6 +30,9 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 import test_tw42_start_tests as tw42  # noqa: E402  (its child that starts, or is killed in one)
 from apilane import check as C  # noqa: E402
+
+PROBE = os.path.join(tw42.LIB, "apilane", "probe.py")
+
 
 def child(tmp, *sig):
     env = dict(os.environ, TMPDIR=tmp)
@@ -139,6 +144,16 @@ class ReusedPidTest(unittest.TestCase):
         p = child(tmp)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(left(tmp), [])
+
+
+class ProbeDocTest(unittest.TestCase):
+    """n390: `probe.py`'s module docstring holds no line over 100 characters."""
+
+    def test_no_docstring_line_over_100(self):
+        with open(PROBE, encoding="utf-8") as f:
+            doc = ast.get_docstring(ast.parse(f.read()), clean=False)
+        long_ = [(n, len(x)) for n, x in enumerate(doc.splitlines(), 1) if len(x) > 100]
+        self.assertEqual(long_, [])
 
 
 if __name__ == "__main__":
