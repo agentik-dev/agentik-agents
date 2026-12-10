@@ -453,7 +453,9 @@ class ProfileTest(unittest.TestCase):
 
     def test_the_signature_is_unchanged(self):
         import inspect
-        self.assertEqual(str(inspect.signature(wall.wrap)), "(argv, *, read, write, net, home)")
+        # row mc2 adds `contain`, the check runner's alone, with a default: every caller's call holds
+        self.assertEqual(str(inspect.signature(wall.wrap)),
+                         "(argv, *, read, write, net, home, contain=None)")
 
 
 class BwrapGitTest(al2b.BwrapArgvTest):

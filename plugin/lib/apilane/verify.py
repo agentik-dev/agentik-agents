@@ -191,7 +191,7 @@ def _refusal_rec(e, argv):
     from apilane import check as _check
     rec = {"argv": list(argv)} if argv is not None else {}
     rec.update({"exit": None, "seconds": 0.0, "cut": None, "tail": None, "log": None,
-                "refused": _check.refusal_text(e)})
+                "swept": None, "refused": _check.refusal_text(e)})
     return rec
 
 
