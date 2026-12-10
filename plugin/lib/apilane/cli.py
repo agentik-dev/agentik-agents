@@ -1099,7 +1099,7 @@ def run_verbs(picked, roots, parts, stdout, err):
 def helper_line(h):
     """`fanout status <id>`'s line of one helper (al24 R5)."""
     bits = ["%s (%s): %s" % (h.get("label"), h.get("type"), h.get("phase") or h.get("state"))]
-    if h.get("rounds"):
+    if h.get("rounds") and h.get("round") is not None:  # tw16 F2: an ended helper has none
         bits.append("round %s of %s" % (h.get("round"), h.get("rounds")))
     if h.get("check"):
         bits.append("check %s, %ss" % (h.get("check"), h.get("check_sec")))
