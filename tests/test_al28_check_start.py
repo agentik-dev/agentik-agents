@@ -297,7 +297,9 @@ class RunTest(Bin, al21b.Checks):
             seen.append(sorted(k))
             return {"exit": 127, "cut": None}
         with mock.patch.object(C, "start", start):
-            code, _f = code_of(self.fan, self.cjob({"commands": [[SH, "-c", "exit 0"]]}))
+            # None, over the harness's stub: the run's own default start is what this proves
+            code, _f = code_of(self.fan, self.cjob({"commands": [[SH, "-c", "exit 0"]]}),
+                               check_start=None)
         self.assertEqual(code, "check.start")
         self.assertEqual(seen, [["dirs", "env", "home", "memory_mb", "tree"]])
 
