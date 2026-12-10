@@ -641,7 +641,7 @@ def _run_job(job, roots, lane, parts, stdin, stdout, err, child, dry, yes, as_js
             return 1
     if detach:
         return detach_run(job, roots, stdout, err, as_json, child, parts.started,
-                          notes=_fanout.notices(plan), one=resumed is not None)
+                          notes=_fanout.notices(plan))
     runs.sweep(roots, alive=parts.alive)
     # the run's folder by one exclusive mkdir, as --detach takes it, unless this is the detached
     # child of the folder's maker (its stdout is the folder's log.txt): one run a folder (R1-F2, F3)
@@ -828,15 +828,15 @@ def _text(path):
         return ""
 
 
-def detach_run(job, roots, stdout, err, as_json, child=None, started=None, notes=None, one=False):
+def detach_run(job, roots, stdout, err, as_json, child=None, started=None, notes=None):
     """--detach: start `fanout - --yes` in a session of its own, then poll, never signal, until
     its start.json holds its pid (0), it is gone (1 reserved, else its own exit), or 120 s (124).
     It records its child's pid and start time in child.json, and removes only the folder it made
     while that holds no start.json (R1-F2, F4). Its --json line carries `notes`, the plan's notices
     (review 1 F4); the child, run with --yes, prints them to its log and marks the month's. It
-    carries `start_path` too, the absolute path of the run's start.json (al19 S1, n64). With
-    `one` (`fanout resume`, whose --json answers one object, al25), a child that ends before its
-    start.json is one error object: `detach.lost`, else `detach.ended` (n213)."""
+    carries `start_path` too, the absolute path of the run's start.json (al19 S1, n64). Under
+    --json a child that ends before its start.json is one error object, a plain job's as
+    `fanout resume`'s (n213, n245): `detach.lost`, else `detach.ended`."""
     from apilane import messages, proc, runs
     budget = _raised_usd(job)
     path, made = runs.make(roots, job.id)
@@ -889,14 +889,14 @@ def detach_run(job, roots, stdout, err, as_json, child=None, started=None, notes
                 err(messages.say("detach.lost", id=job.id, budget_usd=budget))
                 if text:
                     err(text)
-                if one and as_json:
+                if as_json:
                     fanout_error(stdout, "detach.lost", {"id": job.id, "budget_usd": budget})
                 return 1
             if text:
                 err(text)
             runs.drop(roots, job.id, made)
             rc = kid.returncode
-            if one and as_json:     # n213: the child's last line is what it said
+            if as_json:     # n213: the child's last line is what it said
                 said = ([l for l in text.split("\n") if l.strip()] or [""])[-1]
                 fanout_error(stdout, "detach.ended", {"id": job.id, "exit": rc}, text=(
                     "fan-out %s: its process ended (exit %s) before its start record; nothing is "
