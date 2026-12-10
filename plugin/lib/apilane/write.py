@@ -829,15 +829,29 @@ def ignored_gits(tree, ignored):
     return bad
 
 
-def _routing(tree, changed):
-    """n176: the attributes files among `changed`, there now, where the configuration git reads
-    at `tree` names a filter's command or a merge driver (as the trial reads it, N4)."""
-    attrs = sorted(r for r in changed if _fold(r.rsplit("/", 1)[-1]) == ".gitattributes"
-                   and os.path.lexists(os.path.join(tree, r)))
-    if not attrs:
-        return []
+def _routing(tree, changed, base):
+    """n176: the paths about to be added that an attributes file in the worktree (a helper's,
+    ignored or not) routes to a filter or a merge driver the configuration at `tree` names (as
+    the trial reads it, N4), where the attributes at `base` do not route them so. A git before
+    2.40 (no `check-attr --source`) reads every such route as new."""
+    adds = sorted(r for r in changed if os.path.lexists(os.path.join(tree, r)))
     from apilane import trial as _trial
-    return attrs if _trial.routed(tree) else []
+    keys = _trial.routed(tree) if adds else []
+    if not keys:
+        return []
+    drivers = {(k.split(".")[0].lower(), ".".join(k.split(".")[1:-1])) for k in keys}
+
+    def attrs(*src):
+        rc, out, _e = git(tree, "check-attr", *src, "-z", "filter", "merge", "--", *adds)
+        f = out.split(b"\0")
+        return {(os.fsdecode(f[n]), f[n + 1].decode()): f[n + 2].decode("utf-8", "replace")
+                for n in range(0, len(f) - 2, 3)} if rc == 0 else None
+    now = attrs()
+    if now is None:
+        return adds
+    was = (attrs("--source", base) if base else None) or {}
+    return sorted({p for (p, a), v in now.items() if v != was.get((p, a)) and (
+        (a, v) in drivers or ("unreadable", "") in drivers and v not in ("unspecified", "unset"))})
 
 
 def settle(w, *, state, label, run, key=None, home=None, commit_step=None, kind="implement",
@@ -854,8 +868,8 @@ def settle(w, *, state, label, run, key=None, home=None, commit_step=None, kind=
     (al22 review 2 B3), are left out of the listing as if absent; None leaves it as it was.
     `check`, the last check's result where the shard has a check (al25 R2), ends the message's
     second line. `before_commit(paths)`, where given, is called once the screen has passed and
-    before the commit is made (n189: a caller's `commit` phase). An attributes file among the
-    changed paths, where the tree's configuration names a filter's command or a merge driver, is
+    before the commit is made (n189: a caller's `commit` phase). A changed path that an attributes
+    file in the worktree newly routes to a configured filter's command or merge driver is
     `refused:gated` (n176: the lane's `add` would run that command on the helper's files)."""
     return _shown_rec(_settle(w, state=state, label=label, run=run, key=key, home=home,
                               commit_step=commit_step, shard_type=kind, lock=lock, split=split,
@@ -901,7 +915,7 @@ def _settle(w, *, state, label, run, key, home, commit_step, shard_type="impleme
             return rec
     else:           # review 2 note 1: a job with no check reads the list as the pin did
         mine = _gate_lines(os.path.join(tree, ".claude", "edit-gates"), follow=False)
-    bad = gated(tree, w["repo"], home, changed, mine=mine) or _routing(tree, changed)
+    bad = gated(tree, w["repo"], home, changed, mine=mine) or _routing(tree, changed, expect or w.get("from_sha"))
     if bad:
         rec.update(commit="refused:gated", refused=bad)
         return rec
