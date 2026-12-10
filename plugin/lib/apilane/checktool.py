@@ -9,7 +9,9 @@ shard's named commands (none: all). It runs nothing: it writes `<tool dir>/reque
 one rename, `{n, nonce, commands}`, and waits for `response-<n>.json` holding its own `n` and
 `nonce`, whose `text` it returns. A response that lacks the nonce is passed over, so a helper's
 forged one never reaches the model; the lane's, written by one rename, replaces it. A request
-it does not know it answers with -32601 at once (the CLI's `server/discover`).
+it does not know it answers with -32601 at once (the CLI's `server/discover`). On a
+`notifications/cancelled` for its call it writes `cancel-<n>.json`, `{n, nonce}`, by one rename:
+the lane ends that call unanswered, or never runs a request it has not read (n179).
 
 `Serve` is the lane's half, run by the shard's own thread through `tick` (run.run_shard's
 seam). `turn()` clears `<run>/tool/` before each turn, writes the config file and returns the
@@ -22,7 +24,6 @@ rename. The request holds indexes only: the commands are the lane's own (`work`)
 
 import json
 import os
-import re
 import shutil
 import stat
 import threading
@@ -39,11 +40,12 @@ CAP = 4096              # the largest request the lane reads
 ABOUT = 1024            # the tool's description, in bytes at most
 FOLDER = "tool"
 CONFIG = "mcp.json"
-_REQ = re.compile(r"\Arequest-([1-9][0-9]{0,5})\.json\Z")
+WINDOW = CALLS          # n178: the request numbers a tick reads, past the one the lane expects
 
 SERVER = r'''
 import json, os, select, stat, sys, time, secrets
 d, own, about = sys.argv[1], int(sys.argv[2]) / 1000.0, sys.argv[3]
+CAP = @CAP@
 SCHEMA = {"type": "object", "additionalProperties": False, "properties": {"commands": {
     "type": "array", "items": {"type": "integer", "minimum": 0},
     "description": "indexes of the commands to run, from 0; omit it to run them all"}}}
@@ -63,12 +65,22 @@ def feed(block):
         try:
             m = json.loads(line.decode("utf-8", "replace"))
         except ValueError:
-            m = None
+            send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}})
+            continue
         if isinstance(m, dict):
             held.append(m)
-        elif line.strip():
-            send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}})
+        else:
+            send({"jsonrpc": "2.0", "id": None, "error": {"code": -32600,
+                                                          "message": "invalid request"}})
     return True
+def put(name, body):
+    tmp = os.path.join(d, ".%s-%s" % (name, body["nonce"]))
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        os.write(fd, json.dumps(body).encode())
+    finally:
+        os.close(fd)
+    os.rename(tmp, os.path.join(d, name))
 def text(t, err):
     return {"content": [{"type": "text", "text": t}], "isError": bool(err)}
 def answer(rid, nonce, k):
@@ -90,24 +102,21 @@ def answer(rid, nonce, k):
         return None
     return text(str(got.get("text")), got.get("error"))
 def call(rid, args):
-    n[0] += 1
-    k, nonce = n[0], secrets.token_hex(16)
+    k, nonce = n[0] + 1, secrets.token_hex(16)
+    body = {"n": k, "nonce": nonce, "commands": args.get("commands")}
+    if len(json.dumps(body).encode()) > CAP:    # the lane reads no more: refused here at once
+        return send({"jsonrpc": "2.0", "id": rid, "result": text(
+            "refused: request: over %d bytes; nothing ran" % CAP, True)})
     try:
         os.unlink(os.path.join(d, "response-%d.json" % k))
     except OSError:
         pass
-    tmp = os.path.join(d, ".request-%d-%s" % (k, nonce))
     try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        try:
-            os.write(fd, json.dumps({"n": k, "nonce": nonce,
-                                     "commands": args.get("commands")}).encode())
-        finally:
-            os.close(fd)
-        os.rename(tmp, os.path.join(d, "request-%d.json" % k))
-    except OSError as e:
+        put("request-%d.json" % k, body)
+    except OSError as e:    # no request written, so its number is not taken
         return send({"jsonrpc": "2.0", "id": rid, "result": text(
             "refused: the lane's folder: %s" % e.strerror, True)})
+    n[0] = k
     end = time.time() + own if own > 0 else None
     while True:
         got = answer(rid, nonce, k)
@@ -122,6 +131,10 @@ def call(rid, args):
             if m.get("method") == "notifications/cancelled" and (
                     (m.get("params") or {}).get("requestId") == rid):
                 held.remove(m)
+                try:    # n179: the lane ends the call, or never runs it
+                    put("cancel-%d.json" % k, {"n": k, "nonce": nonce})
+                except OSError:
+                    pass
                 return None
             if m.get("method") == "ping" and "id" in m:
                 held.remove(m)
@@ -154,7 +167,7 @@ while True:
         one(held.pop(0))
     if not feed(None):
         break
-'''
+'''.replace("@CAP@", str(CAP))
 
 
 def about(shown):
@@ -258,10 +271,11 @@ class Serve(object):
         self.expected = 1
         self.seen = set()
         self.thread = None
+        self.running = None     # (n, nonce, the call's own end) of the call last started
         self.ended = None
         self.active = None      # when the running call began, or None
         self.banked = 0.0
-        self.last = clock()
+        self.last = self.prev = clock()     # this tick's time and the one before it
 
     def turn(self):
         """Before a turn: `<run>/tool/` cleared and made again, the config file written; the
@@ -285,6 +299,7 @@ class Serve(object):
             self.calls, self.expected, self.seen = 0, 1, set()
             self.ended, self.active, self.banked, self.last = threading.Event(), None, 0.0, \
                 self.clock()
+            self.prev = self.last
         return {"tick": self.tick, "mcp": path}
 
     def tick(self):
@@ -292,12 +307,14 @@ class Serve(object):
         the seconds since the last tick a call was waiting or running."""
         now = self.clock()
         with self.lock:
-            spent, self.banked = self.banked, 0.0
+            spent = 0.0
             if self.active is not None:
                 spent += now - max(self.active, self.last)
-            self.last = now
+            self.prev, self.last = self.last, now
         if self.fd is not None and self.ended is not None and not self.ended.is_set():
             self._scan()
+        with self.lock:     # review 1 F1: after the scan, so a pickup's wait moves this deadline
+            spent, self.banked = spent + self.banked, 0.0
         return max(0.0, spent)
 
     def _answer(self, n, nonce, text, error=True):
@@ -310,15 +327,28 @@ class Serve(object):
         except OSError:
             pass
 
-    def _scan(self):
+    def _cancelled(self, n, nonce):
+        """Whether the server wrote `cancel-<n>.json` holding `nonce` (n179)."""
+        raw = read_at(self.fd, "cancel-%d.json" % n)
         try:
-            names = os.listdir(self.fd)
-        except OSError:
-            return
-        found = sorted((int(m.group(1)), name) for m, name in
-                       ((_REQ.match(x), x) for x in names) if m)
-        for n, name in found:
+            got = json.loads(raw.decode("utf-8", "replace")) if raw is not None else None
+        except ValueError:
+            return False
+        return isinstance(got, dict) and got.get("n") == n and isinstance(nonce, str) and \
+            got.get("nonce") == nonce
+
+    def _scan(self):
+        r = self.running
+        if r is not None and self.thread is not None and self.thread.is_alive() and \
+                not r[2].is_set() and self._cancelled(r[0], r[1]):
+            r[2].set()
+        for n in range(self.expected, self.expected + WINDOW + 1):  # n178: never the whole list
+            name = "request-%d.json" % n
             if n in self.seen:
+                continue
+            try:
+                st = os.stat(name, dir_fd=self.fd, follow_symlinks=False)
+            except OSError:
                 continue
             self.seen.add(n)
             busy = self.thread is not None and self.thread.is_alive()
@@ -337,35 +367,44 @@ class Serve(object):
                              % self.expected)
                 continue
             self.expected += 1
+            if self._cancelled(n, nonce):     # n179: never read by the lane, so never run
+                continue
+            if busy and self.running is not None and self.running[2].is_set():
+                self._answer(n, nonce, "refused: busy: a cancelled check of yours is being "
+                             "ended; call again shortly")
+                continue
             if busy:    # review 1 B3: answered at once, its number taken, not one of the 20
                 self._answer(n, nonce, "refused: busy: a check of yours is running; call again "
                              "when it has answered")
+                continue
+            idx = valid(req.get("commands"), len(self.shown))
+            if idx is not None and len(set(idx)) != len(idx):   # n184: not one of the 20
+                self._answer(n, nonce, "refused: request: an index repeats; nothing ran")
                 continue
             self.calls += 1
             self.total += 1
             if self.calls > CALLS:
                 self._answer(n, nonce, "refused: bound: %d calls a turn" % CALLS)
                 continue
-            idx = valid(req.get("commands"), len(self.shown))
-            if idx is not None and len(set(idx)) != len(idx):
-                self._answer(n, nonce, "refused: request: an index repeats; nothing ran")
-                continue
             if idx is None:
                 self._answer(n, nonce, "refused: commands: a list of indexes from 0 to %d, or "
                              "none for all" % (len(self.shown) - 1))
                 continue
-            self._start(n, nonce, idx)
+            self._start(n, nonce, idx, st.st_mtime)
 
-    def _start(self, n, nonce, idx):
-        ended = self.ended
+    def _start(self, n, nonce, idx, mtime=None):
+        ended, cancel = self.ended, threading.Event()
         deadline = time.monotonic() + LIMIT_SEC     # B1: the call's whole time, from its arrival
-        with self.lock:
-            self.active = self.clock()
+        self.running = (n, nonce, cancel)
+        with self.lock:     # n204: dated from its pickup, and the wait before it is banked
+            self.active = self.last
+            if mtime is not None:   # from the request's write, never before the tick before
+                self.banked += min(max(0.0, time.time() - mtime), self.last - self.prev)
 
         def go():
             got = None
             try:
-                got = self.work(idx, _Either(ended, self.stop), n, deadline)
+                got = self.work(idx, _Either(ended, self.stop, cancel), n, deadline)
             except Exception as e:   # noqa: BLE001 -- the call is answered, the turn goes on
                 got = ("refused: the lane: %s" % type(e).__name__, True)
             finally:
@@ -374,7 +413,7 @@ class Serve(object):
                     if self.active is not None:
                         self.banked += now - max(self.active, self.last)
                     self.active = None
-            if got is not None and not ended.is_set():
+            if got is not None and not ended.is_set() and not cancel.is_set():
                 self._answer(n, nonce, got[0], got[1])
 
         self.thread = threading.Thread(target=go, name="checktool-%d" % n, daemon=True)
@@ -387,7 +426,7 @@ class Serve(object):
         t = self.thread
         if t is not None:
             t.join()
-        self.thread = None
+        self.thread, self.running = None, None
         with self.lock:
             self.active = None
         if self.fd is not None:
