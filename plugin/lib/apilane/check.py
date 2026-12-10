@@ -50,11 +50,12 @@ the call is to the platform's own wall, each command's profile carries a tag (ro
 file `<run>/check-tag/<token>` it alone may read, beside an `other` it may not, both written by
 the lane before the command starts, and its signals and process reads stay in its own sandbox.
 After the group's end `sweep` finds by `sandbox_check` every process of that sandbox, whatever
-its group, session or parent, stops each, scans again until a scan finds nothing new (at most
-`SWEEP_SCANS`), checks each match once more (one that fails gets SIGCONT) and kills the rest. The
-record's `swept` is the count it ended; `null` where no sweep ran (Linux, a stand-in wall) or it
-could not run, a planted tag folder included. A check is never refused for it. Unclaimed: a chain
-that forks and exits faster than a scan (review 1 note 1) can outlive the sweep.
+its group, session or parent, stops each, scans again until no scan has found anything new for
+`SWEEP_QUIET_SEC` (at most `SWEEP_SCANS` scans), so a chain that forks and exits faster than a
+scan is met by a later one (n301), checks each match once more (one that fails gets SIGCONT) and
+kills the rest. The record's `swept` is the count it ended, the count already ended where the
+recheck fails; `null` where no sweep ran (Linux, a stand-in wall) or it could not run, a planted
+tag folder included. A check is never refused for it.
 
 The output: stdout and stderr merged and read to their end, whatever the size. The first
 megabyte is kept for the log `<run>/log/round-<k>-<n>.log`, the last 16 KB or 200 lines, the
@@ -91,6 +92,7 @@ LOG = "log"
 TAG = "check-tag"
 OTHER = "other"
 SWEEP_SCANS = 10
+SWEEP_QUIET_SEC = 0.1   # n301: the sweep's scans go on until none has found anything this long
 _LIBSYSTEM = "/usr/lib/libSystem.B.dylib"
 _SANDBOX_FILTER_PATH = 1
 LOG_CAP = 1 << 20
@@ -650,9 +652,11 @@ def _pids_default():
 def sweep(tag, *, says=None, pids=None, kill=os.kill):
     """End every process whose sandbox reads `tag` and not the `other` beside it; the count
     ended, or None where the sweep cannot run (no call, a failed self-test of the lane's own pid,
-    a scan of fewer than one pid, a fault), after a SIGCONT to what it stopped."""
+    a scan of fewer than one pid, a fault), after a SIGCONT to what it stopped. It scans until no
+    scan has found anything new for `SWEEP_QUIET_SEC`, at most `SWEEP_SCANS` scans (n301); a
+    fault in the recheck sends SIGCONT to what is left and returns the count already ended."""
     other = os.path.join(os.path.dirname(tag), OTHER)
-    held = []
+    held, ended = [], None
     try:
         says = says or _says_default()
         if says is None:
@@ -665,6 +669,7 @@ def sweep(tag, *, says=None, pids=None, kill=os.kill):
         def ours(pid):
             return says(pid, tag) == 0 and says(pid, other) == 1
 
+        quiet = time.monotonic() + SWEEP_QUIET_SEC
         for _scan in range(SWEEP_SCANS):
             listed = listing()
             if len(listed) < 1:
@@ -676,10 +681,13 @@ def sweep(tag, *, says=None, pids=None, kill=os.kill):
                     held.append(p)
                 except OSError:
                     pass
-            if not new:
+            if new:
+                quiet = time.monotonic() + SWEEP_QUIET_SEC
+            elif time.monotonic() >= quiet:
                 break
         ended = 0
-        for p in held:
+        while held:
+            p = held[0]
             try:
                 if ours(p):
                     kill(p, signal.SIGKILL)
@@ -688,6 +696,7 @@ def sweep(tag, *, says=None, pids=None, kill=os.kill):
                     kill(p, signal.SIGCONT)     # N4: a pid reused since its scan goes on
             except OSError:
                 pass
+            held.pop(0)
         return ended
     except Exception:   # noqa: BLE001 -- a sweep that cannot finish ends nothing it stopped
         for p in held:
@@ -695,7 +704,7 @@ def sweep(tag, *, says=None, pids=None, kill=os.kill):
                 kill(p, signal.SIGCONT)
             except OSError:
                 pass
-        return None
+        return ended
 
 
 def _new_file(path):
