@@ -1014,11 +1014,12 @@ class _Run(object):
                 self.cond.wait_for(lambda: all(s.result for s in slots
                                                if s.state != "queued"),
                                    timeout=STOP_GRACE_SEC)
-            for slot in slots:
-                if slot.state != "queued" and slot.result is None:
-                    slot.result = ShardResult(slot.shard.label, slot.shard.type,
-                                              "failed", slot.grant, True, None,
-                                              "signal:%s" % self.signame, slot.model)
+                # under the lock, as the late thread's guard reads it (review 1 B1): one end
+                for slot in slots:
+                    if slot.state != "queued" and slot.result is None:
+                        slot.result = ShardResult(slot.shard.label, slot.shard.type,
+                                                  "failed", slot.grant, True, None,
+                                                  "signal:%s" % self.signame, slot.model)
             for slot in slots:
                 if slot.state == "queued":
                     slot.booked = True

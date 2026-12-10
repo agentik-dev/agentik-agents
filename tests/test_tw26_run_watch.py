@@ -183,6 +183,41 @@ class LateThreadTest(tw17._Caught, al3.Base):
         self.assertEqual(h.shard_kw, [])
 
 
+    def test_a_thread_scheduled_as_the_lane_writes_its_result_ends_nothing(self):
+        """Review 1 B1: the lane's write of the bound's result and the thread's guard share the
+        lock, so a thread released while the result is made sees it and ends the slot no time."""
+        import time
+        h, hold, got, ends = al3.Harness(self.roots), threading.Event(), [], []
+        real, real_end, Real = F._Run._work, F._Run._end, F.ShardResult
+
+        def late(run_self, slot, run_shard, kwargs):
+            got.append(slot)
+            hold.wait(20)
+            real(run_self, slot, run_shard, kwargs)
+
+        def end(run_self, slot, result, *a, **k):
+            ends.append((result.state, result.reason))
+            return real_end(run_self, slot, result, *a, **k)
+
+        class Slow(Real):
+            def __new__(cls, *a, **k):
+                r = Real.__new__(cls, *a, **k)
+                if str(r.reason or "").startswith("signal:") and not hold.is_set():
+                    hold.set()
+                    time.sleep(0.5)
+                return r
+
+        def emit(event, **fields):
+            h.emit(event, **fields)
+            if event == "shard.start":
+                os.kill(os.getpid(), signal.SIGTERM)
+        with mock.patch.object(F._Run, "_work", late), mock.patch.object(F._Run, "_end", end), \
+                mock.patch.object(F, "ShardResult", Slow), mock.patch.object(F, "STOP_GRACE_SEC", 0.2):
+            al3.run_fanout(al3.make_job(budget=1.0), self.roots, h, emit=emit)
+            got[0].thread.join(10)
+        self.assertEqual(ends, [])
+        self.assertEqual((got[0].result.state, got[0].result.reason), ("failed", "signal:SIGTERM"))
+
 # -- n267: fanout wait ends on SIGINT as watch does ---------------------------------------------
 class WaitSigintTest(tw13.Fg):
     interrupted = tw13.WatchSigintTest.interrupted
