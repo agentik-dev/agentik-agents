@@ -19,8 +19,9 @@ import stat
 import subprocess
 
 G_FLAGS = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "--literal-pathspecs")
-STATUS = ("status", "--porcelain", "-z", "--no-renames", "--untracked-files=all",
-          "--ignored=matching", "--ignore-submodules=all")
+# n183: `--no-optional-locks`, so the screen's status takes no index.lock and rewrites no index
+STATUS = ("--no-optional-locks", "status", "--porcelain", "-z", "--no-renames",
+          "--untracked-files=all", "--ignored=matching", "--ignore-submodules=all")
 # The environment's git variables that would point a git at another repo, index or tree.
 GIT_ENV_DROPPED = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
                    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE",
@@ -828,8 +829,33 @@ def ignored_gits(tree, ignored):
     return bad
 
 
+def _routing(tree, changed, base):
+    """n176: the paths about to be added that an attributes file in the worktree (a helper's,
+    ignored or not) routes to a filter or a merge driver the configuration at `tree` names (as
+    the trial reads it, N4), where the attributes at `base` do not route them so. A git before
+    2.40 (no `check-attr --source`) reads every such route as new."""
+    adds = sorted(r for r in changed if os.path.lexists(os.path.join(tree, r)))
+    from apilane import trial as _trial
+    keys = _trial._config_routes(tree) if adds else []
+    if not keys:
+        return []
+    drivers = {(k.split(".")[0].lower(), ".".join(k.split(".")[1:-1])) for k in keys}
+
+    def attrs(*src):
+        rc, out, _e = git(tree, "check-attr", *src, "-z", "filter", "merge", "--", *adds)
+        f = out.split(b"\0")
+        return {(os.fsdecode(f[n]), f[n + 1].decode()): f[n + 2].decode("utf-8", "replace")
+                for n in range(0, len(f) - 2, 3)} if rc == 0 else None
+    now = attrs()
+    if now is None:
+        return adds
+    was = (attrs("--source", base) if base else None) or {}
+    return sorted({p for (p, a), v in now.items() if v != was.get((p, a)) and (
+        (a, v) in drivers or ("unreadable", "") in drivers and v not in ("unspecified", "unset"))})
+
+
 def settle(w, *, state, label, run, key=None, home=None, commit_step=None, kind="implement",
-           lock=None, split=False, expect=None, skip=None, check=None):
+           lock=None, split=False, expect=None, skip=None, check=None, before_commit=None):
     """After the shard (R10, R11): the record R12 names. A refused run commits nothing and
     leaves the worktree as it is; the shard's `state` stands but for `empty` and `leak`. A
     changed or ignored path holding a control character is `refused:kind`, and every path the
@@ -841,14 +867,18 @@ def settle(w, *, state, label, run, key=None, home=None, commit_step=None, kind=
     commit is made onto (review 2 B2). `skip`, the paths a check tool's call made in the turn
     (al22 review 2 B3), are left out of the listing as if absent; None leaves it as it was.
     `check`, the last check's result where the shard has a check (al25 R2), ends the message's
-    second line."""
+    second line. `before_commit(paths)`, where given, is called once the screen has passed and
+    before the commit is made (n189: a caller's `commit` phase). A changed path that an attributes
+    file in the worktree newly routes to a configured filter's command or merge driver is
+    `refused:gated` (n176: the lane's `add` would run that command on the helper's files)."""
     return _shown_rec(_settle(w, state=state, label=label, run=run, key=key, home=home,
                               commit_step=commit_step, shard_type=kind, lock=lock, split=split,
-                              expect=expect, skip=skip, check=check))
+                              expect=expect, skip=skip, check=check,
+                              before_commit=before_commit))
 
 
 def _settle(w, *, state, label, run, key, home, commit_step, shard_type="implement", lock=None,
-            split=False, expect=None, skip=None, check=None):
+            split=False, expect=None, skip=None, check=None, before_commit=None):
     rec = dict(w, head=w.get("from_sha"), paths=[], ignored=[], commit="none", refused=[],
                state=state)
     tree = w["worktree"]
@@ -885,7 +915,7 @@ def _settle(w, *, state, label, run, key, home, commit_step, shard_type="impleme
             return rec
     else:           # review 2 note 1: a job with no check reads the list as the pin did
         mine = _gate_lines(os.path.join(tree, ".claude", "edit-gates"), follow=False)
-    bad = gated(tree, w["repo"], home, changed, mine=mine)
+    bad = gated(tree, w["repo"], home, changed, mine=mine) or _routing(tree, changed, expect or w.get("from_sha"))
     if bad:
         rec.update(commit="refused:gated", refused=bad)
         return rec
@@ -907,6 +937,8 @@ def _settle(w, *, state, label, run, key, home, commit_step, shard_type="impleme
     expect = expect or w.get("from_sha")
     step = commit_step or (lambda t, p, m: commit_paths(t, p, m, branch=w.get("branch"),
                                                         expect=expect))
+    if before_commit is not None:
+        before_commit(sorted(changed))
     with _held(lock):
         ok, err = step(tree, sorted(changed), message)
     if not ok:

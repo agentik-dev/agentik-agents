@@ -1229,9 +1229,12 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
                         if slot.cmds:
                             rec = _verify.steps(ctx, slot, shard_state)
                         else:
+                            # n189: `commit` once the screen has passed, before the commit
                             rec = settle_write(slot.w, state=shard_state, label=slot.shard.label,
                                                run=slot.run, key=value, home=roots.home,
-                                               kind=slot.shard.type, lock=lock)
+                                               kind=slot.shard.type, lock=lock,
+                                               before_commit=lambda _p: state.phase(
+                                                   slot, phase="commit"))
                     except Exception as e:   # noqa: BLE001 -- the record says it; the others go on
                         rec = failed("error:%s" % type(e).__name__)
                     if not isinstance(rec, dict) or not rec.get("commit"):
