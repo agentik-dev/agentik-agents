@@ -89,7 +89,8 @@ def refuse(code, **kw):
            for sh in shards):
         obj["rc"] = 1
     if SCEN.get("overlap") is not None and len(job["shards"]) > 1:
-        obj["overlap"] = {"files": [{"path": p, "flagged": True} for p in SCEN["overlap"]]}'''),     # the lane's shape
+        obj["overlap"] = {"files": [{"path": p, "flagged": True} for p in SCEN["overlap"]]
+                          + [{"path": p, "flagged": False} for p in SCEN.get("unflagged", [])]}'''),     # the lane's shape
     (r'''    print(open(end).read().strip())
     sys.exit(0)''', r'''    got = json.load(open(end))
     print(json.dumps(got))
@@ -386,7 +387,7 @@ class CheckTest(Bench):
 
     def test_comparison_with_the_check(self):
         self.scenario(dict(CHECKED, several=True, files=SLICE_FILES,
-                           overlap=["tidepool/station.py", "tidepool/text.py"],
+                           overlap=["tidepool/station.py", "tidepool/text.py"], unflagged=["tidepool/summary.py"],
                            # al21b: 3 failed rounds after a pass that changed the tree is 4 check runs, why `rounds`
                            verify={"b2": {"proof": "unverified", "why": "rounds", "rounds": 4,
                                           "commands": check_cmds([["python3", "-m", "unittest"]], 1)}}))
@@ -412,6 +413,30 @@ class CheckTest(Bench):
         checks = [j["check"] for j in jobs if "check" in j]
         self.assertEqual(len(checks), 7)
         self.assertTrue(all(isinstance(c, dict) and c["commands"][0][:3] == [LV.CHECK_PY, "-m", "unittest"] for c in checks))
+        if os.access("/usr/bin/python3", os.X_OK):      # n236: the check names the absolute path, never a shim
+            self.assertEqual(checks[0]["commands"][0][0], "/usr/bin/python3")
+
+    def test_the_reads_of_overlap_and_reason(self):
+        """n236: a conflict the lane did not flag reads `does not flag it`; a reason names its round where
+        a task ran more than once; a bare python3 is said by preflight."""
+        self.assertEqual(LV.overlap_lines({"lane_overlap": [], "conflict_files": ["tidepool/station.py"]}),
+                         ["tidepool/station.py: the script's merge found a conflict; the lane's overlap report "
+                          "does not flag it"])
+        kb = {"items": [{"task": "b2", "label": "b2-r%d" % n, "run": n, "check_why": "rounds"} for n in (1, 2)]}
+        kc = {"items": [{"round": n, "check_why": {"c1": "rounds", "c2": None}} for n in (1, 2)]}
+        self.assertIn("- unverified, the lane's reason: b2-r1 rounds, b2-r2 rounds, c1-r1 rounds, c1-r2 rounds",
+                      LV.check_lines({"kb": kb, "kc": kc}))
+        kb["items"].pop()
+        kc["items"].pop()
+        self.assertIn("- unverified, the lane's reason: b2 rounds, c1 rounds", LV.check_lines({"kb": kb, "kc": kc}))
+        rec = {"types": {}, "steps": []}
+        self.assertNotIn("python3", LV.pre_lines(rec, []))
+        was = LV.CHECK_PY
+        try:
+            LV.CHECK_PY = "python3"
+            self.assertIn("check python3 from PATH: /usr/bin/python3 is absent", LV.pre_lines(rec, []))
+        finally:
+            LV.CHECK_PY = was
 
     def test_check_unproved_at_the_run_reads_na(self):
         """Review 1 note 1 g: a kb or kc job refused check.unproved at the run is n/a, not exit 3."""

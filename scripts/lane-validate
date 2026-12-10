@@ -2478,7 +2478,7 @@ def overlap_lines(item):
     mine = set(item.get("conflict_files") or [])
     out = ["%s: the lane's overlap report names it; the script's merge found no conflict" % f
            for f in sorted(set(lane_files) - mine)]
-    out += ["%s: the script's merge found a conflict; the lane's overlap report does not name it" % f
+    out += ["%s: the script's merge found a conflict; the lane's overlap report does not flag it" % f     # n236
             for f in sorted(mine - set(lane_files))]
     return out or ["the lane's overlap report and the script's merge agree"]
 
@@ -2518,8 +2518,11 @@ def check_lines(recs):
             na(i.get("round")), sum(1 for x in v.values() if x is True), len(v), na(i.get("landed")),
             na(i.get("conflicts")), ", ".join("%s %d/%d" % (k, h[0], h[1]) for k, h in sorted((i.get("hidden") or {}).items()))
             or "not scored"))
-    whys = ["%s %s" % (i.get("task"), i["check_why"]) for i in (kb or {}).get("items") or [] if i.get("check_why")]
-    whys += ["%s %s" % kv for i in (kc or {}).get("items") or [] for kv in sorted((i.get("check_why") or {}).items()) if kv[1]]
+    kbi, kci = (kb or {}).get("items") or [], (kc or {}).get("items") or []
+    many = len({i.get("run") for i in kbi}) > 1         # n236: a task that ran more than once names its round
+    whys = ["%s %s" % (i.get("label") if many else i.get("task"), i["check_why"]) for i in kbi if i.get("check_why")]
+    whys += ["%s%s %s" % (k, "-r%s" % i.get("round") if len(kci) > 1 else "", w) for i in kci
+             for k, w in sorted((i.get("check_why") or {}).items()) if w]
     if whys:
         L.append("- unverified, the lane's reason: " + ", ".join(whys))
     for name in ("c", "kc"):
@@ -3156,6 +3159,9 @@ def pre_lines(rec, steps):
                                 na(rec.get("probe_check"), "%s").replace("True", "yes").replace("False", "no")),
         "bubblewrap" if rec.get("sandbox") else "none")]
     out.append("day spent %s, day headroom %s" % (usd(num(rec.get("day_spent_usd"))), usd(num(rec.get("day_headroom_usd")))))
+    if not os.path.isabs(CHECK_PY):     # n236: phase k's check then runs whatever python3 the sandbox's PATH finds
+        out.append("check python3 from PATH: /usr/bin/python3 is absent, so phase k's check may not start "
+                   "where python3 is a version manager's shim")
     out += ["step (%s): %s" % (who, line) for who, _c, line in steps]
     out.append("preflight: %s" % ("%d step%s left" % (len(steps), "" if len(steps) == 1 else "s") if steps else "ready"))
     return "\n".join(out) + "\n"
