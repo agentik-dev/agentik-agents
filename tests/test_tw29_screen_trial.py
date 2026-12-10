@@ -7,13 +7,17 @@ configured (a git before 2.40, whose fallback the tests stand in for); n307, the
 swap check refuses two names of the merged tree that fold alike as `fold`, and passes a CRLF
 blob under `core.autocrlf=true`; n308, where `merge --abort` failed the last route read runs; n309, an explicit `rounds: 0` is read
 as no round made only where `why` is `state:timeout`, else the checkpoint's round is; n311, the resumed section lists the paths the tip changed since
-it met `since` (a three-dot diff).
+it met `since` (a three-dot diff); n264, a real SIGKILL inside the trial's check, and the owner's smudge at
+the lane's `worktree add`.
 
 Run as `python3 tests/test_tw29_screen_trial.py [Class]`. Every repo a throwaway in a temp
 folder, every key made up; no turn runs and no check but a stand-in. Stdlib, 3.9.
 """
 import os
+import signal
+import subprocess
 import sys
+import time
 import unittest
 from unittest import mock
 
@@ -24,6 +28,7 @@ sys.path.insert(0, HERE)
 import test_tw14_screen as S  # noqa: E402  (its throwaway repo and worktree)
 import test_tw15_trial_union as U  # noqa: E402  (its throwaway repo and helpers' branches)
 import test_tw20_write_screen as V  # noqa: E402  (its configured filter)
+import test_tw11_trial_write as TW11  # noqa: E402  (al23's world, `trial.run` on its own)
 
 W, T = S.W, U.T
 
@@ -189,6 +194,80 @@ class SinceTest(U.Fixture):
         self.assertNotIn("feat-only.txt", text)
         on = RES.section("c1", self.repo, self.from_sha, tip, [], 0, None)  # a tip on `since`
         self.assertIn("c.txt", on)
+
+
+# -- n264: tw11's cases not run, those that run on this Mac ---------------------------------------
+
+KILLED = """import os, subprocess, sys, threading, types
+sys.path.insert(0, sys.argv[1])
+from apilane import trial as T
+lib, repo, sha, marker, run_dir = sys.argv[1:6]
+def check_run(commands, **kw):
+    q = subprocess.Popen(["sleep", "60"])
+    with open(marker + ".tmp", "w") as fh:
+        fh.write(str(q.pid))
+    os.rename(marker + ".tmp", marker)
+    q.wait()
+ctx = types.SimpleNamespace(
+    sem=threading.BoundedSemaphore(1), count_lock=threading.Lock(), running=0, most=0,
+    stop=threading.Event(), event=lambda *a, **k: None, progress=lambda *a, **k: None,
+    check_run=check_run, wall_sec=60, memory_mb=512, env={}, job=types.SimpleNamespace(dirs=[]),
+    key=None, wrap=None, roots=types.SimpleNamespace(home=os.path.join(run_dir, "home")))
+T.run(job=types.SimpleNamespace(id="c1"), repo=repo, from_sha=sha, ctx=ctx, run_dir=run_dir,
+      helpers=[{"branch": "h1"}, {"branch": "h2"}], check=[["true"]])
+"""
+
+
+class KillInCheckTest(TW11.Direct):
+    def test_n264_a_kill_inside_the_trials_check_leaves_what_a_rerun_skips(self):
+        self.two()
+        sha = self.git("rev-parse", "main")
+        marker = os.path.join(self.root, "in-check")
+        child = TW11.al9b.put(os.path.join(self.root, "killed.py"), KILLED)
+        p = subprocess.Popen([sys.executable, "-B", child, TW11.al9b.LIB, self.repo, sha, marker,
+                              os.path.join(self.root, "run")], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: p.poll() is None and p.kill())
+        end = time.monotonic() + 30
+        while not os.path.exists(marker) and time.monotonic() < end and p.poll() is None:
+            time.sleep(0.05)
+        self.assertTrue(os.path.exists(marker), "the child never reached the check")
+        with open(marker) as fh:
+            sleeper = int(fh.read())
+        self.addCleanup(subprocess.run, ["kill", "-9", str(sleeper)], capture_output=True)
+        os.kill(p.pid, signal.SIGKILL)      # a real kill, inside the trial's check
+        p.wait(10)
+        self.assertEqual((self.git("rev-parse", "HEAD"), self.git("status", "--porcelain")),
+                         (sha, ""))         # the caller's checkout is as it was
+        gitdir = os.path.join(self.repo, ".git")
+        self.assertEqual([f for _d, _s, fs in os.walk(gitdir) for f in fs
+                          if f.endswith(".lock")], [])
+        self.assertEqual(self.git("rev-list", "--merges", "--count", "main..c1-trial"), "2")
+        again = self.trial()
+        self.assertEqual((again["skipped"], again["merged"]), ("taken", []), again)
+        self.git("worktree", "remove", "--force", self.tree())      # the record's two lines
+        self.git("branch", "-D", "c1-trial")
+        third = self.trial()
+        self.assertEqual((third.get("skipped"), third["merged"]), (None, ["h1", "h2"]), third)
+
+
+class SmudgeAtAddTest(TW11.Direct):
+    def test_n264_the_owners_smudge_runs_at_the_lanes_add_and_never_in_the_trial(self):
+        """The lane's `worktree add` checks out the base as any checkout of the owner's does, so
+        a smudge its committed attributes route runs there (tw11's Left: the lane cannot tell
+        their writer); the trial reads the route first and checks nothing out."""
+        TW11.al9b.put(os.path.join(self.repo, ".gitattributes"), "*.txt filter=mark\n")
+        self.git("add", ".gitattributes")
+        self.git("commit", "-q", "-m", "attributes")
+        self.two()
+        self.git("config", "filter.mark.smudge", "touch %s/smudge; cat" % self.marks)
+        rec = self.trial()
+        self.assertEqual((rec["skipped"], rec["keys"]), ("config", ["filter.mark.smudge"]), rec)
+        self.assertEqual(self.marked(), [])
+        tree = os.path.join(self.repo, ".claude", "worktrees", "c2")
+        self.assertIsNone(W.make({"repo": self.repo, "worktree": tree, "branch": "c2",
+                                  "from": "main", "from_sha": self.git("rev-parse", "main")}))
+        self.assertEqual(self.marked(), ["smudge"])
 
 
 if __name__ == "__main__":
