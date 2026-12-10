@@ -1149,6 +1149,9 @@ def watch(roots, word, since, session, as_json, parts, stdout, err):
             fanout_error(stdout, e.code, e.fields, text)
         err(text)
         return 124 if e.code == "run.starting" else 2
+    except KeyboardInterrupt:
+        # tw13 n200: a ^C ends the watch, which only reads, with the shell's 130 and no traceback
+        return 130
     return 1
 
 

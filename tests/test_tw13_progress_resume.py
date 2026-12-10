@@ -1,0 +1,402 @@
+#!/usr/bin/python3
+"""Row tw13-progress-resume: the cases al24's, al25's and al26's reviews did not run (NICE n200,
+n218, n225), each run here where it can run on this Mac.
+
+n200: lines and the events' bound at their real sizes, non-UTF-8, NUL and CRLF lines, the check's
+`log/` paths planted, a watch's SIGINT, `wait --json` of a stopped and a lost job. n218: `fanout
+resume` of a stopped job, beside a `-r2` that reads lost, over the old job's files as links, FIFOs
+and 100 MB of valid JSON, and after a kill in a resumed mend turn. n225: the skill's lines in
+order, `--detach --yes`, `watch`, `diff`, `status --json` of three helpers and of a stopped, a
+killed and a resumed job, a record in main's shape, and `probes` of a failed pass.
+
+Run as `python3 tests/test_tw13_progress_resume.py [Class]`. No test starts the real claude: each
+turn is the suites' fake CLI or a stand-in, each key made up, each home a temp folder; the one
+child process a detached start makes is this file, run with `--child`. Stdlib, 3.9.
+"""
+import io
+import json
+import os
+import select
+import shlex
+import signal
+import stat
+import subprocess
+import sys
+import threading
+import time
+import unittest
+from unittest import mock
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, HERE)
+import test_al1_run as al1  # noqa: E402
+import test_al21_check_runner as al21  # noqa: E402  (the check runner's world)
+import test_al21b_check_step as al21b  # noqa: E402  (the writers' world)
+import test_al24_progress_events as al24  # noqa: E402  (the stream's world)
+import test_al25_checkpoint_resume as al25  # noqa: E402  (the resume's world)
+from apilane import cli as CLI  # noqa: E402
+from apilane import fanout as F  # noqa: E402
+from apilane import job as J  # noqa: E402
+from apilane import probe as P  # noqa: E402
+from apilane import progress as PROG  # noqa: E402
+from apilane import resume as RES  # noqa: E402
+from apilane import run as RUN  # noqa: E402
+from apilane import runs as RUNS  # noqa: E402
+from apilane import wall as WALL  # noqa: E402
+
+put, sh, KEY = al21b.put, al21b.sh, al21b.al9b.KEY
+SKILL = os.path.join(os.path.dirname(HERE), "plugin", "skills", "api-lane", "SKILL.md")
+MIB = 1024 * 1024
+
+
+def until(cond, sec=20.0, step=0.05):
+    """Wait on `cond()` up to `sec`; its last value."""
+    end = time.monotonic() + sec
+    got = cond()
+    while not got and time.monotonic() < end:
+        time.sleep(step)
+        got = cond()
+    return got
+
+
+# -- the stand-in lane a job runs on, in this process or in the detached child -------------------
+
+def stand_parts(roots, alive=None, stop_in=None):
+    """The CLI's parts with every turn a stand-in: helper `s2` of a first job writes what the
+    check refuses, every other turn writes `ok.txt`; `stop_in` names a helper whose turn sends the
+    lane SIGTERM and waits for the stop, as `fanout stop` does to a running job."""
+    p = CLI.Parts()
+    p.alive = alive or (lambda pid, started: False)
+    p.wall_backend = lambda: "test"
+    p.find_claude = lambda: "/bin/false"
+    p.started = lambda pid: "s"
+    p.probe_ensure = lambda **k: {"ok": True, "restricted": None}
+
+    def run_shard(shard, **k):
+        n, turn, fid = k["number"], k.get("turn") or 1, k["fanout"]
+        run = "%s-%02d" % (fid, n)
+        run_dir = os.path.join(roots.state, "runs", run)
+        os.makedirs(run_dir, exist_ok=True)
+        RUN._write_json(os.path.join(run_dir, "run.json"), dict(
+            {"id": run, "type": shard.type, "state": "running"},
+            **{x: y for x, y in (k.get("keep") or {}).items() if x in RUN.KEEP}))
+        if k.get("note"):
+            k["note"](turns=1, last="Read a.py")
+        if shard.label == stop_in:
+            os.kill(os.getpid(), signal.SIGTERM)
+            stop = k.get("stop")
+            until(lambda: stop is None or stop.is_set(), 10)
+            return al21b.al9b.ShardResult(shard.label, shard.type, "failed", 0.01, False, None,
+                                          None, "m")
+        first = "-r" not in fid
+        put(k["write"]["worktree"], "b.txt" if first and shard.label == "s2" else "ok.txt")
+        return al21b.al9b.ShardResult(shard.label, shard.type, "ok", 0.01, False, None, None, "m")
+
+    def run(job, **k):
+        k.update(run_shard=run_shard, wrap=lambda a, **kk: list(a), key=lambda: KEY,
+                 ensure_probe=lambda c: {"ok": True, "restricted": None},
+                 started=lambda pid: "s",
+                 check_dirs=lambda d, home: [os.path.realpath(x) for x in d],
+                 check_probe=lambda r, wrap: [])
+        return F.run(job, **k)
+    p.run = run
+    return p
+
+
+def cli(argv, roots, lane, parts, stdin=None, child=None):
+    out, err = io.StringIO(), io.StringIO()
+    with mock.patch.object(CLI, "agents_cli", None), \
+            mock.patch("apilane.config.lane", lambda *a, **k: lane), \
+            mock.patch.object(CLI, "session_id", lambda env=None: "sess-1"):
+        rc = CLI.main(list(argv), roots=roots, parts=parts, stdout=out, stderr=err,
+                      stdin=stdin if stdin is not None else io.StringIO(),
+                      **({"child": child} if child else {}))
+    return rc, out.getvalue(), err.getvalue()
+
+
+def child_main(spec_path, argv):
+    """`--child SPEC ARGS`: the CLI on the spec's roots and lane, the stand-in parts."""
+    import types
+    with open(spec_path) as fh:
+        spec = json.load(fh)
+    roots = types.SimpleNamespace(**spec["roots"])
+    lane = types.SimpleNamespace(**dict(spec["lane"], write_repos=tuple(spec["lane"]["write_repos"])))
+    parts = stand_parts(roots, alive=(lambda pid, started: True) if spec.get("alive") else None)
+    with mock.patch.object(CLI, "agents_cli", None), \
+            mock.patch("apilane.config.lane", lambda *a, **k: lane), \
+            mock.patch.object(CLI, "session_id", lambda env=None: "sess-1"):
+        return CLI.main(list(argv), roots=roots, parts=parts)
+
+
+def pid_alive(pid, _started=None):
+    try:
+        os.kill(pid, 0)
+    except (OSError, TypeError):
+        return False
+    try:
+        done, _st = os.waitpid(pid, os.WNOHANG)     # a child of ours that ended is reaped here
+        return done == 0
+    except ChildProcessError:
+        return True
+
+
+class Fg(al21b.Checks):
+    """al21b's writers' world, each job run through the CLI's own verbs on the stand-in lane."""
+
+    def setUp(self):
+        super().setUp()
+        os.makedirs(os.path.dirname(self.roots.store), exist_ok=True)
+        with open(self.roots.store, "w") as fh:
+            fh.write("stand-in\n")
+
+    def jobfile(self, shards=2, jobs=4, rounds=1, fid="c1"):
+        o = al21b.obj({"commands": [sh("test -f ok.txt")], "rounds": rounds},
+                      shards=shards, repo=self.repo, jobs=jobs, id=fid)
+        path = os.path.join(self.root, "job.json")
+        with open(path, "w") as fh:
+            json.dump(o, fh)
+        return path
+
+    def main(self, *argv, alive=False, stop_in=None, child=None):
+        parts = stand_parts(self.roots, alive=alive if callable(alive) else
+                            (lambda pid, started: alive), stop_in=stop_in)
+        return cli(["fanout"] + list(argv), self.roots, self.lane(), parts, child=child)
+
+    def one(self, *argv, **kw):
+        rc, out, err = self.main(*argv, **kw)
+        lines = out.splitlines()
+        self.assertEqual(len(lines), 1, (argv, out, err))
+        return rc, json.loads(lines[0]), err
+
+    def lose(self, fid="c1", run="c1-02"):
+        """The records a SIGKILL of the lane in helper `run`'s turn leaves: no fanout.json, no
+        `shard.end` of it nor any later event, its run.json `running`."""
+        os.unlink(os.path.join(RUNS.folder(self.roots, fid), "fanout.json"))
+        path = os.path.join(RUNS.folder(self.roots, fid), PROG.NAME)
+        with open(path) as fh:
+            evs = [json.loads(x) for x in fh if x.strip()]
+        cut = next(i for i, e in enumerate(evs) if e.get("run") == run and
+                   e["event"] in ("shard.end", "write.end", "check.start"))
+        with open(path, "w") as fh:
+            fh.write("".join(json.dumps(e) + "\n" for e in evs[:cut]))
+        rp = os.path.join(self.roots.state, "runs", run, "run.json")
+        rec = RUNS._read_own(rp)
+        rec.update(state="running", grant_usd=1.0)
+        rec.pop("cost_usd", None)
+        RUN._write_json(rp, rec)
+
+    def ended_keys(self, fid="c1"):
+        rc, row, err = self.one("status", fid, "--json")
+        return set(json.loads(json.dumps(row))["runs"][0]["helpers"][0])
+
+
+# == n200: the progress events (al24) ==============================================================
+
+class BoundTest(al24.Stream):
+    """The stream's bound at its real sizes: PIECE (8 MiB) and STREAM_CAP (64 MiB)."""
+
+    def test_a_9_mib_tool_line_is_one_turn_written_whole(self):
+        line = json.dumps({"type": "assistant", "message": {"id": "m1", "content": [
+            {"type": "tool_use", "id": "t1", "name": "Read",
+             "input": {"file_path": "a.py", "pad": "x" * (9 * MIB)}}]}})
+        self.assertGreater(len(line), RUN.PIECE)
+        r = self.turn([line, al24.result()])
+        self.assertEqual(r.state, "ok")
+        # the fake's `init` line, then the two
+        self.assertEqual(self.run_rec()["stream"], {"lines": 3, "bad": 0, "dropped": 0,
+                                                    "turns": 1})
+        self.assertEqual(self.job_events()[1:], [line.encode(), al24.result().encode()])
+
+    def test_past_64_mib_each_line_is_counted_and_dropped_the_result_still_read(self):
+        r = self.turn(["repeat 70 " + "x" * (MIB - 1), al24.result()])
+        self.assertEqual(r.state, "ok", r.reason)
+        st = self.run_rec()["stream"]
+        size = os.path.getsize(os.path.join(self.run_dir, "events-1.jsonl"))
+        self.assertLessEqual(size, RUN.STREAM_CAP)
+        init = len(self.job_events()[0]) + 1
+        # note 7: the result line, which fits under the bound past the dropped ones, is written
+        res = len(al24.result()) + 1
+        self.assertEqual(size, init + (70 - st["dropped"]) * MIB + res)
+        with open(os.path.join(self.run_dir, "events-1.jsonl"), "rb") as fh:
+            fh.seek(size - res)
+            self.assertEqual(fh.read(), al24.result().encode() + b"\n")
+        self.assertEqual((st["lines"], st["bad"], st["dropped"]), (72, 70, 7))
+        self.assertTrue(os.path.exists(r.result_path))
+
+    def test_a_100_mb_line_is_dropped_whole_and_a_later_line_is_written(self):
+        r = self.turn(["x" * (100 * 1000 * 1000), al24.result()])
+        self.assertEqual(r.state, "ok", r.reason)
+        st = self.run_rec()["stream"]
+        self.assertEqual((st["lines"], st["bad"], st["dropped"]), (3, 1, 1))
+        self.assertEqual(self.job_events()[1:], [al24.result().encode()])
+
+    def test_the_key_across_an_8_mib_piece_ends_the_turn_leak(self):
+        """The cut falls on the pipe's reads; the key is placed across 8 MiB at four offsets."""
+        for off in (RUN.PIECE - len(KEY) // 2, RUN.PIECE + 1, RUN.PIECE + 40000,
+                    RUN.PIECE + 65530):
+            r = self.turn(["x" * off + al1.KEY + "x" * 70000, "sleep 20", al24.result()])
+            self.assertEqual(r.state, "leak", off)
+            self.assertLess(self.took, 15, off)
+            for name in os.listdir(self.run_dir):
+                p = os.path.join(self.run_dir, name)
+                if os.path.isfile(p):
+                    with open(p, "rb") as fh:
+                        self.assertNotIn(al1.KEY.encode(), fh.read(), (off, name))
+
+
+class BytesTest(unittest.TestCase):
+    """Non-UTF-8, NUL and CRLF lines through the lane's own read loop, from a child that writes
+    them byte for byte (the suites' fake CLI writes text)."""
+
+    def setUp(self):
+        import tempfile
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="tw13-"))
+        self.addCleanup(__import__("shutil").rmtree, self.tmp, True)
+
+    def turn(self, data):
+        src = os.path.join(self.tmp, "out.bin")
+        with open(src, "wb") as fh:
+            fh.write(data)
+        child = subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stdin.buffer.read(); "
+             "sys.stdout.buffer.write(open(sys.argv[1], 'rb').read())", src],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True)
+        path = os.path.join(self.tmp, "events.jsonl")
+        if os.path.exists(path):
+            os.unlink(path)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        box = RUN._read_turn(child, b"", None, 30, fd)
+        with open(path, "rb") as fh:
+            return box, fh.read()
+
+    def test_each_odd_line_is_kept_counted_and_never_ends_the_turn(self):
+        tool = al24.tool("Read", "a.py", "m1").encode()
+        nul = al24.tool("Read", "b\x00c.py", "m2").encode().replace(b"\\u0000", b"\x00")
+        res = al24.result().encode()
+        data = b"".join([b"\xff\xfe not utf-8\n", b"\x00\n", tool + b"\r\n",
+                         tool.replace(b"a.py", b"\xe9.py").replace(b"m1", b"m3") + b"\n",
+                         nul + b"\n", b"\r\n", res + b"\r\n"])
+        box, kept = self.turn(data)
+        self.assertEqual(kept, data, "the events file holds the bytes as they came")
+        self.assertEqual((box["lines"], box["bad"], box["dropped"]), (7, 3, 0))
+        self.assertEqual((box["turns"], box["last"]), (2, "Read b\\x00c.py"))
+        self.assertEqual(box["envelope"], json.loads(al24.result()))
+        self.assertEqual(box["result"], al24.result() + "\n")
+        self.assertFalse(box["leak"] or box["timed_out"])
+
+
+class CheckLogTest(al21.Case):
+    """The check's `log/` folder and the log a `check.end` event names, planted before a check."""
+
+    def outside_file(self):
+        path = os.path.join(self.outside, "keep.txt")
+        with open(path, "w") as fh:
+            fh.write("OUTSIDE\n")
+        return path
+
+    def test_a_link_or_fifo_at_the_log_folder_is_refused_and_nothing_runs(self):
+        log = os.path.join(self.run_dir, "log")
+        for plant in (lambda: os.symlink(self.outside, log), lambda: os.mkfifo(log)):
+            plant()
+            fields = self.refused("check.folder", [sh("echo hi > made.txt")])
+            self.assertEqual(fields["path"], log)
+            self.assertEqual(os.listdir(self.outside), [])
+            self.assertFalse(os.path.exists(os.path.join(self.wt, "made.txt")))
+            os.unlink(log)
+
+    def test_a_link_fifo_or_folder_at_the_commands_log_is_replaced_never_followed(self):
+        log = os.path.join(self.run_dir, "log")
+        os.mkdir(log, 0o700)
+        target = os.path.join(log, "round-1-1.log")
+        outside = self.outside_file()
+        for n, plant in enumerate((lambda: os.symlink(outside, target),
+                                   lambda: os.mkfifo(target))):
+            plant()
+            got = al25.bounded(self, lambda: self.check_run([sh("echo said-%d" % n)]),
+                               al25.poke(target), sec=20)
+            self.assertIsInstance(got, list, got)
+            self.assertEqual(got[0]["log"], target)
+            st = os.lstat(target)
+            self.assertTrue(stat.S_ISREG(st.st_mode))
+            self.assertEqual(st.st_mode & 0o777, 0o600)
+            with open(target) as fh:
+                self.assertEqual(fh.read(), "said-%d\n" % n)
+            with open(outside) as fh:
+                self.assertEqual(fh.read(), "OUTSIDE\n")
+            os.unlink(target)
+            __import__("shutil").rmtree(os.path.join(self.run_dir, "check"), True)
+
+
+class WatchSigintTest(Fg):
+    """`fanout watch` of a running job, a SIGINT to it as a terminal's ^C sends."""
+
+    def test_a_sigint_ends_the_watch_with_130_and_no_traceback(self):
+        rc, _o, err = self.main(self.jobfile(), "--yes")
+        self.assertIn(rc, (0, 1), err)
+        os.unlink(os.path.join(RUNS.folder(self.roots, "c1"), "fanout.json"))
+        proc = spawn_child(self, ["fanout", "watch", "c1", "--json"], alive=True,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        ready = until(lambda: select.select([proc.stdout], [], [], 0)[0], 20)
+        self.assertTrue(ready, "the watch printed nothing")
+        proc.stdout.readline()
+        time.sleep(0.3)     # the watch is past its first line, in its wait for the next
+        proc.send_signal(signal.SIGINT)
+        try:
+            _out, err = proc.communicate(timeout=20)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            self.fail("the watch lived on past a SIGINT")
+        self.assertNotIn(b"Traceback", err, err.decode(errors="replace"))
+        self.assertEqual(proc.returncode, 130, err.decode(errors="replace"))
+
+
+def spawn_child(test, argv, alive=False, **popen):
+    """This file as the CLI's process on the test's roots and lane."""
+    spec = os.path.join(test.root, "spec.json")
+    roots = test.roots._asdict() if hasattr(test.roots, "_asdict") else vars(test.roots)
+    lane = dict(vars(test.lane()))
+    lane["write_repos"] = list(lane["write_repos"])
+    with open(spec, "w") as fh:
+        json.dump({"roots": roots, "lane": lane, "alive": alive}, fh)
+    return subprocess.Popen([sys.executable, os.path.realpath(__file__), "--child", spec] + argv,
+                            stdin=subprocess.DEVNULL, **popen)
+
+
+def child_prefix(test, alive=False):
+    spec = os.path.join(test.root, "spec.json")
+    roots = test.roots._asdict() if hasattr(test.roots, "_asdict") else vars(test.roots)
+    lane = dict(vars(test.lane()))
+    lane["write_repos"] = list(lane["write_repos"])
+    with open(spec, "w") as fh:
+        json.dump({"roots": roots, "lane": lane, "alive": alive}, fh)
+    return [sys.executable, os.path.realpath(__file__), "--child", spec]
+
+
+class WaitJsonTest(Fg):
+    """`wait --json` of a stopped job and of a lost one: one object each, every helper named."""
+
+    def test_a_stopped_job_waits_ended_one_object_each_helper_named(self):
+        rc, _o, err = self.main(self.jobfile(jobs=1), "--yes", stop_in="s1")
+        self.assertEqual(rc, 1, err)
+        rc, obj, err = self.one("wait", "c1", "--json")
+        self.assertEqual(rc, 1, err)
+        self.assertEqual([h["label"] for h in obj["helpers"]], ["s1", "s2"])
+        self.assertEqual([h["state"] for h in obj["helpers"]], ["failed", "skipped"])
+        self.assertEqual(obj["rc"], 1)
+
+    def test_a_lost_job_waits_lost_one_object_each_helper_named(self):
+        self.main(self.jobfile(), "--yes")
+        self.lose()
+        rc, obj, err = self.one("wait", "c1", "--json")
+        self.assertEqual(rc, 1, err)
+        self.assertEqual(obj["state"], "lost")
+        self.assertEqual([h["label"] for h in obj["helpers"]], ["s1", "s2"])
+        self.assertIn("c1", err)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--child"]:
+        sys.exit(child_main(sys.argv[2], sys.argv[3:]))
+    unittest.main()
