@@ -342,10 +342,10 @@ def _texts(fields):
         if k in fields:
             out[k + "_text"] = cents(fields[k])
     need = fields.get("need_usd")    # n212, n254: a need that reads as $0.00 is not said
-    out["need_text"] = "" if isinstance(need, (int, float)) and (
+    odd = isinstance(need, float) and need - need != 0   # n324: NaN, inf, -inf read as unknown
+    out["need_text"] = "" if isinstance(need, (int, float)) and not odd and (
         need <= 0 or cents(need) == "$0.00") else (
-        ", under the %s the helpers to resume need" % (
-            "$?" if need != need else cents(need)))     # n324: a NaN need reads as unknown
+        ", under the %s the helpers to resume need" % ("$?" if odd else cents(need)))
     run, fid = fields.get("running"), fields.get("id")
     if isinstance(run, str) and isinstance(fid, str):   # n287 N3: a helper's job, else the job
         rest = run[len(fid) + 1:]       # n310: the job's id, a dash, any count of digits
@@ -551,7 +551,7 @@ def keys_text(keys):
     def text(shown):
         more = len(keys) - len(shown)
         return ", ".join(shown) + (", and %d more" % more if more else "")
-    if len(text(keys).encode("utf-8")) <= KEYS_MAX:
+    if keys and len(text(keys).encode("utf-8")) <= KEYS_MAX:     # none reads "0 keys"
         return text(keys)
     shown = []
     for k in keys:

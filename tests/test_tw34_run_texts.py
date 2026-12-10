@@ -173,6 +173,9 @@ class KeysTextTest(unittest.TestCase):
         self.assertLessEqual(len(text.encode("utf-8")), M.KEYS_MAX)
         self.assertRegex(text, r", and \d+ more$")
 
+    def test_no_keys_read_as_before(self):     # review 1 F2: 7398805 read "0 keys"
+        self.assertEqual(M.keys_text([]), "0 keys")
+
 
 # -- n324: a NaN need reads as unknown ---------------------------------------------------------
 class NanNeedTest(unittest.TestCase):
@@ -181,6 +184,11 @@ class NanNeedTest(unittest.TestCase):
 
     def test_a_nan_need_reads_unknown(self):
         self.assertEqual(self.need(float("nan")), ", under the $? the helpers to resume need")
+
+    def test_an_infinite_need_reads_unknown(self):     # review 1 F1: inf and -inf, as NaN
+        for v in (float("inf"), float("-inf")):
+            with self.subTest(v=v):
+                self.assertEqual(self.need(v), ", under the $? the helpers to resume need")
 
     def test_others_as_before(self):
         self.assertEqual(self.need(0.001), "")
