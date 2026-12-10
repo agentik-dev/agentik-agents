@@ -122,7 +122,8 @@ TESTS_A := tests/test-bare-machine.py tests/test_al2_wall.py tests/test_al9a_wal
   tests/test_al20_writers_job.py tests/test_lv1_lane_validate.py tests/test_al21b_check_step.py \
   tests/test_al22_check_tool.py tests/test_al24_progress_events.py \
   tests/test_al27_check_no_start.py tests/test_tw3_run_reader.py tests/test_tw2_checktool.py \
-  tests/test_tw8_live_status.py tests/test_tw13_progress_resume.py tests/test_tw17_stop_window.py
+  tests/test_tw8_live_status.py tests/test_tw13_progress_resume.py tests/test_tw17_stop_window.py \
+  tests/test_tw14_screen.py
 TESTS_B := tests/test-plug.py tests/test-hygiene.py tests/test-descriptions.py tests/test_al1_run.py \
   tests/test_al2b_argv.py tests/test_al2b_linux.py tests/test_al9a_linux.py \
   tests/test_al3_fanout.py tests/test_al4_report.py tests/test_al7_detach.py \
@@ -148,7 +149,8 @@ FLOOR_TESTS := tests/test-route.py tests/test-plug.py tests/test_al1_run.py test
   tests/test_tw3_run_reader.py tests/test_tw2_checktool.py tests/test_tw6_trial.py \
   tests/test_tw7_resume.py tests/test_tw8_live_status.py tests/test_tw10_wording.py \
   tests/test_tw12_check.py tests/test_tw13_progress_resume.py tests/test_tw11_trial_write.py \
-  tests/test_tw16_resume_next.py tests/test_tw17_stop_window.py
+  tests/test_tw16_resume_next.py tests/test_tw17_stop_window.py \
+  tests/test_tw14_screen.py
 FLOOR_A := $(filter tests/test-route.py $(TESTS_A),$(FLOOR_TESTS))
 FLOOR_B := $(filter-out $(FLOOR_A),$(FLOOR_TESTS))
 
