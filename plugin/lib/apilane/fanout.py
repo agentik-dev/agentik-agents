@@ -423,7 +423,8 @@ def check_probe(roots, wrap):
     """The names of the probe's check pass that failed, empty where it is proved (al21b R3). The
     pass is run where the record holds none of this platform, backend and plugin version, and
     kept in the record where there is one. Tw4 n239: an owed pass is made under the probe's
-    lock, after a second read under it, so jobs started together make it once."""
+    lock, after a second read under it, so jobs started together make it once, whatever the
+    record held before (n243)."""
     import sys
     from apilane import probe, wall
 
@@ -438,11 +439,12 @@ def check_probe(roots, wrap):
             rec = probe.read(roots) or {}
             if owed(rec):
                 rec = dict(rec, check=probe.check_pass(roots, wrap=wrap))
-                if rec.get("schema") == probe.SCHEMA:
-                    try:
-                        probe._write_private(os.path.join(roots.state, "probe.json"), rec)
-                    except OSError:
-                        pass
+                # n243: a missing record, or one of another schema, keeps the pass alone
+                kept = rec if rec.get("schema") == probe.SCHEMA else {"check": rec["check"]}
+                try:
+                    probe._write_private(os.path.join(roots.state, "probe.json"), kept)
+                except OSError:
+                    pass
     if probe.check_verdict(rec):
         return []
     return list(probe.check_failed(rec) or []) or ["the pass"]
@@ -675,7 +677,9 @@ class _Run(object):
             if not isinstance(rec, dict) or rec.get("state") != "running":
                 return
             rec.update(state="failed", reason=_why(error), ended=ledger.stamp(ledger.utcnow()))
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            if os.path.lexists(tmp):    # n249: a link there is never written through
+                os.unlink(tmp)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             try:
                 os.write(fd, (json.dumps(rec, sort_keys=True) + "\n").encode())
             finally:
@@ -779,11 +783,11 @@ class _Run(object):
         self.pool.settle(slot.grant, r.cost_usd)
         slot.counted = True
 
-    def _end(self, slot, result):
+    def _end(self, slot, result, phase="done"):
         with self.cond:
             slot.result = result
             slot.state = "done"
-            slot.view.update(phase="done", check=None, check_sec=None, state=result.state,
+            slot.view.update(phase=phase, check=None, check_sec=None, state=result.state,
                              changed=ledger.stamp(ledger.utcnow()))
             slot.check_t0 = None
             self.write_live()
@@ -794,8 +798,8 @@ class _Run(object):
         if not slot.begun and getattr(slot, "serve", None) is not None:
             slot.serve.close()      # n291: a helper that never began its turn closes its tool
 
-    def finish(self, slot, raw, error):
-        """A shard's own end, on its worker thread."""
+    def finish(self, slot, raw, error, phase="done"):
+        """A shard's own end, on its worker thread; `phase` is the view's next (n248)."""
         with self.cond:
             if slot.booked:     # a stop booked it at its grant already
                 slot.state = "done" if slot.result else slot.state
@@ -815,7 +819,7 @@ class _Run(object):
                              getattr(raw, "result_path", None), reason,
                              getattr(raw, "model", None) or slot.model)
         self._book(slot, result)
-        self._end(slot, result)
+        self._end(slot, result, phase)
 
     # -- a stop -----------------------------------------------------------
     def _group(self, slot):
@@ -1022,11 +1026,12 @@ class _Run(object):
                 self.cond.wait_for(lambda: all(s.result for s in slots
                                                if s.state != "queued"),
                                    timeout=STOP_GRACE_SEC)
-            for slot in slots:
-                if slot.state != "queued" and slot.result is None:
-                    slot.result = ShardResult(slot.shard.label, slot.shard.type,
-                                              "failed", slot.grant, True, None,
-                                              "signal:%s" % self.signame, slot.model)
+                # under the lock, as the late thread's guard reads it (review 1 B1): one end
+                for slot in slots:
+                    if slot.state != "queued" and slot.result is None:
+                        slot.result = ShardResult(slot.shard.label, slot.shard.type,
+                                                  "failed", slot.grant, True, None,
+                                                  "signal:%s" % self.signame, slot.model)
             for slot in slots:
                 if slot.state == "queued":
                     slot.booked = True
@@ -1055,6 +1060,8 @@ class _Run(object):
     def _work_steps(self, slot, run_shard, kwargs):
         raw = error = None
         with self.cond:     # n290: a stop that came before this thread starts no turn
+            if slot.result is not None:     # n305: the stop's bound ended it; ended once only
+                return
             skip = self.stop.is_set() and not slot.booked
             slot.booked, slot.begun = slot.booked or skip, not skip
         if skip:
@@ -1110,8 +1117,9 @@ class _Run(object):
             raw, error = slot.turn
             self.finish(slot, raw, error)
             return
-        self.finish(slot, raw, error)
-        if slot.w is not None and self.settle_one is not None:
+        screen = slot.w is not None and self.settle_one is not None
+        self.finish(slot, raw, error, "screen" if screen else "done")   # n248: no early `done`
+        if screen:
             # al20 R5: the screen and the commit on this shard's own thread, once its process
             # has ended; the record's `empty` or `leak` reaches the result at the job's end
             self.phase(slot, phase="screen")
@@ -1441,7 +1449,8 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
                         tried = _trial_of(job, ws[0], done, ctx, lock, roots, value, state,
                                           p.get("check") is not None)
                     except Exception as e:  # noqa: BLE001 -- n244: as a raise in it (n202)
-                        tried = _trial_error(job, ws[0], base or ws[0]["from_sha"], [
+                        tried = _trial_error(job, ws[0], base or ws[0]["from_sha"], [  # n304
+                            {"branch": b} for _l, b in _kept(job)] + [
                             {"branch": r["branch"]} for _s, r in done], e)
                     finally:
                         state.trial_phase(None)
