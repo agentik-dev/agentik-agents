@@ -330,26 +330,37 @@ class CheckLogTest(al21.Case):
 class WatchSigintTest(Fg):
     """`fanout watch` of a running job, a SIGINT to it as a terminal's ^C sends."""
 
-    def test_a_sigint_ends_the_watch_with_130_and_no_traceback(self):
-        rc, _o, err = self.main(self.jobfile(), "--yes")
-        self.assertIn(rc, (0, 1), err)
-        os.unlink(os.path.join(RUNS.folder(self.roots, "c1"), "fanout.json"))
-        proc = spawn_child(self, ["fanout", "watch", "c1", "--json"], alive=True,
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    def interrupted(self, argv):
+        """`argv` started in a session of its own, its stdout's first line read, then SIGINT to
+        its process group as a terminal's ^C sends it: (returncode, stdout after, stderr)."""
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, start_new_session=True)
         ready = until(lambda: select.select([proc.stdout], [], [], 0)[0], 20)
         self.assertTrue(ready, "the watch printed nothing")
         proc.stdout.readline()
         time.sleep(0.3)     # the watch is past its first line, in its wait for the next
-        proc.send_signal(signal.SIGINT)
+        os.killpg(proc.pid, signal.SIGINT)
         try:
-            _out, err = proc.communicate(timeout=20)
+            out, err = proc.communicate(timeout=20)
         except subprocess.TimeoutExpired:
-            proc.kill()
+            os.killpg(proc.pid, signal.SIGKILL)
             proc.communicate()
             self.fail("the watch lived on past a SIGINT")
-        self.assertNotIn(b"Traceback", err, err.decode(errors="replace"))
-        self.assertEqual(proc.returncode, 130, err.decode(errors="replace"))
+        return proc.returncode, out, err.decode(errors="replace")
 
+    def test_a_sigint_ends_the_watch_by_the_signal_with_no_traceback(self):
+        rc, _o, err = self.main(self.jobfile(), "--yes")
+        self.assertIn(rc, (0, 1), err)
+        os.unlink(os.path.join(RUNS.folder(self.roots, "c1"), "fanout.json"))
+        watch = child_prefix(self, alive=True) + ["fanout", "watch", "c1", "--json"]
+        rc, _out, err = self.interrupted(watch)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(rc, -signal.SIGINT, err)     # killed by it, as main is
+        # review 1 F1: a script that runs the watch stops at the ^C, as at main
+        rc, out, err = self.interrupted(["/bin/sh", "-c", '"$@"; echo AFTER', "sh"] + watch)
+        self.assertNotIn("Traceback", err)
+        self.assertNotIn(b"AFTER", out)
+        self.assertEqual(rc, -signal.SIGINT, err)
 
 def spawn_child(test, argv, alive=False, **popen):
     """This file as the CLI's process on the test's roots and lane."""
@@ -489,20 +500,27 @@ class BigJsonTest(al25.Resume):
             fh.write(text)
         self.assertGreater(os.path.getsize(path), 100 * 1000 * 1000)
 
-    def test_a_100_mb_fanout_json_or_events_file_is_answered_and_keeps_no_one(self):
+    def test_a_100_mb_fanout_json_or_events_file_is_answered_and_its_word_not_taken(self):
+        """Review 1 F2: each big file says every helper is verified, so a reader that took it
+        whole would keep s2 (or refuse `resume.done`); read as absent, s2 is resumed."""
         self.first(ended=True)
+        ends = [{"label": s, "state": "ok", "write": {"state": "ok", "commit": "ok",
+                                                      "verify": {"proof": "verified"}}}
+                for s in ("s1", "s2")]
         pad = "x" * (100 * 1000 * 1000)
-        self.big("fanout.json", json.dumps({"id": "c1", "rc": 0, "pad": pad}))
+        self.big("fanout.json", json.dumps({"id": "c1", "rc": 0, "pad": pad, "shards": ends}))
         t0 = time.monotonic()
         new, info = self.plan()
-        self.assertEqual([s["label"] for s in new["shards"]], ["s2"])
+        self.assertEqual(([s["label"] for s in new["shards"]], [k["label"] for k in info["kept"]]),
+                         (["s2"], ["s1"]))
         line = json.dumps({"n": 1, "event": "plan", "pad": "y" * 1000}) + "\n"
-        self.big("events.jsonl", line * (100 * 1000 + 10))
+        said = "".join(json.dumps({"n": 2 + i, "event": "shard.end", "run": "c1-0%d" % (i + 1),
+                                   "record": e}) + "\n" for i, e in enumerate(ends))
+        self.big("events.jsonl", line * (100 * 1000 + 10) + said)
         new, info = self.plan()
         self.assertEqual(info["kept"], [])
         self.assertEqual(sorted(s["label"] for s in new["shards"]), ["s1", "s2"])
         self.assertLess(time.monotonic() - t0, 30)
-
 
 class ResumedKillTest(al25.Resume):
     """A kill in a resumed job's mend turn, then `fanout resume` of the resumed job."""

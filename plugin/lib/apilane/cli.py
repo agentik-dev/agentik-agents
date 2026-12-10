@@ -1150,7 +1150,17 @@ def watch(roots, word, since, session, as_json, parts, stdout, err):
         err(text)
         return 124 if e.code == "run.starting" else 2
     except KeyboardInterrupt:
-        # tw13 n200: a ^C ends the watch, which only reads, with the shell's 130 and no traceback
+        # tw13 n200: a ^C ends the watch, which only reads, with no traceback, and by the signal
+        # as before (review 1 F1), so a calling shell script stops at it too
+        try:
+            stdout.flush()
+        except (OSError, ValueError):
+            pass
+        try:
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
+            os.kill(os.getpid(), signal.SIGINT)
+        except (OSError, ValueError):   # not the main thread: the code the shell would read
+            pass
         return 130
     return 1
 
