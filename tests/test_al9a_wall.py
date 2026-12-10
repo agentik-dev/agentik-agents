@@ -641,9 +641,12 @@ print(json.dumps({"type": "result", "result": "done", "terminal_reason": "comple
 
 
 def build_argv(shard, **kw):
-    """al2's builder, with the type's tools named as the CLI's `--tools`."""
+    """al2's builder, with the type's tools named as the CLI's `--tools`, then as the lane's
+    argv names them, `--allowedTools` and `--disallowedTools`, where al22's `with_tool` puts
+    the check tool (n207)."""
     tools = STAND_IN.tools if shard.type == STAND_IN.name else apitypes.TOOLS
-    return al2.build_argv(shard, **kw) + ["--tools", ",".join(tools)]
+    return al2.build_argv(shard, **kw) + ["--tools", ",".join(tools), "--allowedTools",
+                                          *tools, "--disallowedTools", "Bash"]
 
 
 class WriterCase(al2.ProbeCase):
@@ -734,6 +737,11 @@ class WriterPassTest(WriterCase):
                                           writer_type=STAND_IN))
         self.assertFalse(self.probe.passed(self.roots, al2.VERSION, writer=True))  # no implement
         self.assertEqual(leftovers(self.named), [])
+        # n207: the fixture's argv takes the check tool, so its attempt runs and is judged;
+        # the stand-in CLI serves no MCP tool, so it is not offered
+        tool = self.wchecks(rec)["checktool"]
+        self.assertEqual((tool["ok"], tool["detail"].startswith("the CLI did not offer ")),
+                         (False, True), tool)
         print("\nthe writer object: " + json.dumps(w))
 
     def test_a_wall_that_lets_one_through_fails_writewalled(self):
