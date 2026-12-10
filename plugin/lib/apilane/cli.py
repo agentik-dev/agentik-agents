@@ -47,6 +47,7 @@ ERROR_SCHEMA = "agentik.fanout.error/1"
 FIXES = {"run.unknown": "agentik agents fanout status --all",
          "run.none": "agentik agents fanout status --all",
          "run.two": "agentik agents fanout status",
+         "run.starting": "agentik agents fanout status",     # n374: `stop`'s as `--detach`'s
          "yes.need": "add --yes to run the job",
          "resume.from": "agentik agents fanout plan JOB"}     # n253: a new job, from a branch
 
@@ -912,7 +913,8 @@ def detach_run(job, roots, stdout, err, as_json, child=None, started=None, notes
                 err(text)
             runs.drop(roots, job.id, made)
             rc = kid.returncode
-            if as_json:     # n213: the child's last line is what it said
+            if as_json:     # n213: the child's last line is what it said; n375: `exit` is the
+                # child's return code here, not the verb's, which is 2 for 0, else 128 - rc below 0
                 said = ([l for l in text.split("\n") if l.strip()] or [""])[-1]
                 fanout_error(stdout, "detach.ended", {"id": job.id, "exit": rc}, text=(
                     "fan-out %s: its process ended (exit %s) before its start record; nothing is "
@@ -922,7 +924,7 @@ def detach_run(job, roots, stdout, err, as_json, child=None, started=None, notes
             if as_json:     # n336: one error object, as an early end's
                 fanout_error(stdout, "run.starting", {"id": job.id, "exit": 124}, text=(
                     "fan-out %s: still starting after %s s, no pid yet; its log: %s" % (
-                        job.id, runs.START_SEC, log)), fix="agentik agents fanout status")
+                        job.id, runs.START_SEC, log)))
                 return 124
             stdout.write(job.id + "\n")
             stdout.flush()
