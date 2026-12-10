@@ -94,7 +94,10 @@ def _env():
 def git(path, *args, inp=None, index=None, cap=None):
     """(rc, stdout bytes, stderr text) of `G path args`; `inp`, bytes, its standard input;
     `index`, an index file git reads in place of the worktree's (n272); `cap`, the most stdout
-    bytes read, a git with more to write stopped there, its standard error unread (n298)."""
+    bytes read, a git with more to write stopped there, its standard error unread (n298); `inp`
+    and `cap` together are refused (tw33 review 1 note 2)."""
+    if inp is not None and cap:
+        raise ValueError("git(): inp and cap together")
     std = {"stdin": subprocess.DEVNULL} if inp is None else {"input": inp}
     env = dict(_env(), GIT_INDEX_FILE=index) if index else _env()
     try:

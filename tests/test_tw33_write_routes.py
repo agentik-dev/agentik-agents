@@ -270,6 +270,12 @@ class CapReadTest(S.Screen):
             t.join(1)
         self.assertEqual([t for t in left if t.is_alive()], [])
 
+    def test_note2_input_and_a_cap_together_are_refused(self):
+        with self.assertRaises(ValueError):
+            W.git(self.tree, "hash-object", "--stdin", inp=b"abc", cap=100)
+        self.assertEqual(W.git(self.tree, "hash-object", "--stdin", inp=b"abc")[1].strip(),
+                         b"f2ba8f84ab5c1bce84a7b441cb1959cfc7093b7f")    # without a cap, as before
+
 
 # -- n323: a configuration key's hidden characters -------------------------------------------------
 
