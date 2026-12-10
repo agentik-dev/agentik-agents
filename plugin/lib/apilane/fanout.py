@@ -556,9 +556,12 @@ class _Run(object):
             return
         tmp = "%s.lane.%d.%d" % (path, os.getpid(), threading.get_ident())
         try:
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+            if os.path.lexists(tmp):    # review 1 note 1: a link there is never written through
+                os.unlink(tmp)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             try:
                 os.write(fd, (json.dumps(rec, sort_keys=True) + "\n").encode())
+                os.fsync(fd)
             finally:
                 os.close(fd)
             os.replace(tmp, path)
