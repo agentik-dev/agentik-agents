@@ -11,6 +11,7 @@ alone injects nothing, on macOS. Stdlib, 3.9.
 """
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -418,9 +419,20 @@ class JobsTest(Checks):
         self.assertEqual(res.rc, 0)
 
 
-def _sleepers(tag):
-    out = subprocess.run(["/bin/ps", "-axo", "command"], capture_output=True, text=True).stdout
-    return [l for l in out.splitlines() if tag in l and "ps -axo" not in l]
+def _sleepers(tag, lines=None):
+    if lines is None:
+        out = subprocess.run(["/bin/ps", "-axo", "command"], capture_output=True, text=True).stdout
+        lines = out.splitlines()
+    whole = re.compile(r"(?<![\w.])" + re.escape(tag) + r"(?![\w.])")
+    return [l for l in lines if whole.search(l) and "ps -axo" not in l]
+
+
+class SleepersTest(unittest.TestCase):   # n182: a tag is matched whole, never inside a longer word
+    def test_a_tag_matches_only_a_whole_word_of_a_command_line(self):
+        lines = ["sleep 31.25", "/bin/sh -c sleep 31.25", "/bin/sh -c sleep 31.25; true",
+                 "sleep 31.250", "xsleep 31.25", "/bin/sh -c sleep 31.25x", "ps -axo command sleep 31.25"]
+        self.assertEqual(_sleepers("sleep 31.25", lines),
+                         ["sleep 31.25", "/bin/sh -c sleep 31.25", "/bin/sh -c sleep 31.25; true"])
 
 
 class StopTest(Checks):

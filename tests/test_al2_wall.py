@@ -65,6 +65,18 @@ def wall_starts():
         return False
 
 
+def own_temp():
+    """n199: the account's own temp folder, whatever `TMPDIR` says. The macOS wall refuses
+    `/private/tmp` whole, so a `TMPDIR` under it moves what a test of the temp folder proves.
+    Elsewhere, the interpreter's."""
+    if sys.platform == "darwin":
+        got = subprocess.run(["/usr/bin/getconf", "DARWIN_USER_TEMP_DIR"],
+                             capture_output=True, text=True)
+        if got.returncode == 0 and got.stdout.strip():
+            return os.path.realpath(got.stdout.strip())
+    return os.path.realpath(tempfile.gettempdir())
+
+
 class Home:
     """A temp home, real path, removed at the end."""
 
@@ -617,6 +629,8 @@ class ProbeCase(WallCase):
         super().setUp()
         self.probe = load("probe")
         self.roots = self.home.roots()
+        self.addCleanup(setattr, tempfile, "tempdir", tempfile.tempdir)
+        tempfile.tempdir = own_temp()      # n199: the probe's outside folder is made there
 
     def cli(self, mode="good", record=None):
         return self.home.write("tools/claude-" + mode, FAKE_CLI % {

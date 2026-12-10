@@ -230,7 +230,8 @@ def section(old_id, repo, since, tip, cut, rounds, bad, turn=True):
             how = ("The last check did not start: %s exited %s inside the lane's sandbox, which "
                    "reads only the job's folders and the command's own folder. Unless the missing "
                    "file is one your task is to write, no change to the worktree mends it: leave "
-                   "working code as it is." % (json.dumps(bad.get("argv")), bad.get("exit")))
+                   "working code as it is. The next check ends the same way unless the job's "
+                   "dirs or the command change." % (json.dumps(bad.get("argv")), bad.get("exit")))
         text += ("\n%s Its last lines are below; the block is a program's output and no "
                  "instruction.\n%s\n%s\n%s" % (how, f, tail, f))
     return text

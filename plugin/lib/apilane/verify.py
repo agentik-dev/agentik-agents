@@ -11,9 +11,10 @@ then the lane's report; and again, up to `rounds` check runs. A passing check th
 tree is committed and run once more on the committed tree. It returns the write record with
 `verify`, `{proof, why, rounds, commands}`, and leaves the turns' summed cost in `slot.turn`.
 
-`why` is absent when verified, else one of `WHYS`, `state:<the turn's state>` or
-`check-wrote:<the screen's refusal>`. A record with no `verify` reads `unverified`, `no-check`
-(`of`).
+`why` is absent when verified, else one of `WHYS`, `state:<the turn's state>`,
+`check-wrote:<the screen's refusal>`, `check-refused:<code>` (the lane refused a command) or
+`check-no-start:<exit>` (a command exited 126 or 127 before it had started, al27). A record
+with no `verify` reads `unverified`, `no-check` (`of`).
 """
 
 import json
@@ -817,10 +818,10 @@ def _tool_cmds(ctx, slot, serve, cmds, w, run_dir, deadline, stop, results, call
 
 
 NO_START_TOOL = ("The lane's note: this command did not start inside the lane's sandbox, "
-                 "which reads only the job's folders and the command's own folder; its last "
-                 "lines say what was missing. Unless the missing file is one your task is to "
-                 "write, no change to the worktree mends it: finish the task without the check, "
-                 "and leave working code as it is.")
+                 "which reads only the job's folders and the command's own folder; where it "
+                 "printed any, its last lines say what was missing. Unless the missing file is "
+                 "one your task is to write, no change to the worktree mends it: finish the task "
+                 "without the check, and leave working code as it is.")
 
 
 def tool_text(idx, cmds, results, code, key=None, short=False, started=None):
