@@ -52,7 +52,8 @@ After the group's end `sweep` finds by `sandbox_check` every process of that san
 its group, session or parent, stops each, scans again until a scan finds nothing new (at most
 `SWEEP_SCANS`), checks each match once more (one that fails gets SIGCONT) and kills the rest. The
 record's `swept` is the count it ended; `null` where no sweep ran (Linux, a stand-in wall) or it
-could not run. A check is never refused for it.
+could not run, a planted tag folder included. A check is never refused for it. Unclaimed: a chain
+that forks and exits faster than a scan (review 1 note 1) can outlive the sweep.
 
 The output: stdout and stderr merged and read to their end, whatever the size. The first
 megabyte is kept for the log `<run>/log/round-<k>-<n>.log`, the last 16 KB or 200 lines, the
@@ -878,11 +879,16 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
     _real_folder(log_dir, "the log folder")
     if tagged:
         try:
-            os.mkdir(tag_dir, 0o700)
-        except FileExistsError:
-            pass
-        _real_folder(tag_dir, "the check's tag folder")
-        _new_file(os.path.join(tag_dir, OTHER))
+            try:
+                os.mkdir(tag_dir, 0o700)
+            except FileExistsError:
+                pass
+            _real_folder(tag_dir, "the check's tag folder")
+            _new_file(os.path.join(tag_dir, OTHER))
+        except (CheckError, OSError):
+            # ruling 4: the sweep never refuses a check; a planted tag folder or `other` (the
+            # writer's profile writes the run folder) leaves no sweep and `swept` null
+            tags = [None] * len(tags)
     out = []
     for n, (argv, folder) in enumerate(plan, 1):
         try:

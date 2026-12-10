@@ -258,6 +258,30 @@ class SweepTest(MacCase):
                 self.assertEqual(rec[k], old[k], k)
 
 
+class PlantedTagTest(MacCase):
+    """Review 1 B1: a planted tag folder or `other` gives no sweep and `swept` null, never a
+    raw OSError or a refusal (ruling 4)."""
+
+    def go(self, plant):
+        tagdir = os.path.join(self.run_dir, check.TAG)
+        plant(tagdir)
+        rec = run_one(self, "print('x')")
+        self.assertEqual(rec["exit"], 0)
+        self.assertIsNone(rec["swept"])
+
+    def test_other_as_a_link(self):
+        target = os.path.join(self.home.root, "elsewhere")
+        self.go(lambda d: (os.mkdir(d, 0o700), os.symlink(target, os.path.join(d, check.OTHER))))
+
+    def test_other_as_a_folder(self):
+        self.go(lambda d: (os.mkdir(d, 0o700), os.mkdir(os.path.join(d, check.OTHER))))
+
+    def test_the_tag_folder_as_a_link(self):
+        target = os.path.join(self.home.root, "elsewhere")
+        os.mkdir(target)
+        self.go(lambda d: os.symlink(target, d))
+
+
 class Stub:
     """A stand-in for a ctypes function: it keeps what it was called with."""
 
