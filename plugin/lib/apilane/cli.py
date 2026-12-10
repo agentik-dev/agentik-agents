@@ -1073,6 +1073,9 @@ def run_verbs(picked, roots, parts, stdout, err):
                             stdout.write("  " + helper_line(h) + "\n")
                         if r.get("phase") == "trial":
                             stdout.write("  " + trial_line(r) + "\n")
+                    if word is not None and r["state"] == "ended":     # n206, as `wait` says
+                        for line in messages.overlap_lines(r) + messages.trial_lines(r):
+                            stdout.write("  " + line + "\n")
                     if word is not None:
                         run_rec = runs.read(roots, r["id"])
                         for s in (runs.failed_shards(roots, run_rec) if run_rec else []):

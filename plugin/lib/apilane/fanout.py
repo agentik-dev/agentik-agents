@@ -26,6 +26,7 @@ from apilane import runs as _runs
 
 LIVE_SCHEMA = "agentik.api.live/1"
 BEAT_SEC = 10
+CHECK_BEAT_SEC = 1    # n203: the live record's rewrite while a helper's check command runs
 STOP_GRACE_SEC = 2
 SESSION_RE = re.compile(r"^[A-Za-z0-9-]{1,128}\Z")
 STOP_SIGNALS = ("SIGINT", "SIGTERM", "SIGHUP")
@@ -534,19 +535,41 @@ class _Run(object):
         if getattr(slot, "w", None) is None or not getattr(slot, "cmds", None):
             return      # R12: a writer with no check makes one round, and its record is main's
         v = slot.view
-        slot.checkpoint = {"phase": v.get("phase"), "round": v.get("round") or 0,
-                           "head": v.get("head"), "cost_usd": v.get("cost_usd") or 0.0,
-                           "at": v.get("changed")}
-        path = os.path.join(self.roots.state, "runs", slot.run, "run.json")
+        slot.checkpoint = self._checkpoint_of(slot)
+        self._rewrite_run(slot.run, lambda rec: rec.update(checkpoint=slot.checkpoint))
+
+    @staticmethod
+    def _checkpoint_of(slot):
+        v = slot.view
+        return {"phase": v.get("phase"), "round": v.get("round") or 0, "head": v.get("head"),
+                "cost_usd": v.get("cost_usd") or 0.0, "at": v.get("changed")}
+
+    def _rewrite_run(self, run, change):
+        """n209, n224: `run.json` read as `runs._read_own` reads it (no link followed, no wait on
+        a FIFO), `change(rec)` applied, then written by one rename through a name of the lane's
+        own, never the turn's `.tmp.<pid>`; where `change` gives False, or on a fault, untouched."""
+        if not isinstance(run, str) or "/" in run:
+            return
+        path = os.path.join(self.roots.state, "runs", run, "run.json")
+        rec = _runs._read_own(path)
+        if rec is None or change(rec) is False:
+            return
+        tmp = "%s.lane.%d.%d" % (path, os.getpid(), threading.get_ident())
         try:
-            from apilane import run as _run
-            with open(path) as fh:
-                rec = json.load(fh)
-            if isinstance(rec, dict):
-                rec["checkpoint"] = slot.checkpoint
-                _run._write_json(path, rec)
-        except (OSError, ValueError):
-            pass
+            if os.path.lexists(tmp):    # review 1 note 1: a link there is never written through
+                os.unlink(tmp)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                os.write(fd, (json.dumps(rec, sort_keys=True) + "\n").encode())
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(tmp, path)
+        except OSError:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
     def unrun(self, slot, error):
         """al25 R10: a turn that raised (a full disk at one of its records, a fault of its events'
@@ -590,39 +613,56 @@ class _Run(object):
 
     def turns_sum(self, slot):
         """al26 R8: run.json's `turns_sum` is the helper's stream turns summed over its rounds,
-        the slot's last live `turns`; run.json's own `turns` keeps its meaning."""
-        t = (getattr(slot, "view", None) or {}).get("turns")
-        run = getattr(slot, "run", None)
-        if not isinstance(t, int) or isinstance(t, bool) or not isinstance(run, str) \
-                or "/" in run or not t:
-            return
-        from apilane import run as _run
-        path = os.path.join(self.roots.state, "runs", run, "run.json")
-        try:
-            with open(path) as fh:
-                rec = json.load(fh)
-            if isinstance(rec, dict):
+        the slot's last live `turns`; run.json's own `turns` keeps its meaning. The helper's one
+        rewrite at its end, on its own thread once its turns ended: where a reader of the record
+        reads that count already, no key is added (n224); a writer with a check that is done
+        has its checkpoint read `done` (n209)."""
+        view = getattr(slot, "view", None) or {}
+        t = view.get("turns")
+        t = t if isinstance(t, int) and not isinstance(t, bool) and t else None
+        done = (view.get("phase") == "done" and getattr(slot, "w", None) is not None
+                and getattr(slot, "cmds", None))
+
+        def put(rec):
+            moved = False
+            if done and rec.get("checkpoint") != self._checkpoint_of(slot):
+                slot.checkpoint = rec["checkpoint"] = self._checkpoint_of(slot)
+                moved = True
+            if t is not None and rec.get("turns_sum", rec.get(
+                    "turns", (rec.get("stream") or {}).get("turns"))) != t:
                 rec["turns_sum"] = t
-                _run._write_json(path, rec)
-        except (OSError, ValueError):
-            pass
+                moved = True
+            return moved
+        if t is not None or done:
+            self._rewrite_run(getattr(slot, "run", None), put)
 
     def write_live(self, ended=None):
-        """One rename; the caller holds self.cond."""
+        """One rename; the caller holds self.cond. n217: on a shard's thread a fault of the write
+        raises nothing, its temp file removed and the record left as it was; the lane's own
+        thread keeps the raise."""
         if self.closed:
             return
         folder = os.path.dirname(self.live)
-        for d in (os.path.dirname(folder), folder):
-            os.makedirs(d, mode=0o700, exist_ok=True)
-            os.chmod(d, 0o700)
         tmp = os.path.join(folder, "." + self.job.id + ".json.tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
-            os.fchmod(fd, 0o600)
-            os.write(fd, json.dumps(self._record(ended), sort_keys=True).encode())
-        finally:
-            os.close(fd)
-        os.replace(tmp, self.live)
+            for d in (os.path.dirname(folder), folder):
+                os.makedirs(d, mode=0o700, exist_ok=True)
+                os.chmod(d, 0o700)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+                os.write(fd, json.dumps(self._record(ended), sort_keys=True).encode())
+            finally:
+                os.close(fd)
+            os.replace(tmp, self.live)
+        except OSError:
+            if threading.current_thread() is threading.main_thread():
+                raise
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            return
         self.last_write = time.time()
 
     def close_live(self):
@@ -820,6 +860,9 @@ class _Run(object):
                     beat = True
                 else:
                     beat = False
+                    if (time.time() - self.last_write >= CHECK_BEAT_SEC and any(
+                            s.check_t0 is not None for s in self.slots)):
+                        self.write_live()   # n203: a command's `check_sec` moves by the second
                 self.cond.wait(min(0.2, BEAT_SEC))
             if beat:
                 self.emit("beat")
@@ -961,8 +1004,8 @@ class _Run(object):
             try:
                 self.settle_one(slot, "failed" if stopped else _state(raw, error))
                 rec = slot.wrec or {}
-                if rec.get("commit") == "ok":
-                    self.phase(slot, head=rec.get("head"))
+                if rec.get("commit") == "ok":     # n189: `commit`, as a writer with a check
+                    self.phase(slot, phase="commit", head=rec.get("head"))
                     self.event("commit", run=slot.run, head=rec.get("head"),
                                paths=rec.get("paths") or [])
             finally:    # review 3 note 1: the helper's last word is `done`, its head kept
