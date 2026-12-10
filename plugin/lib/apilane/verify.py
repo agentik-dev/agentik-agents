@@ -683,7 +683,10 @@ def teller(ctx, run_dir, log_round, view, first=1, **marks):
             box["end"] = n - 1
         ctx.event("check.start", command=first + n - 1, argv=list(argv), **marks)
         box.update(start=n, t0=now, argv=list(argv))
-        view(argv)      # n197: a fault of the view moves neither event
+        try:
+            view(argv)      # n197: a fault of the view moves neither event
+        finally:            # n203: the command's seconds never hold the view's
+            box["t0"] = time.monotonic()
 
     def told(results):
         for i, r in enumerate(results, 1):
