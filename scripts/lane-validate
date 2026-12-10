@@ -2746,7 +2746,8 @@ def phase_figures(name, rec):
             "job_sec": sum(num(j.get("wall_sec")) or 0.0 for j in rec.get("jobs") or []) or None,
             "shard_sec": sum(num(s.get("seconds")) for s in shards if num(s.get("seconds")) is not None) or None,
             "states": [(s.get("state") or "n/a", s.get("reason") or "-") for s in shards if s.get("state") != "ok"
-                       and not (s.get("state") == "empty" and not s.get("reason"))]     # lv4: scored, no failure
+                       and not (name in ("b", "d") and s.get("state") == "empty" and not s.get("reason"))]
+            # lv4: scored in b and d, no failure; phase c scores no shard by its state (n228)
             + [("job " + (j.get("state") or "n/a"), j.get("refused") or "-") for j in rec.get("jobs") or []
                if j.get("state") != "ended"]}
 

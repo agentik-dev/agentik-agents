@@ -1051,6 +1051,14 @@ class FailedWriterTest(Bench):
         s = LV.score_write(None, None, b8, {"commit": "none"}, "I cannot run it: no shell here.", None, state="empty")
         self.assertEqual((s["blocked"], s["pass"]), (True, True))
 
+    def test_empty_is_a_score_in_b_and_d_alone(self):
+        """n228: phase c scores no shard by its state, so a slice's helper that changed nothing stays a failure."""
+        rec = {"items": [], "jobs": [{"state": "ended", "shards": [{"label": "c1-r1", "state": "empty"}]}]}
+        for name in ("b", "d"):
+            self.assertEqual(LV.phase_figures(name, rec)["states"], [], name)
+        for name in ("c", "kc"):
+            self.assertEqual(LV.phase_figures(name, rec)["states"], [("empty", "-")], name)
+
 
 class RefusedRunTest(Bench):
     """Review 1 B3, notes 6 and 12: a refusal is the owner's step, a refused phase is left and run again."""
