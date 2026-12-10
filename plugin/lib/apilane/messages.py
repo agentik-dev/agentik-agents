@@ -302,6 +302,12 @@ TEXTS = {
     "check.unproved": "%s: the job names a check, and the check step is not proved here ({failed} "
                       "failed); a check runs only where the probe proved the sandbox. Nothing ran; "
                       '"agentik agents api probe" says why.' % DOOR,
+    # al28: a command started once at the plan, in the sandbox, that could not start there
+    "check.start": "%s: the check command {command} could not start in the lane's sandbox (exit "
+                   "{exit} among empty copies of the files at the job's base), which reads only "
+                   "the job's dirs and the command's own folder. Nothing was reserved; name an "
+                   "absolute path to a self-contained binary, or add the tool's folders to the "
+                   "job's dirs." % DOOR,
     "check.owed": "check: the probe's check pass is owed here; the run makes it first and refuses "
                   "the job where it fails.",
     "check.env": "%s: the check's variable {name} is refused: {why}. Nothing ran." % DOOR,
