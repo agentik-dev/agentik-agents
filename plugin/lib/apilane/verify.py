@@ -23,6 +23,7 @@ import stat
 import threading
 import time
 import types as _pytypes
+from threading import local as _thread_box
 
 WHYS = ("no-check", "empty", "refused", "failed", "cut:wall", "cut:memory", "rounds", "budget",
         "no-progress", "unstable", "stopped", "bound", "git")
@@ -542,6 +543,9 @@ def _round(slot, run_dir):
     return getattr(slot, "check_runs", 0) + 1
 
 
+_LIVE = _thread_box()   # n259: the `raised` of each teller a running `_check_once` called
+
+
 def _check_once(ctx, slot, commands, tree, run_dir, round_no, wall_sec=None, stop=None,
                 started=None):
     """(records, code): one run of the commands, and the code of the lane's refusal where the
@@ -549,6 +553,7 @@ def _check_once(ctx, slot, commands, tree, run_dir, round_no, wall_sec=None, sto
     and is the round's last record, under the refused command's own argv (B3). A run that made
     the check's folder counts as one of the shard's rounds (`_round`)."""
     from apilane import check as _check
+    outer, _LIVE.raised = getattr(_LIVE, "raised", None), []
     try:
         return ctx.check_run(commands, worktree=os.path.realpath(tree), run_dir=run_dir,
                              dirs=list(getattr(ctx.job, "dirs", ()) or ()), env=ctx.env,
@@ -564,10 +569,13 @@ def _check_once(ctx, slot, commands, tree, run_dir, round_no, wall_sec=None, sto
             argv = None
         return list(getattr(e, "records", None) or []) + [_refusal_rec(e, argv)], e.code
     except BaseException as e:  # review 1 F1: an interrupt too, which goes up unchanged
-        # n197: the started command's `check.end`; n259: from its record where it ended
-        getattr(started, "raised", lambda *_: None)(getattr(e, "records", None) or [])
+        # n197: the started command's `check.end`; n259: from its record where it ended, also
+        # where `started` is a wrapper of a teller's, which the teller's own call named
+        for hook in _LIVE.raised or [getattr(started, "raised", lambda *_: None)]:
+            hook(getattr(e, "records", None) or [])
         raise
     finally:     # al23's trial runs with no slot, so it counts no round
+        _LIVE.raised = outer
         if slot is not None and os.path.isdir(os.path.join(run_dir, _check.CHECK)):
             slot.check_runs = round_no
 
@@ -682,11 +690,14 @@ def teller(ctx, run_dir, log_round, view, first=1, **marks):
                       log=os.path.join(os.path.realpath(run_dir), _check.LOG,
                                        "round-%d-%d.log" % (log_round, n - 1)), **marks)
             box["end"] = n - 1
-        ctx.event("check.start", command=first + n - 1, argv=list(argv), **marks)
+        hooks = getattr(_LIVE, "raised", None)     # n259: `_check_once` finds it through a wrapper
+        if hooks is not None and raised not in hooks:
+            hooks.append(raised)
         box.update(start=n, t0=now, argv=list(argv))
         try:
-            view(argv)      # n197: a fault of the view moves neither event
-        finally:            # n203: the command's seconds never hold the view's
+            view(argv)      # n259: the live record names it before its start is told
+        finally:            # n197: a fault of the view moves neither event; n203: nor its seconds
+            ctx.event("check.start", command=first + n - 1, argv=list(argv), **marks)
             box["t0"] = time.monotonic()
 
     def told(results):
