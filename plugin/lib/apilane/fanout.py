@@ -1327,11 +1327,14 @@ def _overlap_of(w, done, base=None):
 
 def _trial_of(job, w, done, ctx, lock, roots, key, state, proved):
     """The record's `trial` (al23 R3 to R6): the committed helpers' branches merged in shard
-    order; the job-level check run on the result where the probe proved the check (R5)."""
+    order; the job-level check run on the result where the probe proved the check (R5). A raise
+    in it reads as the trial's error (n202); one that is no `Exception` goes on once the trial's
+    record, `left` with it, is its `trial` event (n174)."""
     from apilane import trial as _trial
-    c = getattr(job, "check", None) or {}
-    base, helpers = _base(job, w), _merges(job, done)
+    base, helpers, kept = w.get("from_sha"), [], []
     try:
+        c = getattr(job, "check", None) or {}
+        base, helpers = _base(job, w), _merges(job, done)
         return _trial.run(
             job=job, repo=w["repo"], from_sha=base,
             helpers=helpers, lock=lock, home=roots.home,
@@ -1339,7 +1342,8 @@ def _trial_of(job, w, done, ctx, lock, roots, key, state, proved):
             stopped=state.stop.is_set,
             bounded=lambda: state.bound_hit or (state.bound_sec is not None and
                                                 time.monotonic() - state.t0 > state.bound_sec),
-            run_dir=os.path.realpath(os.path.join(roots.state, "runs", job.id + _trial.SUFFIX)))
+            run_dir=os.path.realpath(os.path.join(roots.state, "runs", job.id + _trial.SUFFIX)),
+            kept=kept)
     except Exception as e:  # noqa: BLE001 -- the record says it; the exit code reads no trial
         why = "error:%s" % type(e).__name__     # review 1 B2: `trial.run` keeps its own record
         return {"worktree": os.path.join(w["repo"], ".claude", "worktrees", job.id + _trial.SUFFIX),
@@ -1347,3 +1351,10 @@ def _trial_of(job, w, done, ctx, lock, roots, key, state, proved):
                 "merged": [], "conflicts": [], "untried": [h["branch"] for h in helpers],
                 "error": why, "verify": {"proof": "unverified", "why": why, "rounds": 0,
                                          "commands": []}}
+    except BaseException:
+        try:
+            if kept:
+                _progress.trial(state.events, kept[0])
+        except Exception:   # noqa: BLE001 -- the first fault is the one that goes up
+            pass
+        raise
