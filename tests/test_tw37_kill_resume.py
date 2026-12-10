@@ -20,6 +20,7 @@ import test_tw16_resume_next as tw16  # noqa: E402
 from test_tw16_resume_next import al25, RUNS, RES, J, CLI  # noqa: E402
 from apilane import proc as PROC  # noqa: E402
 from apilane import progress as PROG  # noqa: E402
+from apilane import messages as MSG  # noqa: E402
 
 al21b = al25.al21b
 RUN, sh, put, obj = al21b.RUN, al21b.sh, al21b.put, al21b.obj
@@ -207,6 +208,57 @@ class LeftTest(tw16.Base):
         for at in (1765400000.1, 1765400000.9):
             self.assertEqual([state(at, off) for off in (0, 1, 2, -1)],
                              ["running", "running", "gone", "gone"], at)
+
+
+class DoneTest(tw16.Base):
+    """Review 1 F1 (`probe_tw37.py` P1): every helper kept, the lane SIGKILLed in the trial's
+    check; no lane starts, so `resume.done` names the group and the CLI ends it."""
+    main = al25.JsonTest.main
+
+    def trial(self):
+        job = self.no_check()
+        at = time.time()
+        kid = subprocess.Popen(["/bin/sh", "-c", "exec sleep 30"], start_new_session=True)
+        self.addCleanup(kid.wait)
+        self.addCleanup(lambda: kid.poll() is not None or os.killpg(kid.pid, signal.SIGKILL))
+        folder = os.path.join(self.roots.state, "runs", job.id + "-trial")
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, GROUP), "w") as fh:
+            json.dump({"pid": kid.pid, "at": at, "wall_sec": 5}, fh)
+        return job, kid
+
+    def test_f1_the_plans_refusal_names_a_live_trial_group(self):
+        job, kid = self.trial()
+        with self.assertRaises(RES.ResumeError) as cm:
+            RES.plan(self.roots, job.id, alive=PROC.alive)
+        e = cm.exception
+        self.assertEqual((e.code, e.fields["checks_left"]), ("resume.done", [
+            {"run": job.id + "-trial", "pid": kid.pid, "state": "running"}]))
+        self.assertIn("; %s-trial's check left process group %d running: a resume that is not a "
+                      "dry run ends it." % (job.id, kid.pid), MSG.say(e.code, **e.fields))
+        self.assertIsNone(kid.poll())
+
+    def test_f1_the_clis_resume_done_ends_the_group_and_a_dry_run_leaves_it(self):
+        job, kid = self.trial()
+        rc, lines, err = self.main(job.id, "--dry-run", "--json")
+        got = json.loads(lines[0])
+        self.assertEqual((rc, got["code"], got["fields"]["checks_left"]), (0, "resume.done", [
+            {"run": job.id + "-trial", "pid": kid.pid, "state": "running"}]), err)
+        self.assertIn("running: a resume that is not a dry run ends it.", got["text"])
+        time.sleep(0.3)
+        self.assertIsNone(kid.poll(), "a dry run signals nothing")
+        rc, lines, err = self.main(job.id)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("; %s-trial's check left process group %d: ended." % (job.id, kid.pid), err)
+        self.assertIsNotNone(kid.wait(5))
+
+    def test_f1_with_no_group_left_the_text_is_as_before(self):
+        self.no_check()
+        rc, _lines, err = self.main("c1")
+        self.assertEqual((rc, err.strip()), (0, MSG.say("resume.done", id="c1", kept="s1, s2")))
+        self.assertEqual(MSG.say("resume.done", id="c1", kept="s1, s2"), (
+            "agentik agents fanout resume: every helper of job c1 is kept (s1, s2). Nothing to "
+            "resume."))
 
 
 class EarlierTest(tw16.Base):

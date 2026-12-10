@@ -380,8 +380,10 @@ def plan(roots, fid, *, alive, budget_usd=None, only=None, prompt=None):
         notes.append(note)
     if notes:
         left(roots, old.id, alive, notes, dict(zip(run_ids, (s.label for s in old.shards))))
-    if not shards:
-        raise ResumeError("resume.done", id=old.id, kept=", ".join(k["label"] for k in keep))
+    if not shards:      # review 1 F1: no lane starts to end a group the killed lane left
+        groups = _runs.left_checks(roots, old.id, alive, end=False)
+        raise ResumeError("resume.done", id=old.id, kept=", ".join(k["label"] for k in keep),
+                          **({"checks_left": groups} if groups else {}))
     start = run.get("start") or {}
     total = start.get("budget_usd") if isinstance(start.get("budget_usd"), (int, float)) \
         else old.budget_usd
