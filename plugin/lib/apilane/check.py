@@ -2,8 +2,8 @@
 """The API lane's check runner: one named command at a time, inside the sandbox, capped (row al21).
 
 `run(commands, ...)` runs a writing job's check commands in a helper's worktree and returns one
-record a command, `{argv, exit, seconds, cut, tail, log}`; the list stops at the first command that
-exits other than 0 or is cut. Every refusal of the call's inputs is raised before anything runs, as
+record a command, `{argv, exit, seconds, cut, tail, log, swept}`; the list stops at the first command
+that exits other than 0 or is cut. Every refusal of the call's inputs is raised before anything runs, as
 `CheckError`: `check.command` (an empty argv, an argument that is no string, a relative `argv[0]`
 that holds a slash, a miss on the lane's `PATH`, a file that is no executable regular file, a
 command whose folder the wall cannot guard, an argument the file system's encoding cannot encode or
@@ -44,8 +44,16 @@ group, then KILL after the shard's grace (`cut` `wall`); a thread samples once a
 resident memory of the command's process tree (`/proc` on Linux, `ps` elsewhere) and ends it past
 `memory_mb` (`cut` `memory`), a sampled cap against an accident and no kernel limit; a caller's
 `stop` ends it (`cut` `stopped`). Every end, a command's own exit included, ends what is left of
-its process group. A process that leaves the group (`setsid`) is out of reach on macOS; on
-Linux the wrapper's end ends its whole process namespace.
+its process group. On Linux the wrapper's end ends its whole process namespace. On macOS, where
+the call is to the platform's own wall, each command's profile carries a tag (row mc2): a fresh
+file `<run>/check-tag/<token>` it alone may read, beside an `other` it may not, both written by
+the lane before the command starts, and its signals and process reads stay in its own sandbox.
+After the group's end `sweep` finds by `sandbox_check` every process of that sandbox, whatever
+its group, session or parent, stops each, scans again until a scan finds nothing new (at most
+`SWEEP_SCANS`), checks each match once more (one that fails gets SIGCONT) and kills the rest. The
+record's `swept` is the count it ended; `null` where no sweep ran (Linux, a stand-in wall) or it
+could not run, a planted tag folder included. A check is never refused for it. Unclaimed: a chain
+that forks and exits faster than a scan (review 1 note 1) can outlive the sweep.
 
 The output: stdout and stderr merged and read to their end, whatever the size. The first
 megabyte is kept for the log `<run>/log/round-<k>-<n>.log`, the last 16 KB or 200 lines, the
@@ -59,8 +67,10 @@ returned. On a hit the record reads `cut` `leak`, with no tail and no log.
 
 import errno
 import os
+import platform
 import pwd
 import re
+import secrets
 import select
 import shutil
 import signal
@@ -77,6 +87,11 @@ FOLDERS = (("HOME", "home"), ("TMPDIR", "tmp"), ("XDG_CACHE_HOME", "cache"),
            ("GOCACHE", "go-build"), ("PYTHONPYCACHEPREFIX", "pycache"))
 CHECK = "check"
 LOG = "log"
+TAG = "check-tag"
+OTHER = "other"
+SWEEP_SCANS = 10
+_LIBSYSTEM = "/usr/lib/libSystem.B.dylib"
+_SANDBOX_FILTER_PATH = 1
 LOG_CAP = 1 << 20
 TAIL_BYTES = 16 << 10
 TAIL_LINES = 200
@@ -581,8 +596,114 @@ def _write_log(path, data):
         raise
 
 
+# -- the sweep, on macOS (row mc2) -----------------------------------------------------------------
+
+def _says_for(fn, machine):
+    """`says(pid, path)` over libsystem's `sandbox_check` for `machine`: 0 where the process of
+    `pid` may read `path`, 1 where its sandbox denies it; None for a machine that is neither arm64
+    nor x86_64. On arm64 the variadic path goes on the stack, so five fillers take x3 to x7; on
+    x86_64 it is the fourth argument."""
+    import ctypes
+    if machine == "arm64":
+        fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int] + [ctypes.c_long] * 5 \
+            + [ctypes.c_char_p]
+        pad = (0,) * 5
+    elif machine == "x86_64":
+        fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p]
+        pad = ()
+    else:
+        return None
+    fn.restype = ctypes.c_int
+
+    def says(pid, path):
+        return fn(pid, b"file-read-data", _SANDBOX_FILTER_PATH, *pad, os.fsencode(path))
+    return says
+
+
+def _says_default():
+    """`sandbox_check` for this machine, or None where it cannot be called."""
+    if sys.platform != "darwin":
+        return None
+    import ctypes
+    try:
+        return _says_for(ctypes.CDLL(_LIBSYSTEM, use_errno=True)["sandbox_check"],
+                         platform.machine())
+    except (OSError, AttributeError):
+        return None
+
+
+def _pids_default():
+    """Every pid of the system, by `proc_listallpids`."""
+    import ctypes
+    fn = ctypes.CDLL(_LIBSYSTEM, use_errno=True)["proc_listallpids"]
+    fn.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    fn.restype = ctypes.c_int
+    n = fn(None, 0)
+    if n <= 0:
+        return []
+    buf = (ctypes.c_int * (n + 64))()
+    n = fn(buf, ctypes.sizeof(buf))
+    return [buf[i] for i in range(max(0, min(n, len(buf)))) if buf[i] > 0]
+
+
+def sweep(tag, *, says=None, pids=None, kill=os.kill):
+    """End every process whose sandbox reads `tag` and not the `other` beside it; the count
+    ended, or None where the sweep cannot run (no call, a failed self-test of the lane's own pid,
+    a scan of fewer than one pid, a fault), after a SIGCONT to what it stopped."""
+    other = os.path.join(os.path.dirname(tag), OTHER)
+    held = []
+    try:
+        says = says or _says_default()
+        if says is None:
+            return None
+        listing = pids or _pids_default
+        me = os.getpid()
+        if says(me, tag) != 0 or says(me, other) != 0:
+            return None     # the lane's own process reads both where the call answers as measured
+
+        def ours(pid):
+            return says(pid, tag) == 0 and says(pid, other) == 1
+
+        for _scan in range(SWEEP_SCANS):
+            listed = listing()
+            if len(listed) < 1:
+                raise LookupError("a scan of no pid")
+            new = [p for p in listed if p > 1 and p != me and p not in held and ours(p)]
+            for p in new:
+                try:
+                    kill(p, signal.SIGSTOP)
+                    held.append(p)
+                except OSError:
+                    pass
+            if not new:
+                break
+        ended = 0
+        for p in held:
+            try:
+                if ours(p):
+                    kill(p, signal.SIGKILL)
+                    ended += 1
+                else:
+                    kill(p, signal.SIGCONT)     # N4: a pid reused since its scan goes on
+            except OSError:
+                pass
+        return ended
+    except Exception:   # noqa: BLE001 -- a sweep that cannot finish ends nothing it stopped
+        for p in held:
+            try:
+                kill(p, signal.SIGCONT)
+            except OSError:
+                pass
+        return None
+
+
+def _new_file(path):
+    os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+                     0o600))
+
+
 def _one(argv, *, cmd, worktree, log_path, wall_sec, memory_mb, key, stop, grace, sample_sec,
-         popen_env):
+         popen_env, tag=None):
     from apilane import classify
     t0 = time.monotonic()
     try:
@@ -629,6 +750,8 @@ def _one(argv, *, cmd, worktree, log_path, wall_sec, memory_mb, key, stop, grace
         reader.join()
         sampler.join()
         proc.stdout.close()
+    # mc2: a process that left the group, found by its sandbox's tag
+    swept = sweep(tag) if tag else None
     seconds = round(time.monotonic() - t0, 3)
     rc = proc.returncode
     if rc is not None and rc < 0:
@@ -640,10 +763,10 @@ def _one(argv, *, cmd, worktree, log_path, wall_sec, memory_mb, key, stop, grace
     if sink.leaked or classify.holds_secret(head.decode("utf-8", "replace"), key) \
             or classify.holds_secret(tail, key):
         return {"argv": argv, "exit": None, "seconds": seconds, "cut": "leak", "tail": None,
-                "log": None}
+                "log": None, "swept": swept}
     _write_log(log_path, head)
     return {"argv": argv, "exit": None if cut else rc, "seconds": seconds, "cut": cut,
-            "tail": tail, "log": log_path}
+            "tail": tail, "log": log_path, "swept": swept}
 
 
 # -- the runner -----------------------------------------------------------------------------------
@@ -695,10 +818,11 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
     reads = wall.check_dirs(list(dirs or ()), home=home)
     check_dir = os.path.join(run_dir, CHECK)
     log_dir = os.path.join(run_dir, LOG)
+    tag_dir = os.path.join(run_dir, TAG)
     if _within(run_dir, worktree):
         raise CheckError("check.folder", path=run_dir,
                          why="the run's folder is in the worktree, which the check writes")
-    for leaf in (check_dir, log_dir):
+    for leaf in (check_dir, log_dir, tag_dir):
         if _within(worktree, leaf):
             raise CheckError("check.folder", path=worktree,
                              why="the worktree is in the run's %s folder" % os.path.basename(leaf))
@@ -714,13 +838,17 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
         words += [name, value]
     py = python or probe._launch_python()
     popen_env = {"PATH": ":".join(entries) or "/usr/bin:/bin"}     # as `exec_bytes` counts it
+    # mc2: a fresh tag a command, where the call is to macOS's own wall
+    tagged = sys.platform == "darwin" and wrap is wall.wrap
+    tags = [os.path.join(tag_dir, secrets.token_hex(16)) if tagged else None for _ in plan]
 
     def build(argv, folder, n):
         inner = inner_argv(argv, words, py)
         rd = list(reads) + ([folder] if folder not in reads else [])
+        contain = {"contain": tags[n - 1]} if tags[n - 1] else {}
         try:
             cmd = [NICE, "-n", NICENESS] + list(wrap(inner, read=rd, write=[worktree, check_dir],
-                                                     net="none", home=home))
+                                                     net="none", home=home, **contain))
         except (OSError, ValueError, wall.WallError) as e:
             # the wall reads the worktree's `.git`, which a command may have made a link
             raise CheckError("check.folder", path=worktree, command=n,
@@ -749,6 +877,18 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
     except FileExistsError:
         pass
     _real_folder(log_dir, "the log folder")
+    if tagged:
+        try:
+            try:
+                os.mkdir(tag_dir, 0o700)
+            except FileExistsError:
+                pass
+            _real_folder(tag_dir, "the check's tag folder")
+            _new_file(os.path.join(tag_dir, OTHER))
+        except (CheckError, OSError):
+            # ruling 4: the sweep never refuses a check; a planted tag folder or `other` (the
+            # writer's profile writes the run folder) leaves no sweep and `swept` null
+            tags = [None] * len(tags)
     out = []
     for n, (argv, folder) in enumerate(plan, 1):
         try:
@@ -760,10 +900,23 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
                     started(n, list(argv))
                 except Exception:   # noqa: BLE001 -- a view's fault never stops a check
                     pass
-            rec = _one(argv, cmd=cmd, worktree=worktree,
-                       log_path=os.path.join(log_dir, "round-%d-%d.log" % (int(round_no), n)),
-                       wall_sec=wall_sec, memory_mb=memory_mb, key=key, stop=stop, grace=grace,
-                       sample_sec=sample_sec, popen_env=popen_env)
+            tag = tags[n - 1]
+            if tag:
+                try:
+                    _new_file(tag)
+                except OSError:
+                    tag = None      # the profile still holds its rules; no sweep, `swept` null
+            try:
+                rec = _one(argv, cmd=cmd, worktree=worktree,
+                           log_path=os.path.join(log_dir, "round-%d-%d.log" % (int(round_no), n)),
+                           wall_sec=wall_sec, memory_mb=memory_mb, key=key, stop=stop,
+                           grace=grace, sample_sec=sample_sec, popen_env=popen_env, tag=tag)
+            finally:
+                if tag:
+                    try:
+                        os.unlink(tag)
+                    except OSError:
+                        pass
         except CheckError as e:
             # al21b N1, N4: the refusal names the command by number and by its argv, says how
             # many ran, and carries the records of those that did

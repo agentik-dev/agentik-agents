@@ -41,8 +41,8 @@ BACKEND = wall.backend()
 WRAP = None if BACKEND else al2.open_wrap   # no wall injected where the platform has none
 KEY = "al21-made-up-key-0000"
 NINE = ["net", "loopback", "socket", "write", "home", "signal", "environ", "wall", "memory"]
-# measured on this Mac, macOS 27.0, 2026-12-08: the design record's M3 and M4
-DARWIN_FAILS = ["signal", "environ"]
+# measured on this Mac, macOS 27.0, 2026-12-08: the design record's M3 (M4 closed by row mc2)
+DARWIN_FAILS = ["environ"]
 
 
 def pin_wall():
@@ -262,7 +262,7 @@ class SandboxRunTest(Case):
         rec = self.check_run([["/bin/sh", "-c", "echo ok"]])
         self.assertEqual(len(rec), 1)
         r = rec[0]
-        self.assertEqual(sorted(r), ["argv", "cut", "exit", "log", "seconds", "tail"])
+        self.assertEqual(sorted(r), ["argv", "cut", "exit", "log", "seconds", "swept", "tail"])
         self.assertEqual((r["argv"], r["exit"], r["cut"], r["tail"]),
                          (["/bin/sh", "-c", "echo ok"], 0, None, "ok\n"))
         self.assertEqual(r["log"], os.path.join(self.run_dir, "log", "round-1-1.log"))
@@ -692,7 +692,8 @@ class OutputTest(Case):
             rec = self.check_run([["/bin/echo", text], ["true"]], key=key, run_dir=run_dir)
             self.assertEqual(rec, [{"argv": ["/bin/echo", text], "exit": None,
                                     "seconds": rec[0]["seconds"], "cut": "leak", "tail": None,
-                                    "log": None}])
+                                    "log": None,
+                                    "swept": 0 if BACKEND == "sandbox-exec" else None}])
             self.assertEqual(os.listdir(os.path.join(run_dir, "log")), [])
 
 
@@ -1109,7 +1110,7 @@ class CliTest(Case):
         lines = out.splitlines()
         for n in NINE:
             self.assertEqual(len([l for l in lines if (" check %s " % n) in l + " "]), 1, n)
-        self.assertIn("api probe: the check step is not proved here (signal, environ failed); a "
+        self.assertIn("api probe: the check step is not proved here (environ failed); a "
                       "job that names a check will be refused.", lines)
         self.assertTrue(lines[-1].startswith("api probe: ok at CLI"))
         rc, out, _err, _p = self.probe_cli(self.rec(self.darwin_obj(), ok=False))
@@ -1136,7 +1137,7 @@ class CliTest(Case):
     def test_status_line_and_key(self):
         self.put(True)
         for rec, want in ((self.rec(self.darwin_obj()),
-                           "check:     not proved here (signal, environ failed); a job that names "
+                           "check:     not proved here (environ failed); a job that names "
                            "a check will be refused"),
                           (self.rec(None), "check:     not proved here; owed: agentik agents api "
                                            "probe, while api.write_repos lists a repo")):
