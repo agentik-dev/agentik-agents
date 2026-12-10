@@ -1148,8 +1148,8 @@ def _line_out(stdout, text):
     finally:
         if previous is not held:    # None: a handler set outside Python, read as the default
             signal.signal(signal.SIGINT, signal.SIG_DFL if previous is None else previous)
-    if held:
-        signal.raise_signal(signal.SIGINT)
+        if held:    # review 1 F1: the ^C wins over a write that failed after it
+            signal.raise_signal(signal.SIGINT)
 
 
 def watch(roots, word, since, session, as_json, parts, stdout, err):

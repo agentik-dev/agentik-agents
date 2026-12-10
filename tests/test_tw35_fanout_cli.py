@@ -206,6 +206,21 @@ class WatchLineTest(unittest.TestCase):
         self.assertGreaterEqual(out.flushed, 1)
         self.assertEqual(kill.call_args[0][1], signal.SIGINT)
 
+    def test_a_sigint_held_over_a_failing_write_still_ends_by_sigint(self):
+        # review 1 F1: a ^C held while the write then fails (EPIPE) wins over the write's error
+        class Broken(_Torn):
+            def write(self, s):
+                signal.raise_signal(signal.SIGINT)
+                raise BrokenPipeError(32, "Broken pipe")
+        out = Broken()
+        parts = types.SimpleNamespace(alive=lambda pid, started: True)
+        events = [("event", {"event": "plan", "n": 1})]
+        with mock.patch.object(RUNS, "watch", lambda *a, **k: iter(events)), \
+                mock.patch.object(CLI.os, "kill") as kill:
+            rc = CLI.watch(None, "w1", None, None, True, parts, out, lambda *a: None)
+        self.assertEqual(rc, 130)
+        self.assertEqual(kill.call_args[0][1], signal.SIGINT)
+
 
 if __name__ == "__main__":
     unittest.main()
