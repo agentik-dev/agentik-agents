@@ -1080,8 +1080,18 @@ def held(out):
     of the others': the resume keeps their branches by name (review 1 N2)."""
     if any(x.startswith("agentik agents fanout resume ") for h in out for x in h.get("next") or []):
         for h in out:
-            h["next"] = [x for x in h.get("next") or [] if " branch -D " not in x]
+            h["next"] = [x for x in h.get("next") or [] if not _branch_d(x)]
     return out
+
+
+def _branch_d(line):
+    """True for a `git -C REPO branch -D BRANCH` line as `helper` writes it, read as its words
+    (n283): a quoted path that holds " branch -D " is one word, and its line stays."""
+    try:
+        argv = shlex.split(line)
+    except ValueError:
+        return False
+    return len(argv) == 6 and argv[:2] == ["git", "-C"] and argv[3:5] == ["branch", "-D"]
 
 
 def _phase(live, run_id):
@@ -1096,7 +1106,7 @@ def helpers_of(roots, fid, alive=None):
     """Each helper of a job: `helper`'s objects once it ended, else the live record's views. In
     a job neither running nor starting (lost), a helper with a `shard.end` reads as `helper`
     gives it, one with none reads the job's state and `next` names `fanout resume ID` for a
-    writer (adv-cli B5). With no `alive` given, the lane is gone only where no process holds
+    writer, a queued one too (adv-cli B5, n287 N5). With no `alive` given, the lane is gone only where no process holds
     its pid, so a caller that judged the job by a stand-in reads it as before."""
     run = read(roots, fid)
     if run is None:
@@ -1126,7 +1136,7 @@ def helpers_of(roots, fid, alive=None):
         h = running_helper(roots, fid, v)
         h["state"] = st
         h["next"] = ["agentik agents fanout resume %s" % shlex.quote(fid)] if (
-            h.get("worktree") or h.get("branch")) else []
+            h.get("worktree") or h.get("branch") or _job.writes(h.get("type"))) else []
         out.append(h)
     return held(out)
 

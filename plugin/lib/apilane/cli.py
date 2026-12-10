@@ -47,7 +47,8 @@ ERROR_SCHEMA = "agentik.fanout.error/1"
 FIXES = {"run.unknown": "agentik agents fanout status --all",
          "run.none": "agentik agents fanout status --all",
          "run.two": "agentik agents fanout status",
-         "yes.need": "add --yes to run the job"}
+         "yes.need": "add --yes to run the job",
+         "resume.from": "agentik agents fanout plan JOB"}     # n253: a new job, from a branch
 
 
 def error_obj(code, fields=None, text=None, fix=None):
