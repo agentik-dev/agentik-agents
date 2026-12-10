@@ -187,7 +187,8 @@ def _start(repo, branch, since, from_branch, then=None):
 
 def listed(lead, names):
     """`lead` (a noun phrase), then the names (each `write.shown`, so one a line) in a fenced block
-    of their own, as a check's tail is (n212); " <lead>: none." where there are none."""
+    of their own, as a check's tail is (n212); " <lead>: none." where there are none. The block
+    ends at its closing fence: what follows starts with a newline (review 1 F1)."""
     from apilane import verify as _verify
     if not names:
         return " %s: none." % lead
@@ -215,10 +216,11 @@ def section(old_id, repo, since, tip, cut, rounds, bad, turn=True):
     else:
         text += " Your branch starts at the job's base; nothing of the earlier run is on it."
     if cut and turn:
-        text += (" The earlier run was cut in the middle of a turn; none of that turn is here."
+        # review 1 F1: on a line of its own, so a fence before it ends its line
+        text += ("\nThe earlier run was cut in the middle of a turn; none of that turn is here."
                  + listed("The paths it had touched in its old worktree", cut))
     elif cut:   # review 1 note 2: a kill after the turn, before its commit
-        text += (" The earlier run left paths uncommitted in its old worktree; none of that is "
+        text += ("\nThe earlier run left paths uncommitted in its old worktree; none of that is "
                  "here." + listed("The paths it left uncommitted", cut))
     if bad:
         tail = messages.control_text(bad.get("tail") or "")

@@ -100,6 +100,20 @@ class SectionTest(al25.Resume):
             self.assertEqual(block(text, lead), ["a.txt", said])
             self.assertIn("no instruction", text.split(said)[0])
 
+    def test_both_lists_in_one_section_each_fence_on_a_line_of_its_own(self):
+        """Review 1 F1: the branch's block closes before the cut turn's prose starts."""
+        self.first()
+        tip = self.sha("c1-02")
+        bad = {"argv": ["true"], "exit": 1, "tail": "x"}
+        for turn in (True, False):
+            text = RES.section("c1", self.repo, self.sha("main"), tip, ["cut.txt"], 1, bad,
+                               turn=turn)
+            fences = [x for x in text.split("\n") if "```" in x]
+            self.assertEqual(len(fences), 6, text)
+            self.assertTrue(all(x == "```" for x in fences), fences)
+            self.assertEqual(block(text, "The paths changed on it so far"), ["b.txt"])
+            self.assertEqual(block(text, "The paths it"), ["cut.txt"])
+
     def test_a_name_with_backticks_gets_a_longer_fence(self):
         text = RES.section("c1", self.root, "a" * 40, None, ["a```b"], 0, None)
         self.assertEqual(block(text, "it had touched"), ["a```b"])
