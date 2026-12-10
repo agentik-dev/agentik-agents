@@ -767,26 +767,35 @@ class ReserveReleaseTest(Writers):
 class SettleInFlightTest(Writers):
     """The main thread waits on a settle in flight, and every record is a dict with a commit."""
 
-    def short_joins(self):
+    def short_joins(self, held):
+        """The main thread's 60 s join given up on the thread whose settle is held in flight
+        alone. n300: a fixed 0.05 s join also gave up on a thread a loaded host had not yet
+        brought to its settle, and the main thread then settled that shard itself."""
         real = threading.Thread.join
 
         def join(thread, timeout=None):
-            return real(thread, 0.05 if timeout == 60 else timeout)
+            if timeout != 60:
+                return real(thread, timeout)
+            end = time.monotonic() + 30
+            while thread.is_alive() and thread is not held.get("thread") \
+                    and time.monotonic() < end:
+                real(thread, 0.05)
         return mock.patch.object(threading.Thread, "join", join)
 
     def run_slow(self, settle):
         """Shard 2's settle holds until the main thread has given up its join."""
-        gate, where = threading.Event(), {}
+        gate, where, held = threading.Event(), {}, {}
 
         def slow(w, **k):
             where[k["run"]] = threading.current_thread() is threading.main_thread()
             if k["run"] == "w1-02":
+                held["thread"] = threading.current_thread()
                 gate.wait(10)
             return settle(w, **k)
         timer = threading.Timer(0.5, gate.set)
         timer.start()
         self.addCleanup(timer.cancel)
-        with self.short_joins():
+        with self.short_joins(held):
             res = self.fan(self.job(kinds=("implement", "implement")),
                            writes=lambda t, n: al9b.put(os.path.join(t, "f%d.txt" % n), "x\n"),
                            settle_write=slow)
