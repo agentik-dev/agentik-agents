@@ -250,7 +250,8 @@ def screen(tree, repo, home, key, changed, ignored, swap=None):
     """(refusal, paths) as al21b's ruling 5 screens a check's tree (`write.settle` with `split`):
     `kind`, `nested`, `gated` or `leak`; (None, []) where the tree passes. `swap`, a commit:
     a changed file whose bytes the screen read are not its entry there is `kind` (n274, tw14's
-    B4 as `commit_paths` reads it)."""
+    B4 as `commit_paths` reads it), and on a volume that folds case two of its names that fold
+    alike, one of them changed, are `fold` (n307)."""
     from apilane import write as _write
     bad = sorted(r for r in changed + ignored if _write._control(r))
     if bad:
@@ -273,8 +274,24 @@ def screen(tree, repo, home, key, changed, ignored, swap=None):
         return "kind", kind
     if leak:
         return "leak", sorted(leak)
+    bad = _folded(tree, swap, changed) if swap and _write._folds(tree) else []
+    if bad:
+        return "fold", bad
     bad = _write._swapped(tree, swap, sorted(changed), blobs) if swap else None
     return ("kind", [bad]) if bad else (None, [])
+
+
+def _folded(tree, commit, changed):
+    """n307: the names of `commit` that fold alike with another of its names and with one of
+    `changed`, which a volume that folds case holds as one file."""
+    from apilane import write as _write
+    rc, out, _e = _write.git(tree, "ls-tree", "-r", "-z", "--name-only", commit)
+    names = {}
+    for n in out.split(b"\0") if rc == 0 else ():
+        if n:
+            names.setdefault(_write._fold(os.fsdecode(n)), []).append(os.fsdecode(n))
+    hit = {_write._fold(p) for p in changed}
+    return sorted(n for f, ns in names.items() if len(ns) > 1 and f in hit for n in ns)
 
 
 def _verify(why, rounds=0, commands=()):

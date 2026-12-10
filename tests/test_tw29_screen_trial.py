@@ -3,7 +3,9 @@
 
 n306, `lost()` with neither `head` nor `from_sha` reads the attributes at the worktree's
 `HEAD`, and where no base can be read it runs no plain `git status` while a filter is
-configured (a git before 2.40, whose fallback the tests stand in for).
+configured (a git before 2.40, whose fallback the tests stand in for); n307, the trial's
+swap check refuses two names of the merged tree that fold alike as `fold`, and passes a CRLF
+blob under `core.autocrlf=true`.
 
 Run as `python3 tests/test_tw29_screen_trial.py [Class]`. Every repo a throwaway in a temp
 folder, every key made up; no turn runs and no check but a stand-in. Stdlib, 3.9.
@@ -69,6 +71,47 @@ class LostNoBaseTest(V.Filter):
         with self.old_git():
             found = W.lost(self.rec(head=self.base), home=self.home)
         self.assertEqual((found["paths"], found["refused"]), (["new.txt"], False))
+
+
+# -- n307: the swap check on a volume that folds case, and under `core.autocrlf` ------------------
+
+class FoldTest(U.Fixture):
+    def setUp(self):
+        super().setUp()
+        self.home = os.path.join(self.d, "home")
+        os.makedirs(self.home)
+
+    def add_blob(self, rel, data):
+        """`rel` committed beside the tree's own names by its index entry alone, as a merge of a
+        helper's branch made on a volume that does not fold case leaves it."""
+        p = U.subprocess.run(["git", "-C", self.repo, "hash-object", "-w", "--stdin"],
+                             input=data, check=True, capture_output=True)
+        blob = p.stdout.decode().strip()
+        U.g(self.repo, "update-index", "--add", "--cacheinfo", "100644,%s,%s" % (blob, rel))
+        U.g(self.repo, "commit", "-qm", "add " + rel)
+
+    def screen(self, changed):
+        return T.screen(self.repo, self.repo, self.home, None, changed, [], swap="HEAD")
+
+    def test_n307_two_names_that_fold_alike_are_refused_as_fold(self):
+        self.base({"Foo.txt": "a\n", "m.py": "x = 1\n"})
+        if not W._folds(self.repo):
+            self.skipTest("the volume does not fold case")
+        self.add_blob("foo.txt", b"b\n")
+        self.assertEqual(self.screen(["Foo.txt", "foo.txt"]), ("fold", ["Foo.txt", "foo.txt"]))
+        self.assertEqual(self.screen(["foo.txt"]), ("fold", ["Foo.txt", "foo.txt"]))
+        self.assertEqual(self.screen(["m.py"]), (None, []))
+        self.assertEqual(T.screen(self.repo, self.repo, self.home, None, ["m.py"], []),
+                         (None, []))
+
+    def test_n307_a_crlf_blob_under_autocrlf_true_is_not_refused(self):
+        self.base({"m.py": "x = 1\n"})
+        self.add_blob("w.txt", b"a\r\nb\r\n")
+        U.g(self.repo, "config", "core.autocrlf", "true")
+        U.g(self.repo, "checkout", "--", "w.txt")      # the blob's bytes, as they are
+        with open(os.path.join(self.repo, "w.txt"), "rb") as fh:
+            self.assertEqual(fh.read(), b"a\r\nb\r\n")
+        self.assertEqual(self.screen(["w.txt", "m.py"]), (None, []))
 
 
 if __name__ == "__main__":
