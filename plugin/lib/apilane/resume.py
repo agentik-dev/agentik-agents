@@ -330,13 +330,15 @@ def plan(roots, fid, *, alive, budget_usd=None, only=None, prompt=None):
         v = w.get("verify") if isinstance(w.get("verify"), dict) else {}
         cp = rec.get("checkpoint") if isinstance(rec.get("checkpoint"), dict) else {}
         # review 1 B4: a cut turn's round (or one cut before its commit) is no round made
-        rounds = _int(v.get("rounds")) or max(_int(cp.get("round")) - (
+        # n282: an explicit `rounds` (0 for a timed-out turn) is read as it is
+        rounds = _int(v["rounds"]) if "rounds" in v else max(_int(cp.get("round")) - (
             1 if cp.get("phase") in ("turn", "screen") else 0), 0)
         bad = failed_check(roots, evs, run_id, v)
         # review 1 F1: in a resume, the paths since the first job's base and the rounds of the
         # whole chain, so the one section says all that is on the branch
         text = (prompt if prompt is not None else brief(old, s)) + section(
-            old.id, repo, base if res or (tip and tip == since) else since, tip, cut,
+            old.id, repo, first_since(roots, first, s.label, base) if res else
+            base if tip and tip == since else since, tip, cut,
             rounds + chained(old, s), bad, turn=turn)
         shard = {k: v for k, v in _job.to_obj(old._replace(shards=(s,)))["shards"][0].items()
                  if k != "from"}
@@ -388,7 +390,9 @@ def brief(old, s):
     return s.prompt
 
 
-ROUNDS_RE = re.compile(r", after ([0-9]+) rounds? already made\.")
+# n284: the marker as `section` writes it, read at the section's start alone
+ROUNDS_RE = re.compile(re.escape(SECTION.split("%s")[0]) + r"[A-Za-z0-9-]+\. Your branch starts "
+                       r"at its last checkpoint, [0-9a-f]{12}, after ([0-9]+) rounds? already made\.")
 
 
 def chained(old, s):
@@ -398,8 +402,31 @@ def chained(old, s):
     if not getattr(old, "resume", None):
         return 0
     at = s.prompt.find(SECTION.split("%s")[0])
-    m = ROUNDS_RE.search(s.prompt, at) if at >= 0 else None
+    m = ROUNDS_RE.match(s.prompt, at) if at >= 0 else None
     return int(m.group(1)) if m else 0
+
+
+def first_since(roots, first, label, base):
+    """The commit the first job of the chain started the helper labelled `label` at (n281): its
+    own records' `from_sha` where its shard named its own `from`, else (or where the first job's
+    records cannot say, or two of its helpers share the label) the first job's base."""
+    from apilane import fanout as _fanout
+    run = _runs.read(roots, first, own=True) if _job.ID_RE.match(first or "") else None
+    raw = _runs._read_own(os.path.join(run["folder"], "job.json")) if run else None
+    try:
+        src = _job.from_obj(raw) if raw is not None else None
+    except (ValueError, _job.JobError):
+        src = None
+    hits = [i for i, s in enumerate(src.shards if src else ()) if s.label == label]
+    if len(hits) != 1 or src.shards[hits[0]].from_ref in (None, src.from_branch):
+        return base
+    i, evs = hits[0], events(run["folder"])
+    end = ends(run, evs, ["%s-%02d" % (src.id, k) for k in range(1, len(src.shards) + 1)])[i]
+    plans = [e.get("plan") for e in evs if e.get("event") == "plan"]
+    planned = _fanout.writes_of(plans[0]) if plans and isinstance(plans[0], dict) else None
+    got = [w for w in [(end.get("write") or {})] + list(planned or [])[i:i + 1]
+           if isinstance(w, dict)]
+    return next((_sha(w.get("from_sha")) for w in got if _sha(w.get("from_sha"))), base)
 
 
 def earlier(roots, res, label, repo, base, prompt):
@@ -427,8 +454,12 @@ def earlier(roots, res, label, repo, base, prompt):
         tip = _write._branch_sha(repo, branch)
         shard = {x: y for x, y in _job.to_obj(src._replace(shards=(s,)))["shards"][0].items()
                  if x != "from"}
+        ends_of = ends(run, events(run["folder"]), ["%s-%02d" % (src.id, x)
+                                                     for x in range(1, len(src.shards) + 1)])
+        v = (ends_of[n - 1].get("write") or {}).get("verify") or {}
         shard["prompt"] = (prompt if prompt is not None else brief(src, s)) + section(
-            src.id, repo, base, tip, [], 0, None)
+            src.id, repo, first_since(roots, res.get("first") or src.id, label, base), tip, [],
+            _int(v.get("rounds")) + chained(src, s), None)     # n287 N7: the rounds it made
         if tip:
             shard["from"] = tip
         note = "from kept branch %s at %s" % (branch, tip[:12]) if tip else \
