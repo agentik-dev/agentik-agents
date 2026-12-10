@@ -143,6 +143,7 @@ TESTS_B := tests/test-plug.py tests/test-hygiene.py tests/test-descriptions.py t
   tests/test_tw31_checktool_calls.py \
   tests/test_tw33_write_routes.py \
   tests/test_tw35_fanout_cli.py \
+  tests/test_tw39_term_signal.py \
   tests/test_tw38_attr_sources.py \
   tests/test_tw36_test_rows.py \
   tests/test_tw37_kill_resume.py
@@ -172,6 +173,7 @@ FLOOR_TESTS := tests/test-route.py tests/test-plug.py tests/test_al1_run.py test
   tests/test_tw31_checktool_calls.py \
   tests/test_tw33_write_routes.py \
   tests/test_tw35_fanout_cli.py \
+  tests/test_tw39_term_signal.py \
   tests/test_tw38_attr_sources.py \
   tests/test_tw36_test_rows.py \
   tests/test_tw37_kill_resume.py
