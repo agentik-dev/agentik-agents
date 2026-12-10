@@ -144,7 +144,7 @@ class LostTest(Filter):
         self.assertFalse(os.path.exists(self.mark), "the clean filter ran")
         self.assertEqual(found["paths"], [".gitattributes"])
 
-    def test_n274_lost_with_an_unreadable_base_lists_as_before(self):
+    def test_n274_lost_with_an_unreadable_base_still_lists_on_a_git_that_reads_attr_source(self):
         self.put("new.txt", "x\n")
         found = W.lost(dict(self.w, head="0" * 40, state="running"), home=self.home)
         self.assertEqual((found["paths"], found["refused"]), (["new.txt"], False))

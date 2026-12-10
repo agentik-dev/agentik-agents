@@ -250,7 +250,8 @@ def screen(tree, repo, home, key, changed, ignored, swap=None):
     """(refusal, paths) as al21b's ruling 5 screens a check's tree (`write.settle` with `split`):
     `kind`, `nested`, `gated` or `leak`; (None, []) where the tree passes. `swap`, a commit:
     a changed file whose bytes the screen read are not its entry there is `kind` (n274, tw14's
-    B4 as `commit_paths` reads it)."""
+    B4 as `commit_paths` reads it), and on a volume that folds case two of its names that fold
+    alike, one of them changed, are `fold` (n307)."""
     from apilane import write as _write
     bad = sorted(r for r in changed + ignored if _write._control(r))
     if bad:
@@ -273,8 +274,26 @@ def screen(tree, repo, home, key, changed, ignored, swap=None):
         return "kind", kind
     if leak:
         return "leak", sorted(leak)
+    bad = _folded(tree, swap, changed) if swap and _write._folds(tree) else []
+    if bad:
+        return "fold", bad
     bad = _write._swapped(tree, swap, sorted(changed), blobs) if swap else None
     return ("kind", [bad]) if bad else (None, [])
+
+
+def _folded(tree, commit, changed):
+    """n307: the names of `commit` that fold alike with another of its names and with one of
+    `changed`, which a volume that folds case holds as one file."""
+    from apilane import write as _write
+    rc, out, _e = _write.git(tree, "ls-tree", "-r", "-z", "--name-only", commit)
+    def fold(name):     # review 1 B1: as APFS opens a name, each part (write._key)
+        return "/".join(_write._key(x) for x in name.split("/"))
+    names = {}
+    for n in out.split(b"\0") if rc == 0 else ():
+        if n:
+            names.setdefault(fold(os.fsdecode(n)), []).append(os.fsdecode(n))
+    hit = {fold(p) for p in changed}
+    return sorted(n for f, ns in names.items() if len(ns) > 1 and f in hit for n in ns)
 
 
 def _verify(why, rounds=0, commands=()):
@@ -401,7 +420,8 @@ def _run(rec, tried, *, job, repo, from_sha, helpers, lock, home, key, ctx, chec
             rec["head"] = _write.head(tree) or from_sha
             return skip("config", keys=keys)
         try:
-            _merge_one(rec, tree, h["branch"], lock)
+            if not _merge_one(rec, tree, h["branch"], lock):
+                seen = -1   # n308: a failed abort may leave the merge's files; read again
         except Exception as e:      # review 2 B1: the branch is recorded before the raise goes on
             _merge_raised(rec, tree, h["branch"], e)
             raise
@@ -426,7 +446,8 @@ def _run(rec, tried, *, job, repo, from_sha, helpers, lock, home, key, ctx, chec
 
 
 def _merge_one(rec, tree, branch, lock):
-    """One branch merged and recorded in `merged`, or taken back and recorded in `conflicts`."""
+    """One branch merged and recorded in `merged`, or taken back and recorded in `conflicts`;
+    False where `merge --abort` failed."""
     from apilane import write as _write
     with _held(lock):
         rc, _o, err = _write.git(tree, "-c", TEXT % shlex.quote(_write._git()),
@@ -435,14 +456,15 @@ def _merge_one(rec, tree, branch, lock):
     if rc == 0:
         rec["merged"].append(branch)
         rec["head"] = _write.head(tree) or rec["head"]
-        return
+        return True
     paths = _unmerged(tree)
     with _held(lock):
-        _write.git(tree, *(NOREC + ("merge", "--abort")))
+        aborted = _write.git(tree, *(NOREC + ("merge", "--abort")))[0] == 0
     c = {"branch": branch, "paths": paths}
     if not paths:
         c["error"] = _write._fatal(err) or "git exit %d" % rc
     rec["conflicts"].append(c)
+    return aborted
 
 
 def _merge_raised(rec, tree, branch, e):
