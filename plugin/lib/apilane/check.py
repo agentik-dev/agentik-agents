@@ -70,6 +70,7 @@ returned. On a hit the record reads `cut` `leak`, with no tail and no log.
 
 import atexit
 import errno
+import json
 import os
 import platform
 import pwd
@@ -93,6 +94,7 @@ CHECK = "check"
 LOG = "log"
 TAG = "check-tag"
 OTHER = "other"
+GROUP = "check-group.json"  # n210: the running command's group, for a start after the lane's kill
 SWEEP_SCANS = 10
 SWEEP_QUIET_SCANS = 3   # n301: the sweep ends after this many scans in a row found nothing new
 _LIBSYSTEM = "/usr/lib/libSystem.B.dylib"
@@ -713,10 +715,21 @@ def _new_file(path):
                      0o600))
 
 
+def _mark(path, pg, wall_sec, at):
+    """n210: the command's group (its pid and start time, `at`, the clock read at its start) at
+    `path`, where a start after the lane's kill reads it (`runs.left_checks`); True where it was
+    written. No process is started for it."""
+    try:
+        _write_log(path, json.dumps({"pid": pg, "at": round(at, 3), "wall_sec": wall_sec}).encode())
+    except OSError:
+        return False
+    return True
+
+
 def _one(argv, *, cmd, worktree, log_path, wall_sec, memory_mb, key, stop, grace, sample_sec,
-         popen_env, tag=None):
+         popen_env, tag=None, group=None):
     from apilane import classify
-    t0 = time.monotonic()
+    t0, at = time.monotonic(), time.time()
     try:
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, cwd=worktree, env=popen_env,
@@ -729,6 +742,7 @@ def _one(argv, *, cmd, worktree, log_path, wall_sec, memory_mb, key, stop, grace
         raise CheckError("check.command", command=_shown(argv)[:200],
                          why="it could not be started: %s" % (getattr(e, "strerror", None) or e))
     pg = proc.pid
+    marked = group is not None and _mark(group, pg, wall_sec, at)
     sink, quit_, done, over = _Sink(key), threading.Event(), threading.Event(), threading.Event()
     reader = threading.Thread(target=_drain, args=(proc.stdout.fileno(), sink, quit_), daemon=True)
     sampler = threading.Thread(target=_sample, args=(proc, pg, int(memory_mb) * 1024, over, done,
@@ -755,6 +769,11 @@ def _one(argv, *, cmd, worktree, log_path, wall_sec, memory_mb, key, stop, grace
     finally:
         # every end, the command's own exit included, ends what is left of its group
         end_group(pg, proc, grace)
+        if marked:
+            try:
+                os.unlink(group)
+            except OSError:
+                pass
         done.set()
         reader.join(grace)
         quit_.set()
@@ -938,7 +957,8 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
                 try:
                     rec = _one(argv, cmd=cmd, worktree=worktree, log_path=log,
                                wall_sec=wall_sec, memory_mb=memory_mb, key=key, stop=stop,
-                               grace=grace, sample_sec=sample_sec, popen_env=popen_env, tag=tag)
+                               grace=grace, sample_sec=sample_sec, popen_env=popen_env, tag=tag,
+                               group=os.path.join(run_dir, GROUP))
                 finally:
                     if tag:
                         try:
@@ -1073,7 +1093,8 @@ def _scan(worktree):
 def _take(tree):
     """N297: the kept `(top, scan)` where it was made for `tree`, the same object, else None; a
     kept folder of another tree is removed. A folder taken is no longer kept, so two starts at
-    once never share one."""
+    once never share one. N345: the match is by identity, so a caller never changes a tree list
+    in place; a changed tree is a new list (`fanout._start_tree` builds one a call)."""
     with _KEPT_LOCK:
         kept = list(_KEPT)
         del _KEPT[:]

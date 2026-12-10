@@ -15,6 +15,7 @@ outlives an interrupt (notes 1 and 2).
 Run as `python3 tests/test_tw33_write_routes.py [Class]`. Every repo a throwaway in a temp
 folder, every key made up; no turn and no check runs. Stdlib, 3.9.
 """
+import hashlib
 import os
 import sys
 import threading
@@ -147,8 +148,8 @@ class MacroElsewhereTest(S.Screen):
 
     def test_b3_a_macro_in_info_attributes_is_refused(self):
         info = self.git("rev-parse", "--git-common-dir", cwd=self.tree)
-        S.put(os.path.join(self.tree, info, "info", "attributes"), "[attr]w merge=union\n")
-        self.put("sub/.gitattributes", "* w\n")
+        S.put(os.path.join(self.tree, info, "info", "attributes"), "[attr]text merge=union\n")
+        self.put("sub/.gitattributes", "* text\n")     # tw38 n340: a known name
         self.put("sub/x.txt", "x\n")
         rec = self.settle()
         self.assertEqual((rec["commit"], rec["refused"]), ("refused:gated", ["sub/.gitattributes"]),
@@ -202,11 +203,15 @@ class OldGitRouteTest(S.Screen):
 
     def test_n272_the_temporary_index_leaves_the_worktrees_index(self):
         self.configure()
-        index = self.git("rev-parse", "--git-path", "index", cwd=self.tree)
-        before = os.stat(os.path.join(self.tree, index)).st_mtime_ns
+        index = os.path.join(self.tree, self.git("rev-parse", "--git-path", "index", cwd=self.tree))
+
+        def seen():     # tw38 n340: the index's bytes too, not only its time
+            with open(index, "rb") as fh:
+                return os.stat(index).st_mtime_ns, hashlib.sha256(fh.read()).hexdigest()
+        before = seen()
         with old_git():
             self.assertEqual(W.tracked_routes(self.tree, self.base), [])
-        self.assertEqual(os.stat(os.path.join(self.tree, index)).st_mtime_ns, before)
+        self.assertEqual(seen(), before)
 
 
 # -- n298: the base blob of a changed `HEAD`, read up to `SIZE_CAP` -------------------------------

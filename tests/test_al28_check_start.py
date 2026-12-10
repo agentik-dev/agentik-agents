@@ -297,17 +297,19 @@ class RunTest(Bin, al21b.Checks):
             seen.append(sorted(k))
             return {"exit": 127, "cut": None}
         with mock.patch.object(C, "start", start):
-            code, _f = code_of(self.fan, self.cjob({"commands": [[SH, "-c", "exit 0"]]}))
+            # None, over the harness's stub: the run's own default start is what this proves
+            code, _f = code_of(self.fan, self.cjob({"commands": [[SH, "-c", "exit 0"]]}),
+                               check_start=None)
         self.assertEqual(code, "check.start")
         self.assertEqual(seen, [["dirs", "env", "home", "memory_mb", "tree"]])
 
-    def test_a_pass_the_record_does_not_hold_starts_nothing(self):
-        seen = []
+    def test_a_pass_the_record_does_not_hold_starts_on_the_calls_verdict(self):
+        seen = []      # tw35 n293: the run starts on the pass its `check_probe` returned
         with mock.patch.object(F, "check_on_file", return_value=None):
             w, v, _res = self.one({"commands": [[self.shim]]},
                                   lambda tree, n, turn: script(tree, "made-up.txt", "x\n", 0o644),
                                   check_start=lambda argv, **k: seen.append(argv))
-        self.assertEqual(seen, [])
+        self.assertEqual(seen, [[self.shim]])
         self.assertEqual((w["commit"], v["proof"]), ("ok", "unverified"), v)
 
 

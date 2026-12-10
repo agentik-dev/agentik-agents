@@ -29,6 +29,7 @@ import test_tw14_screen as S  # noqa: E402  (its throwaway repo and worktree)
 import test_tw15_trial_union as U  # noqa: E402  (its throwaway repo and helpers' branches)
 import test_tw20_write_screen as V  # noqa: E402  (its configured filter)
 import test_tw11_trial_write as TW11  # noqa: E402  (al23's world, `trial.run` on its own)
+import test_tw16_resume_next as tw16  # noqa: E402  (al25's world, a job's records)
 
 W, T = S.W, U.T
 
@@ -187,27 +188,37 @@ class RoundsTest(unittest.TestCase):
 
 # -- n311: the resumed section's paths, the tip's own since it met `since` ------------------------
 
-class SinceTest(U.Fixture):
+class SinceTest(tw16.Base):
     def test_n311_a_tip_off_the_base_lists_its_own_paths_alone(self):
-        """`since`, a `from` branch's commit the tip does not hold (a restart at the base)."""
-        from apilane import resume as RES
-        self.base({"m.py": "x = 1\n"})
-        U.g(self.repo, "checkout", "-q", "-b", "feat")
-        with open(os.path.join(self.repo, "feat-only.txt"), "w") as fh:
-            fh.write("f\n")
-        U.g(self.repo, "add", "feat-only.txt")
-        U.g(self.repo, "commit", "-qm", "feat")
-        feat = U.g(self.repo, "rev-parse", "HEAD")
-        U.g(self.repo, "checkout", "-q", "-b", "c1-01", self.from_sha)
-        with open(os.path.join(self.repo, "c.txt"), "w") as fh:
-            fh.write("c\n")
-        U.g(self.repo, "add", "c.txt")
-        U.g(self.repo, "commit", "-qm", "c")
-        tip = U.g(self.repo, "rev-parse", "HEAD")
-        text = RES.section("c1", self.repo, feat, tip, [], 0, None)
+        """`since` as `first_since` gives it (n333): from the first job's records, feat's head,
+        where its helper s2 named its own `from`; a tip off the base, which does not hold it (a
+        restart at the base), lists its own paths alone."""
+        from apilane import job as J, resume as RES
+        put = tw16.al25.put
+        self.git("checkout", "-q", "-b", "feat")
+        put(self.repo, "feat-only.txt")
+        self.git("add", "feat-only.txt")
+        self.git("commit", "-q", "-m", "feat")
+        feat, base = self.sha("feat"), self.sha("main")
+        self.git("checkout", "-q", "main")
+        o = tw16.obj({"commands": [tw16.sh("test -f fixed.txt")], "rounds": 1}, shards=2,
+                     repo=self.repo)
+        o["shards"][1]["from"] = "feat"
+        job = J.from_obj(o)
+        self.started(job)
+        self.fan(job, writes=lambda t, n, k: put(t, "fixed.txt" if n == 1 else "b.txt"))
+        since = RES.first_since(self.roots, "c1", "s2", base)
+        self.assertEqual(since, feat)
+        self.git("checkout", "-q", "-b", "off", base)
+        put(self.repo, "c.txt")
+        self.git("add", "c.txt")
+        self.git("commit", "-q", "-m", "c")
+        tip = self.sha("off")
+        text = RES.section("c1", self.repo, since, tip, [], 0, None)
         self.assertIn("c.txt", text)
         self.assertNotIn("feat-only.txt", text)
-        on = RES.section("c1", self.repo, self.from_sha, tip, [], 0, None)  # a tip on `since`
+        self.assertEqual(RES.first_since(self.roots, "c1", "s1", base), base)  # no own `from`
+        on = RES.section("c1", self.repo, base, tip, [], 0, None)  # a tip on `since`
         self.assertIn("c.txt", on)
 
 

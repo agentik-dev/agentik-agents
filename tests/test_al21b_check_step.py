@@ -94,7 +94,10 @@ class Checks(al20.Writers):
                     ensure_probe=probe, started=lambda pid: "s",
                     emit=lambda e, **f: self.events.append((e, f)),
                     check_dirs=lambda d, home: [os.path.realpath(x) for x in d],
-                    check_probe=lambda roots, wrap: [])
+                    check_probe=lambda roots, wrap: [],
+                    # n293: a pass the probe returns now starts each command; the harness's
+                    # is a stub, so no test starts one but where it names its own
+                    check_start=lambda argv, **k: None)
         args.update(kw)
         return F.run(job, lane=lane or self.lane(), roots=self.roots, session="sess-1",
                      claude="/bin/false", **args)

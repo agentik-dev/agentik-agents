@@ -2,10 +2,10 @@
 """Row tw22-stop-run: the run and stop rows of the lane's fan-out (`fanout.py`).
 
 n288: a stop caught before the run's handlers holds no helper's branch. n289: a stop caught
-while the reservation raises keeps its signal's name on the raise. n290: a stop that lands
-after the last stop check and before the turn's thread starts skips the turn at 0. n291: a
-helper that never starts its turn still closes its check tool. n292: SIGINT as the reservation
-returns, and a raise after the reservation, settle at 0 with the caller's handlers back.
+while the reservation raises leaves the caller's handlers, no name on it (n303). n290: a stop
+that lands after the last stop check and before the turn's thread starts skips the turn at 0.
+n291: a helper that never starts its turn still closes its check tool. n292: SIGINT as the
+reservation returns, and a raise after the reservation, settle at 0 with the caller's handlers back.
 
 Run as `python3 tests/test_tw22_stop_run.py`. No test starts the real claude: every repo is a
 throwaway in a temp folder, every turn a stand-in, every run a record under a temp state root,
@@ -64,15 +64,16 @@ class HoldTest(tw17._Caught, al20.Writers):
 
 
 class ReserveRaisesTest(tw17._Caught, al3.Base):
-    """n289: the reservation refuses after a stop was caught; the raise names the signal."""
+    """n289: the reservation refuses after a stop was caught; tw35 n303: the raise carries no
+    signal's name, which nothing read."""
 
-    def test_the_raise_keeps_the_signals_name(self):
+    def test_the_raise_is_the_reservations_own(self):
         mine = signal.getsignal(signal.SIGTERM)
         with term_at_reserve(raises=F.FanoutError("day.cap")):
             with self.assertRaises(F.FanoutError) as cm:
                 al3.run_fanout(al3.make_job(), self.roots, al3.Harness(self.roots))
         self.assertEqual(cm.exception.code, "day.cap")
-        self.assertEqual(getattr(cm.exception, "signame", None), "SIGTERM")
+        self.assertFalse(hasattr(cm.exception, "signame"))
         self.assertEqual(cm.exception.fields, {})
         self.assertIs(signal.getsignal(signal.SIGTERM), mine)
         self.assertEqual(self.stray, [])
