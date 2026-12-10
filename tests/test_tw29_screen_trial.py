@@ -6,7 +6,8 @@ n306, `lost()` with neither `head` nor `from_sha` reads the attributes at the wo
 configured (a git before 2.40, whose fallback the tests stand in for); n307, the trial's
 swap check refuses two names of the merged tree that fold alike as `fold`, and passes a CRLF
 blob under `core.autocrlf=true`; n308, where `merge --abort` failed the last route read runs; n309, an explicit `rounds: 0` is read
-as no round made only where `why` is `state:timeout`, else the checkpoint's round is.
+as no round made only where `why` is `state:timeout`, else the checkpoint's round is; n311, the resumed section lists the paths the tip changed since
+it met `since` (a three-dot diff).
 
 Run as `python3 tests/test_tw29_screen_trial.py [Class]`. Every repo a throwaway in a temp
 folder, every key made up; no turn runs and no check but a stand-in. Stdlib, 3.9.
@@ -162,6 +163,32 @@ class RoundsTest(unittest.TestCase):
         self.assertEqual(self.rounds({"proof": "verified", "rounds": 1}), 1)
         self.assertEqual(self.rounds({}), 3)
         self.assertEqual(self.rounds({}, {"round": 1, "phase": "screen"}), 0)
+
+
+# -- n311: the resumed section's paths, the tip's own since it met `since` ------------------------
+
+class SinceTest(U.Fixture):
+    def test_n311_a_tip_off_the_base_lists_its_own_paths_alone(self):
+        """`since`, a `from` branch's commit the tip does not hold (a restart at the base)."""
+        from apilane import resume as RES
+        self.base({"m.py": "x = 1\n"})
+        U.g(self.repo, "checkout", "-q", "-b", "feat")
+        with open(os.path.join(self.repo, "feat-only.txt"), "w") as fh:
+            fh.write("f\n")
+        U.g(self.repo, "add", "feat-only.txt")
+        U.g(self.repo, "commit", "-qm", "feat")
+        feat = U.g(self.repo, "rev-parse", "HEAD")
+        U.g(self.repo, "checkout", "-q", "-b", "c1-01", self.from_sha)
+        with open(os.path.join(self.repo, "c.txt"), "w") as fh:
+            fh.write("c\n")
+        U.g(self.repo, "add", "c.txt")
+        U.g(self.repo, "commit", "-qm", "c")
+        tip = U.g(self.repo, "rev-parse", "HEAD")
+        text = RES.section("c1", self.repo, feat, tip, [], 0, None)
+        self.assertIn("c.txt", text)
+        self.assertNotIn("feat-only.txt", text)
+        on = RES.section("c1", self.repo, self.from_sha, tip, [], 0, None)  # a tip on `since`
+        self.assertIn("c.txt", on)
 
 
 if __name__ == "__main__":

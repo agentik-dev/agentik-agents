@@ -230,7 +230,10 @@ def section(old_id, repo, since, tip, cut, rounds, bad, turn=True):
     paths = []
     if tip:
         try:
-            paths = [_write.shown(p) for p in _write.branch_paths(repo, since, tip) or []]
+            # n311: three dots, the tip's own change since it met `since`
+            rc, out, _e = _write.git(repo, "merge-base", since, tip) if since else (1, b"", b"")
+            met = out.decode().strip() if rc == 0 else since
+            paths = [_write.shown(p) for p in _write.branch_paths(repo, met, tip) or []]
         except Exception:   # noqa: BLE001 -- git cannot say; the section names none
             paths = []
         made = ", after %d round%s already made" % (rounds, "" if rounds == 1 else "s") \
