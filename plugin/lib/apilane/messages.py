@@ -341,13 +341,15 @@ def _texts(fields):
               "pace_usd", "max_month_usd", "left_usd", "need_usd"):
         if k in fields:
             out[k + "_text"] = cents(fields[k])
-    need = fields.get("need_usd")    # n212: a need of 0 is not said
-    out["need_text"] = "" if isinstance(need, (int, float)) and need <= 0 else (
+    need = fields.get("need_usd")    # n212, n254: a need that reads as $0.00 is not said
+    out["need_text"] = "" if isinstance(need, (int, float)) and (
+        need <= 0 or cents(need) == "$0.00") else (
         ", under the %s the helpers to resume need" % cents(need))
     run, fid = fields.get("running"), fields.get("id")
     if isinstance(run, str) and isinstance(fid, str):   # n287 N3: a helper's job, else the job
-        out["stop_text"] = fid if run == fid or (run.startswith(fid + "-") and len(run) == len(
-            fid) + 3 and run[-2:].isdigit()) else run
+        rest = run[len(fid) + 1:]       # n310: the job's id, a dash, any count of digits
+        out["stop_text"] = fid if run == fid or (run.startswith(fid + "-") and rest.isascii()
+                                                 and rest.isdigit()) else run
     if "why" in fields:
         out["why_text"] = WALL_DIR.get(fields["why"], fields["why"])
     out["trial_text"] = (", then the trial merge's check of %s s" % fields["trial"]
@@ -508,7 +510,8 @@ def trial_lines(obj):
         at = " at %s" % t["head"][:7] if t.get("head") else ""
         out = ["trial: branch %s%s, merged %d of %d%s" % (t.get("branch"), at, len(merged), of,
                                                          not_tried),
-               "trial: ended on an error: %s" % control_text(str(t["error"]).split(":", 1)[-1])]
+               "trial: ended on an error: %s" % control_text(  # n260: one space
+                   str(t["error"]).split(":", 1)[-1].lstrip())]
     elif t.get("skipped") and not merged and not conflicts:
         why = "skipped (%s)" % control_text(str(t["skipped"]))
         detail = t.get("keys") or t.get("taken") or t.get("error")
@@ -517,6 +520,8 @@ def trial_lines(obj):
         out = ["trial: %s" % why]
     else:
         proof = proof_text(t).replace("edited, not verified", "not verified")
+        if t.get("skipped") == "config" and t.get("keys"):     # n280: the keys it refused
+            proof += ": " + keys_text(t["keys"])
         out = ["trial: branch %s at %s, merged %d of %d; %s" % (
             t.get("branch"), (t.get("head") or "")[:7], len(merged),
             of, proof) + not_tried]
@@ -532,6 +537,19 @@ def trial_lines(obj):
         out.append("trial left: git -C %s branch -D %s" % (shlex.quote(repo),
                                                            shlex.quote(str(t.get("branch")))))
     return out
+
+
+KEYS_MAX = 120     # n280: the bytes a trial's line gives the keys it refused
+
+
+def keys_text(keys):
+    """The keys joined, as many as fit KEYS_MAX bytes whole, then how many more."""
+    keys = [str(k) for k in keys] if isinstance(keys, list) else [str(keys)]
+    for n in range(len(keys), 0, -1):
+        text = ", ".join(keys[:n]) + (", and %d more" % (len(keys) - n) if n < len(keys) else "")
+        if len(text.encode("utf-8")) <= KEYS_MAX:
+            return text
+    return "%d key%s" % (len(keys), "" if len(keys) == 1 else "s")
 
 
 def write_text(w):
