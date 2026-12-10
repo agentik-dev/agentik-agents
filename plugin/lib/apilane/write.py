@@ -102,11 +102,14 @@ def git(path, *args, inp=None, index=None, cap=None):
             with subprocess.Popen(G(path, *args), stdin=subprocess.DEVNULL, env=env,
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as p:
                 timer = threading.Timer(TIMEOUT_SEC, p.kill)
+                timer.daemon = True     # tw33 review 1 note 1: an interrupt never waits on it
                 timer.start()
-                out = p.stdout.read(cap)
-                if len(out) == cap:
-                    p.kill()
-                timer.cancel()
+                try:
+                    out = p.stdout.read(cap)
+                    if len(out) == cap:
+                        p.kill()
+                finally:
+                    timer.cancel()
                 return p.wait(TIMEOUT_SEC), out, ""
         p = subprocess.run(G(path, *args), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                            env=env, timeout=TIMEOUT_SEC, **std)

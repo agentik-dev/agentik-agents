@@ -14,6 +14,7 @@ folder, every key made up; no turn and no check runs. Stdlib, 3.9.
 """
 import os
 import sys
+import threading
 import time
 import unittest
 from unittest import mock
@@ -236,6 +237,38 @@ class HeadBaseCapTest(S.Screen):
     def test_n298_a_capped_read_of_a_short_blob_is_whole(self):
         rc, out, _e = W.git(self.tree, "cat-file", "blob", "HEAD:m.py", cap=1024)
         self.assertEqual((rc, out), (0, b"x = 1\n"))
+
+
+class CapReadTest(S.Screen):
+    """tw33 review 1 notes 1 and 2: the capped read's timer and its arguments."""
+
+    def test_note1_an_interrupted_read_leaves_no_timer_alive(self):
+        real = W.subprocess.Popen
+
+        class Stopped:
+            def __init__(self, fh):
+                self.fh = fh
+
+            def read(self, n):
+                raise KeyboardInterrupt
+
+            def close(self):
+                self.fh.close()
+
+        def popen(*a, **kw):
+            p = real(*a, **kw)
+            p.stdout = Stopped(p.stdout)
+            return p
+        before = set(threading.enumerate())
+        with mock.patch.object(W, "TIMEOUT_SEC", 5), \
+                mock.patch.object(W.subprocess, "Popen", popen):
+            with self.assertRaises(KeyboardInterrupt):
+                W.git(self.tree, "cat-file", "blob", "HEAD:m.py", cap=1024)
+        left = [t for t in threading.enumerate() if t not in before]
+        self.assertTrue(all(t.daemon for t in left), left)
+        for t in left:
+            t.join(1)
+        self.assertEqual([t for t in left if t.is_alive()], [])
 
 
 # -- n323: a configuration key's hidden characters -------------------------------------------------
