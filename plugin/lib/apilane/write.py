@@ -18,6 +18,7 @@ import re
 import shlex
 import stat
 import subprocess
+import tempfile
 import unicodedata
 
 G_FLAGS = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "--literal-pathspecs")
@@ -82,12 +83,14 @@ def _env():
     return env
 
 
-def git(path, *args, inp=None):
-    """(rc, stdout bytes, stderr text) of `G path args`; `inp`, bytes, its standard input."""
+def git(path, *args, inp=None, index=None):
+    """(rc, stdout bytes, stderr text) of `G path args`; `inp`, bytes, its standard input;
+    `index`, an index file git reads in place of the worktree's (n272)."""
     std = {"stdin": subprocess.DEVNULL} if inp is None else {"input": inp}
+    env = dict(_env(), GIT_INDEX_FILE=index) if index else _env()
     try:
         p = subprocess.run(G(path, *args), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                           env=_env(), timeout=TIMEOUT_SEC, **std)
+                           env=env, timeout=TIMEOUT_SEC, **std)
     except (OSError, subprocess.TimeoutExpired) as e:
         return 127, b"", str(e)
     return p.returncode, p.stdout, p.stderr.decode("utf-8", "replace")
@@ -1041,8 +1044,8 @@ def _routing(tree, changed, base, which=("filter", "merge")):
         return []
     drivers = {(k.split(".")[0].lower(), ".".join(k.split(".")[1:-1])) for k in keys}
 
-    def attrs(*src):
-        rc, out, _e = git(tree, "check-attr", *src, "-z", "--stdin", *which,
+    def attrs(*src, index=None):
+        rc, out, _e = git(tree, "check-attr", *src, "-z", "--stdin", *which, index=index,
                           inp=b"".join(os.fsencode(a) + b"\0" for a in adds))
         f = out.split(b"\0")
         return {(os.fsdecode(f[n]), f[n + 1].decode()): f[n + 2].decode("utf-8", "replace")
@@ -1050,9 +1053,19 @@ def _routing(tree, changed, base, which=("filter", "merge")):
     now = attrs()
     if now is None:
         return adds
-    was = (attrs("--source", base) if base else None) or {}
+    was = (attrs("--source", base) or _base_attrs(tree, base, attrs) if base else None) or {}
     return sorted({p for (p, a), v in now.items() if v != was.get((p, a)) and (
         (a, v) in drivers or ("unreadable", "") in drivers and v not in ("unspecified", "unset"))})
+
+
+def _base_attrs(tree, base, attrs):
+    """n272: on a git before 2.40 (no `check-attr --source`), `attrs` read from a temporary
+    index of `base` (`check-attr --cached`); None where `base` cannot be read so."""
+    with tempfile.TemporaryDirectory(prefix="apilane-attrs-") as d:
+        index = os.path.join(d, "index")
+        if git(tree, "read-tree", base, index=index)[0] == 0:
+            return attrs("--cached", index=index)
+    return None
 
 
 def tracked_routes(tree, base):
