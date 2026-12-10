@@ -272,7 +272,7 @@ def plan(job, lane, roots):
     if res:     # al25 R6: a resumed job's base is the first job's `from_sha`
         from_sha = resolve(real, res["base"])
         if from_sha is None:
-            raise WriteError("write.from", repo=real, **{"from": res["base"]})
+            raise WriteError("resume.from", repo=real, sha=res["base"], id=res.get("from"))
     starts, own = [], bool(res) or any(getattr(s, "from_ref", None) for s in job.shards)
     for s in job.shards:            # al25 R5: a shard's own `from`, each resolved to a commit
         ref = getattr(s, "from_ref", None)

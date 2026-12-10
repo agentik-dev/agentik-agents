@@ -1,9 +1,11 @@
 #!/usr/bin/python3
 """Row tw10-wording's suite: the prompt line's phases counted (n192), `resume.budget` at a need of
-0 and the `resume.from` sentence (n212, n211), `verify.py`'s header and the tool's note (n241),
-and the skill's and the README's words on the probes and on `dirs` (n220, n241).
+0 and `resume.from` for a base the repository lacks (n212, n211), a line or paragraph separator
+escaped in a helper's `last` (n194), `verify.py`'s header, the tool's note and the resume's prompt
+after `check-no-start` (n241), and the skill's and the README's words on the probes and on `dirs`
+(n220, n241).
     python3 tests/test_tw10_wording.py [Class]
-No test starts a process; each reads a module's text or calls a pure function.
+No test starts claude; `BaseTest` plans a resumed job in al25's temporary repository.
 """
 import hashlib
 import os
@@ -13,9 +15,15 @@ import unittest
 HERE = os.path.dirname(os.path.realpath(__file__))
 REPO = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(REPO, "plugin", "lib"))
+sys.path.insert(0, HERE)
+import test_al25_checkpoint_resume as al25  # noqa: E402  (its repository and lane)
+from apilane import job as J  # noqa: E402
 from apilane import messages as M  # noqa: E402
 from apilane import report as R  # noqa: E402
+from apilane import resume as RES  # noqa: E402
+from apilane import run as RUN  # noqa: E402
 from apilane import verify as V  # noqa: E402
+from apilane import write as W  # noqa: E402
 
 SKILL = os.path.join(REPO, "plugin", "skills", "api-lane", "SKILL.md")
 DESCRIPTION = ('description: "Load before an API-lane job: `agentik agents fanout plan` checks it, '
@@ -75,6 +83,31 @@ class ResumeSentenceTest(unittest.TestCase):
                               "no longer holds." % ("0" * 40))
 
 
+class BaseTest(al25.Resume):
+    """n211: a resumed job whose base the repository lacks is refused as `resume.from`."""
+
+    def test_a_base_the_repository_lacks_is_resume_from(self):
+        res = {"from": "c0", "first": "c0", "base": "0" * 40, "kept": []}
+        with self.assertRaises(W.WriteError) as e:
+            W.plan(J.from_obj(al25.obj(None, repo=self.repo, id="c0-r2", resume=res)),
+                   self.lane(), self.roots)
+        self.assertEqual((e.exception.code, e.exception.fields.get("sha"),
+                          e.exception.fields.get("id")), ("resume.from", "0" * 40, "c0"))
+        self.assertIn("the old job's records name a commit",
+                      M.say(e.exception.code, **e.exception.fields))
+
+
+class LastTest(unittest.TestCase):
+    """n194: a line or paragraph separator is escaped as a control character is."""
+
+    def test_a_separator_is_escaped(self):
+        self.assertEqual(RUN.shown("a\u2028b\u2029c\x1bd\x9be"),
+                         "a\\u2028b\\u2029c\\x1bd\\x9be")
+
+    def test_other_text_reads_as_at_main(self):
+        self.assertEqual(RUN.shown("Edit a.py \u00e9\t"), "Edit a.py \u00e9\\x09")
+
+
 class VerifyTextTest(unittest.TestCase):
     """n241: the header names every `why` form; the tool's note holds where the tail is empty."""
 
@@ -89,6 +122,24 @@ class VerifyTextTest(unittest.TestCase):
                                  None, started=set())
         self.assertIn("where it printed any, its last lines say what was missing", text)
         self.assertNotIn("; its last lines say what was missing", text)
+
+
+class NoStartResumeTest(unittest.TestCase):
+    """n241: the resume's prompt after `check-no-start` says the next check ends the same way."""
+
+    def test_the_prompt_says_the_next_check_ends_the_same_way(self):
+        import tempfile
+        import types as _t
+        v = {"proof": "unverified", "why": "check-no-start:127", "rounds": 1,
+             "commands": [{"argv": ["tool"], "exit": 127, "tail": ""}]}
+        bad = RES.failed_check(_t.SimpleNamespace(state=tempfile.gettempdir()), [], "r1", v)
+        text = " ".join(RES.section("j1", "/nowhere", "0" * 40, None, [], 1, bad).split())
+        self.assertIn("The next check ends the same way unless the job's dirs or the command "
+                      "change.", text)
+        v["why"] = "rounds"
+        bad = RES.failed_check(_t.SimpleNamespace(state=tempfile.gettempdir()), [], "r1", v)
+        self.assertNotIn("The next check ends", RES.section("j1", "/nowhere", "0" * 40, None, [],
+                                                            1, bad))
 
 
 class DocsTest(unittest.TestCase):

@@ -402,10 +402,10 @@ def _take(fd, path):
 
 
 def shown(text):
-    """`text` with each control character as `\\xNN`, cut to LAST_MAX bytes on a character's
-    bound (al24 R5)."""
-    out = "".join("\\x%02x" % ord(c) if unicodedata.category(c) == "Cc" else c
-                  for c in str(text))
+    """`text` with each control character as `\\xNN`, and a line or paragraph separator as
+    `\\uNNNN` (n194), cut to LAST_MAX bytes on a character's bound (al24 R5)."""
+    out = "".join(("\\x%02x" if ord(c) < 0x100 else "\\u%04x") % ord(c)
+                  if unicodedata.category(c) in ("Cc", "Zl", "Zp") else c for c in str(text))
     return out.encode("utf-8")[:LAST_MAX].decode("utf-8", "ignore")
 
 
