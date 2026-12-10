@@ -160,6 +160,15 @@ def _end_group(child):
         pass
 
 
+def _signal_group(child, sig):
+    """`sig` to the shard's process group; False where the group is gone."""
+    try:
+        os.killpg(child.pid, sig)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
+
+
 def _seconds(n):
     return "%g" % n
 
@@ -517,6 +526,12 @@ def _read_turn(child, prompt, secret, timeout_sec, fd, *, tree=None, tick=None,
     start, cut = 0, False     # the size where the line began; whether it is dropped
     deadline = time.monotonic() + timeout_sec
     last_tick = heard = time.monotonic()
+    kill_at = None
+
+    def end():
+        # review 1 F1: TERM now, the KILL owed at the grace, read at each wake, so stdout is
+        # still drained while the group ends
+        return time.monotonic() + GRACE_SEC if _signal_group(child, signal.SIGTERM) else None
     try:
         while True:
             # review 1 B2: each wait ends at the next tick, so `tick` is never late
@@ -547,8 +562,7 @@ def _read_turn(child, prompt, secret, timeout_sec, fd, *, tree=None, tick=None,
                 if needle and needle in carry + data:
                     box["leak"] = True      # N1: the line is not written, the turn ends
                     if not ended:
-                        _end_group(child)
-                        ended, heard = True, time.monotonic()
+                        kill_at, ended, heard = end(), True, time.monotonic()
                     continue
                 carry = data[-len(needle):] if needle else b""
                 box["lines"] += 1 if whole else 0
@@ -590,21 +604,30 @@ def _read_turn(child, prompt, secret, timeout_sec, fd, *, tree=None, tick=None,
                     deadline += extra
                 last_tick = time.monotonic()
             if ended:
+                # F1: the KILL once the child is gone or at the grace, as `_end_group` sends it
+                if kill_at is not None and (child.poll() is not None
+                                            or time.monotonic() >= kill_at):
+                    _signal_group(child, signal.SIGKILL)
+                    kill_at, heard = None, time.monotonic()
                 # n191: the group is gone; stdout a WAKE_SEC quiet after it is another's
-                if item is False and child.poll() is not None \
+                if item is False and kill_at is None and child.poll() is not None \
                         and time.monotonic() - heard >= WAKE_SEC:
                     break
                 continue
             if stop is not None and stop.is_set():
-                _end_group(child)
-                ended, heard = True, time.monotonic()
+                kill_at, ended, heard = end(), True, time.monotonic()
             elif due and time.monotonic() > deadline:   # n204: just after a tick, a call's in
                 box["timed_out"] = True
-                _end_group(child)
-                ended, heard = True, time.monotonic()
+                kill_at, ended, heard = end(), True, time.monotonic()
     finally:
         done.set()
         os.close(fd)
+        if kill_at is not None:     # F1: stdout's end came first, or a fault: the grace's rest
+            try:
+                child.wait(max(0.0, kill_at - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                pass
+            _signal_group(child, signal.SIGKILL)
         try:
             child.wait(None if ended else timeout_sec)
         except subprocess.TimeoutExpired:

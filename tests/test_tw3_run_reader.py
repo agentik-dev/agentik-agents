@@ -54,6 +54,19 @@ elif mode == "hold":    # arg: seconds a process in its own session holds stdout
 elif mode == "long":    # arg: the long line's text
     out(arg[0])
     out(RESULT)
+elif mode == "term":    # arg: lines and bytes a line written on TERM, before the result line
+    import signal
+
+    def bye(*_):
+        line = (json.dumps({"type": "user", "x": "y" * int(arg[1])}) + "\n").encode()
+        for _ in range(int(arg[0])):
+            os.write(1, line)
+        out(RESULT)
+        os._exit(0)
+    signal.signal(signal.SIGTERM, bye)
+    while True:
+        out(json.dumps({"type": "system", "subtype": "busy"}))
+        time.sleep(0.05)
 elif mode == "call":    # arg: the answer's file; a line each 10 ms until it is there
     while not os.path.exists(arg[0]):
         out(json.dumps({"type": "system", "subtype": "wait"}))
@@ -85,7 +98,7 @@ class Reader(unittest.TestCase):
             pass
         shutil.rmtree(self.dir, True)
 
-    def turn(self, mode, *args, timeout=20, tick=None):
+    def turn(self, mode, *args, timeout=20, tick=None, stop=None):
         self.child = subprocess.Popen(
             [sys.executable, "-I", self.script, mode] + [str(a) for a in args],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -93,8 +106,28 @@ class Reader(unittest.TestCase):
         fd = os.open(os.path.join(self.dir, "events.jsonl"),
                      os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         t0 = time.monotonic()
-        box = RUN._read_turn(self.child, b"go", None, timeout, fd, tick=tick)
+        box = RUN._read_turn(self.child, b"go", None, timeout, fd, tick=tick, stop=stop)
         return box, time.monotonic() - t0
+
+
+class EndTest(Reader):
+    # review 1 F1: while the group is being ended the lane keeps reading stdout, so a child
+    # that writes 400 KB on TERM is not blocked, exits by itself, and its result line is read
+    def test_a_stopped_child_that_writes_on_term_is_read_to_its_end(self):
+        stop = threading.Event()
+        threading.Timer(0.5, stop.set).start()
+        box, took = self.turn("term", 20, 20000, timeout=60, stop=stop)
+        self.assertLess(took, 3.0)
+        self.assertEqual(self.child.returncode, 0)
+        self.assertIsNotNone(box["envelope"])
+        self.assertFalse(box["timed_out"])
+
+    def test_a_timed_out_child_that_writes_on_term_is_read_to_its_end(self):
+        box, took = self.turn("term", 20, 20000, timeout=0.5)
+        self.assertLess(took, 3.0)
+        self.assertEqual(self.child.returncode, 0)
+        self.assertTrue(box["timed_out"])
+        self.assertGreaterEqual(box["lines"], 21)
 
 
 class QueueTest(Reader):
