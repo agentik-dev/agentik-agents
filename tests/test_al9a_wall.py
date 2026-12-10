@@ -136,8 +136,7 @@ class WriteLandsTest(WriteCase):
         cmd = wall.wrap([self.fake, "/usr/bin/true"], read=[self.job], write=[self.run_dir],
                         net="all", home=self.home.root)
         self.assertIn(WRITE_RULE, profile(cmd).splitlines())
-        target = self.gone(os.path.join(os.path.realpath(tempfile.gettempdir()),
-                                        "al9a-read-type-%d" % os.getpid()))
+        target = self.gone(os.path.join(al2.own_temp(), "al9a-read-type-%d" % os.getpid()))
         run = self.sh("printf x > '%s'" % target, write=[self.run_dir])
         self.assertNotEqual(run.returncode, 0)
         self.assertFalse(os.path.lexists(target))
@@ -150,11 +149,10 @@ class WriteRefusedTest(WriteCase):
         self.refused_write(os.path.join(self.job, "b.txt"))
 
     def test_the_accounts_temp_folder(self):
-        self.refused_write(os.path.join(os.path.realpath(tempfile.gettempdir()),
-                                        "al9a-temp-%d.txt" % os.getpid()))
+        self.refused_write(os.path.join(al2.own_temp(), "al9a-temp-%d.txt" % os.getpid()))
 
     def test_a_folder_made_under_private_var_folders(self):
-        temp = os.path.realpath(tempfile.gettempdir())
+        temp = al2.own_temp()
         if not temp.startswith("/private/var/folders/"):
             self.skipTest("the account's temp folder is not under /private/var/folders here")
         try:
