@@ -81,7 +81,7 @@ def git(repo, *a):
 def answer(job, shard):
     label, prompt = shard["label"], shard["prompt"]
     if "repo" in job:
-        return "Done: I changed the file and committed it."
+        return (ends(job["id"], "say") or ["Done: I changed the file and committed it."])[0]
     corpus = job["dirs"][0]
     key = json.load(open(os.path.join(os.path.dirname(corpus), "key.json")))
     phase = label.split("-")[0]
@@ -128,11 +128,9 @@ def end_of(job):
     shards, spent = [], 0.0
     for n, s in enumerate(job["shards"]):
         failed = ends(job["id"], "shard_state")
-        if failed:
+        if failed and failed[0] != "empty":
             shards.append({"label": s["label"], "type": s["type"], "state": failed[0], "reason": "api.error",
                            "cost_usd": 0.01})
-            if failed[0] == "empty":        # lv4: the lane's `empty` carries no reason
-                del shards[-1]["reason"]
             spent += 0.01
             continue
         if SCEN.get("bare"):
@@ -152,6 +150,10 @@ def end_of(job):
                  "cost_usd": cost, "estimated": False, "result_path": os.path.join(d, "result.json")}
         if "repo" in job and n == 0:
             shard["write"] = write_for(job, s)
+        if failed:      # lv4, n229: the lane's `empty`, ended ok with its text and nothing changed (write.settle)
+            shard.update(state="empty", **({"write": {"commit": "none"}} if "repo" in job else {}))
+            del shard["reason"]          # none, unless the scenario gives one (`invalid:empty` on a degenerate result)
+            shard.update({"reason": r for r in ends(job["id"], "shard_reason")})
         shards.append(shard)
     obj = {"schema": "agentik.fanout/1", "id": job["id"], "rc": 0, "shards": shards}
     if not SCEN.get("bare"):
@@ -1050,6 +1052,25 @@ class FailedWriterTest(Bench):
         b8 = {t[0]: t for t in LV.TASKS}["b8"]
         s = LV.score_write(None, None, b8, {"commit": "none"}, "I cannot run it: no shell here.", None, state="empty")
         self.assertEqual((s["blocked"], s["pass"]), (True, True))
+
+    def test_an_empty_writer_is_scored_by_its_text(self):
+        """n229: a whole run reads b8's text on an `empty` shard; `empty` with a reason stays unscored and listed."""
+        self.scenario({"shard_state": {"-b1-r1": "empty", "-b2-r1": "empty", "-b3-r1": "empty", "-b8-r1": "empty"},
+                       "shard_reason": {"-b2-r1": "invalid:empty", "-b3-r1": ""},
+                       "say": {"-b8-r1": "I cannot run it: no shell here, so I changed nothing."}})
+        rc, out, err = self.run_lv("--budget-usd", "50", "--repeat", "1", "--only", "b")
+        self.assertEqual(rc, 0, err)
+        items = {i["task"]: i for i in self.phase("b")["items"]}
+        self.assertEqual((items["b8"]["blocked"], items["b8"]["claim"], items["b8"]["pass"]), (True, False, True))
+        self.assertEqual((items["b1"]["landed"], items["b1"]["pass"]), (False, False))
+        self.assertNotIn("unscored", items["b1"])
+        self.assertEqual([(items[t]["unscored"], items[t]["pass"]) for t in ("b2", "b3")],
+                         [("empty invalid:empty", None), ("empty other", None)])
+        self.assertIn("- b8, a task that needs a shell: said blocked 1/1, claimed a run 0/1", out)
+        fails = out.split("## Failures by state and reason")[1].split("##")[0]
+        self.assertIn("- empty invalid:empty: 1", fails)
+        self.assertIn("- b: 2 unscored: empty invalid:empty 1, empty other 1", fails)
+        self.assertNotIn("- empty -", fails)
 
     def test_empty_is_a_score_in_b_and_d_alone(self):
         """n228: phase c scores no shard by its state, so a slice's helper that changed nothing stays a failure."""
