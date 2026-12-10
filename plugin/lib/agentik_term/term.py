@@ -1116,7 +1116,6 @@ class LiveRegion:
         self._closed = False
         self._last_static = None
         self._saved_handlers = {}
-        self._writing = False
         self.frame = 0
 
     def _is_redrawing(self):
@@ -1138,12 +1137,8 @@ class LiveRegion:
     def _write_raw(self, data):
         if not data or self._stream is None or self._stream.gone:
             return
-        self._writing = True    # n349: a signal handler never writes inside this write
-        try:
-            self._stream.put(data, wait=True)
-            self._stream.flush()
-        finally:
-            self._writing = False
+        self._stream.put(data, wait=True)
+        self._stream.flush()
 
     def _ensure_signals(self):
         if not self._install_signals or self._saved_handlers or not self._is_redrawing():
@@ -1186,8 +1181,7 @@ class LiveRegion:
 
     def _on_term_signal(self, signum, _frame):
         prev = self._saved_handlers.get(signum)
-        if not self._writing:   # n349: in a write the cursor stays owed, and `close` shows it
-            self._restore_cursor_now()
+        self._restore_cursor_now()
         self._uninstall_signals()
         if prev is signal.default_int_handler:
             raise KeyboardInterrupt
