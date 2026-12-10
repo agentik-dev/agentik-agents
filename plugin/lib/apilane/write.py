@@ -828,7 +828,11 @@ def unions(tree, changed, base=None):
     worktree's files and its index less the changed attributes files (n350), reads
     `merge=union` on a changed path that `base` does not, so a macro from any source counts.
     Where one is a FIFO, a socket or a device, `check-attr` would open it and stall: none is
-    read, and the settle refuses it by its kind first (n383)."""
+    read, and the settle's screen refuses it by its kind first (n383). Not screened, each a
+    stall to the timeout as at main: one that a configured filter or merge driver makes
+    `tracked_routes`' `check-attr` open first (`refused:gated`), one beside a tracked file the
+    listing's `git status` must hash or tracked itself (`refused:git`), and, under `split`, one
+    in a folder `git status` lists as ignored whole that holds a changed path."""
     bad, odd, under, stall = [], [], [], False
     for rel in changed:
         parts = _parts(rel)
@@ -860,9 +864,9 @@ def _less_index(tree, changed, d):
     that is an attributes file, so `check-attr` reads one deleted as gone and one a sparse
     checkout leaves out as the base's; an empty one where git cannot make it, a failed
     `rev-parse` among it (n384), and None, the worktree's own, where none of `changed` is an
-    attributes file. The limit: before git 2.45 `check-attr` reads no attributes file inside a
-    sparse directory entry (a folder a cone-mode sparse index leaves out), so a path there reads
-    as the empty index reads it (n339)."""
+    attributes file. The limit: before git 2.43 `check-attr` reads no attributes file from the
+    index outside a cone-mode checkout's cone, sparse index or not, so a path there reads as the
+    empty index reads it (n339)."""
     rels = [r for r in changed if _parts(r) and _key(_parts(r)[-1]) == ".gitattributes"]
     if not rels:
         return None

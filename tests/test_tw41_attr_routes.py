@@ -124,7 +124,8 @@ class NoFileTest(S.Screen):
     of its own: git never follows the worktree's link, and each is refused as `refused:kind`, so
     the screen never commits one and its text is never read from a tree. A FIFO among other
     changed attributes files opens none either (n383, `test_tw45_write_attrs.py`), but a tracked
-    one stalls the listing's `git status` first: `refused:git` at the timeout."""
+    one, or an untracked one beside a tracked file the listing's `git status` must hash, stalls
+    that `git status` first: `refused:git` at the timeout."""
     base_files = {"m.py": "x = 1\n", ".gitattributes": "[attr]u merge=union\n*.txt merge=union\n",
                   "sub/.gitattributes": "*.txt -merge\n", "sub/x.txt": "x\n"}
 

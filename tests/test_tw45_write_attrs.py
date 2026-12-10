@@ -2,8 +2,9 @@
 """Fill row tw45-write-attrs: the commit screen's attributes reads after tw41.
 
 n383, a changed attributes file that is a FIFO, a socket or a device is refused by its kind
-before any `check-attr` opens it, so the settle never stalls to the timeout on one git would
-open, and `unions()` reads none; a tracked one still stalls the listing's `git status` first.
+before `unions()` and `_routing` read, and `unions()` reads none; as at main, a tracked one, or
+an untracked one beside a tracked file the listing's `git status` must hash, still stalls that
+`git status` first, and with a configured filter or merge driver `tracked_routes` first.
 n382, the order: `unions()` and `_routing` come before `kinds`, so a link in place of an
 attributes file is read as gone there and refused by its kind after. n384, `_less_index` takes
 the empty index by a failed `rev-parse`'s own code, never by the copy's error. n385, a cone-mode
@@ -168,13 +169,14 @@ class SparseIndexTest(S.Screen):
 
 
 class SparseIndexEntryTest(SparseIndexTest):
-    """A file inside the left-out folder unsets it again: git 2.45 reads it from the sparse
-    directory entry; an older git reads none there, so the read refuses (the docstring's limit)."""
+    """A file inside the left-out folder unsets it again: git 2.43 reads it from the sparse
+    directory entry; an older git reads none outside the cone, so the read refuses (the
+    docstring's limit)."""
     base_files = dict(SparseIndexTest.base_files, **{"out/.gitattributes": "*.txt -merge\n"})
 
     def test_emptying_the_top_file_reads_a_path_outside_the_cone(self):
         self.put(".gitattributes", "")
-        want = [] if git_version() >= (2, 45) else [".gitattributes"]
+        want = [] if git_version() >= (2, 43) else [".gitattributes"]
         self.assertEqual(W.unions(self.tree, [".gitattributes"], self.base), want)
 
 
