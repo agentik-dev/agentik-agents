@@ -49,6 +49,9 @@ CHUNK = 1024 * 1024           # the screen reads a file this much at a time
 UNION_RE = re.compile(rb"(?:^|\s)merge=union(?:\s|$)")
 BLANK_RE = re.compile(rb"[ \t\r\n]+")      # n271: git's blanks in an attributes line, no other
 STATE_RE = re.compile(rb"[-!]?[A-Za-z0-9_.][-A-Za-z0-9_.]*(?:=.*)?\Z", re.S)   # a name git takes
+# n323: the bidirectional controls and invisible spaces `shown` escapes, as `run.HIDDEN`
+HIDDEN = frozenset([0x061C, 0x200B, 0x200E, 0x200F, 0xFEFF, *range(0x202A, 0x202F),
+                    *range(0x2066, 0x206A)])
 LIST_CAP = 64 * 1024     # a list's bytes read, at most, as the session plugin reads one
 
 
@@ -846,9 +849,10 @@ def _control(rel):
 
 
 def shown(rel):
-    """A path as a line or a record names it: each control character as `\\xNN`, so no path
-    can start a line of its own."""
-    return "".join("\\x%02x" % ord(c) if ord(c) < 0x20 or ord(c) == 0x7f else c for c in rel)
+    """A path or a key as a line or a record names it: each control character as `\\xNN`, so
+    none can start a line of its own, and each of HIDDEN as `\\uNNNN` (n323)."""
+    return "".join("\\x%02x" % ord(c) if ord(c) < 0x20 or ord(c) == 0x7f else
+                   "\\u%04x" % ord(c) if ord(c) in HIDDEN else c for c in rel)
 
 
 def _shown_rec(rec):
@@ -1069,7 +1073,7 @@ def _routing(tree, changed, base, which=("filter", "merge")):
         return adds
     was = (attrs("--source", base) or _base_attrs(tree, base, attrs) if base else None) or {}
     return sorted({p for (p, a), v in now.items() if v != was.get((p, a)) and (
-        (a, v) in drivers or ("unreadable", "") in drivers and v not in ("unspecified", "unset"))})
+        (a, shown(v)) in drivers or ("unreadable", "") in drivers and v not in ("unspecified", "unset"))})
 
 
 def _base_attrs(tree, base, attrs):
