@@ -318,6 +318,24 @@ class WiredTest(Direct):
         at = order.index("(the commit)")
         self.assertEqual(order[at - 1:], ["commit", "(the commit)", "commit", "done"], order)
 
+    def test_n183_the_screens_status_takes_no_optional_lock(self):
+        self.assertEqual(W.STATUS[0], "--no-optional-locks")
+        seen, real = [], W.git
+
+        def git(path, *args):
+            if "status" in args:
+                seen.append(args)
+            return real(path, *args)
+        al9b.put(os.path.join(self.repo, "new.txt"), "x\n")
+        os.utime(os.path.join(self.repo, "n.txt"), (1, 1))     # stat-dirty: a refresh would write
+        index = os.path.join(self.repo, ".git", "index")
+        before = os.stat(index).st_mtime_ns
+        with mock.patch.object(W, "git", git):
+            changed, _i, _d = W.listing(self.repo)
+        self.assertIn("new.txt", changed)
+        self.assertEqual(os.stat(index).st_mtime_ns, before)    # the index was not rewritten
+        self.assertEqual([a[:2] for a in seen], [("--no-optional-locks", "status")])
+
 
 if __name__ == "__main__":
     unittest.main()

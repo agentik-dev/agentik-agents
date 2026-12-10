@@ -19,8 +19,9 @@ import stat
 import subprocess
 
 G_FLAGS = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "--literal-pathspecs")
-STATUS = ("status", "--porcelain", "-z", "--no-renames", "--untracked-files=all",
-          "--ignored=matching", "--ignore-submodules=all")
+# n183: `--no-optional-locks`, so the screen's status takes no index.lock and rewrites no index
+STATUS = ("--no-optional-locks", "status", "--porcelain", "-z", "--no-renames",
+          "--untracked-files=all", "--ignored=matching", "--ignore-submodules=all")
 # The environment's git variables that would point a git at another repo, index or tree.
 GIT_ENV_DROPPED = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
                    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE",
