@@ -1015,9 +1015,14 @@ def start(argv, *, dirs, env=(), memory_mb, home=None, path=None, wrap=None, wal
 
 
 def _remove(top):
-    """n295: `top` removed, each folder under it first made readable and writable again, since a
-    check may have run `chmod 000` on one; a failure to remove is written to stderr, never
-    raised."""
+    """n295: `top` removed; where that fails, each folder left under it is made readable and
+    writable again, since a check may have run `chmod 000` on one, and removed once more; a
+    failure then is written to stderr, never raised."""
+    try:
+        shutil.rmtree(top)
+        return
+    except OSError:
+        pass
     folders = [top]
     while folders:
         here = folders.pop()
