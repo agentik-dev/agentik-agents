@@ -111,6 +111,18 @@ class FoldTest(U.Fixture):
         self.assertEqual(T.screen(self.repo, self.repo, self.home, None, ["m.py"], []),
                          (None, []))
 
+    def test_n307_names_apfs_opens_as_one_are_refused_as_fold(self):     # review 1 B1
+        for a, b in (("s.txt", "\u017f.txt"), ("caf\u00e9.txt", "cafe\u0301.txt")):
+            with self.subTest(a=a):
+                self.setUp()
+                self.base({a: "a\n", "m.py": "x = 1\n"})
+                if not W._folds(self.repo):
+                    self.skipTest("the volume does not fold case")
+                self.add_blob(b, b"b\n")
+                want = ("fold", sorted([a, b]))
+                self.assertEqual(self.screen([a]), want)
+                self.assertEqual(self.screen([b]), want)
+
     def test_n307_a_crlf_blob_under_autocrlf_true_is_not_refused(self):
         self.base({"m.py": "x = 1\n"})
         self.add_blob("w.txt", b"a\r\nb\r\n")

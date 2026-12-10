@@ -286,11 +286,13 @@ def _folded(tree, commit, changed):
     `changed`, which a volume that folds case holds as one file."""
     from apilane import write as _write
     rc, out, _e = _write.git(tree, "ls-tree", "-r", "-z", "--name-only", commit)
+    def fold(name):     # review 1 B1: as APFS opens a name, each part (write._key)
+        return "/".join(_write._key(x) for x in name.split("/"))
     names = {}
     for n in out.split(b"\0") if rc == 0 else ():
         if n:
-            names.setdefault(_write._fold(os.fsdecode(n)), []).append(os.fsdecode(n))
-    hit = {_write._fold(p) for p in changed}
+            names.setdefault(fold(os.fsdecode(n)), []).append(os.fsdecode(n))
+    hit = {fold(p) for p in changed}
     return sorted(n for f, ns in names.items() if len(ns) > 1 and f in hit for n in ns)
 
 
