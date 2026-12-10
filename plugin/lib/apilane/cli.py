@@ -1057,7 +1057,7 @@ def run_verbs(picked, roots, parts, stdout, err):
             rows = runs.status(roots, word, every_run=every, session=session, alive=parts.alive)
             if word is not None:    # al24 R5, R8: each helper of the job named
                 for r in rows:
-                    r["helpers"] = runs.helpers_of(roots, r["id"])
+                    r["helpers"] = runs.helpers_of(roots, r["id"], alive=parts.alive)
                     # phase 2: an ended job's `overlap` and `trial` (al23), where it holds them
                     end = (runs.read(roots, r["id"]) or {}).get("end") or {}
                     r.update((k, end[k]) for k in ("overlap", "trial") if k in end)
@@ -1099,7 +1099,7 @@ def run_verbs(picked, roots, parts, stdout, err):
 def helper_line(h):
     """`fanout status <id>`'s line of one helper (al24 R5)."""
     bits = ["%s (%s): %s" % (h.get("label"), h.get("type"), h.get("phase") or h.get("state"))]
-    if h.get("rounds"):
+    if h.get("rounds") and h.get("round") is not None:  # tw16 F2: an ended helper has none
         bits.append("round %s of %s" % (h.get("round"), h.get("rounds")))
     if h.get("check"):
         bits.append("check %s, %ss" % (h.get("check"), h.get("check_sec")))
@@ -1240,7 +1240,8 @@ def show(verb, res, as_json, timeout, stdout, err, roots=None):
         rc = end.get("rc") if end.get("rc") in (0, 1) else 1
     else:
         if as_json and verb == "wait" and roots is not None:     # al26 R8: each helper
-            row = dict(row, helpers=runs.helpers_of(roots, fid))
+            row = dict(row, helpers=runs.helpers_of(       # tw16 B5: the lane as `wait` judged it
+                roots, fid, alive=lambda _p, _a: kind == "running"))
         stdout.write((json.dumps(row) if as_json else fid) + "\n")
         groups = res.get("groups", 0)
         if kind == "lost":

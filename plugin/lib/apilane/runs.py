@@ -729,9 +729,10 @@ def wait(roots, word, *, session, timeout=WAIT_SEC, alive=None, clock=time.monot
         sleep(max(0.0, min(0.2, deadline - clock())))
 
 
-def end_groups(roots, fid, alive, *, killpg=os.killpg, sleep=time.sleep, clock=time.monotonic):
-    """End the process group of each run of this fan-out that reads running and lives with its
-    start time: SIGTERM, then SIGKILL after 2 s. Returns how many there were."""
+def running_runs(roots, fid, alive, own=False):
+    """The `run.json` of each run of this fan-out that reads running and lives with its start
+    time: the runs `end_groups` ends, and `fanout resume` waits for (adv-cli B4), that one read
+    as `_read_own` reads (`own`)."""
     base = os.path.join(roots.state, "runs")
     try:
         names = sorted(os.listdir(base))
@@ -741,11 +742,18 @@ def end_groups(roots, fid, alive, *, killpg=os.killpg, sleep=time.sleep, clock=t
     for name in names:
         if not name.startswith(fid + "-") or not _job.ID_RE.match(name):
             continue
-        rec = _read(os.path.join(base, name, "run.json")) or {}
+        rec = (_read_own if own else _read)(os.path.join(base, name, "run.json")) or {}
         if rec.get("fanout") != fid or rec.get("state") != "running":
             continue
         if isinstance(rec.get("pid"), int) and alive(rec.get("pid"), rec.get("pid_started")):
             found.append(rec)
+    return found
+
+
+def end_groups(roots, fid, alive, *, killpg=os.killpg, sleep=time.sleep, clock=time.monotonic):
+    """End the process group of each run of this fan-out that reads running and lives with its
+    start time: SIGTERM, then SIGKILL after 2 s. Returns how many there were."""
+    found = running_runs(roots, fid, alive)
     for rec in found:
         try:
             killpg(rec["pid"], signal.SIGTERM)
@@ -1026,26 +1034,31 @@ def helper(roots, shard, repo=None):
                  if isinstance(c, dict) and c.get("log")]})
     nxt = []
     repo = w.get("repo") or repo
-    if w.get("branch") and repo and w.get("commit") == "ok":
-        nxt.append("git -C %s merge --no-ff %s" % (shlex.quote(repo), shlex.quote(w["branch"])))
-    if w.get("worktree") and repo:
-        nxt.append("git -C %s worktree remove %s" % (shlex.quote(repo),
-                                                     shlex.quote(w["worktree"])))
-    if w.get("branch") and repo:
-        nxt.append("git -C %s branch -D %s" % (shlex.quote(repo), shlex.quote(w["branch"])))
-    # al25 R11: a writing helper that is not kept by `fanout resume`'s rule is resumed with it
+    # al25 R11: a writing helper that is not kept by `fanout resume`'s rule is resumed with it,
+    # and is given that line alone: no merge of failing work, no removal of the branch the
+    # resume starts from (adv-cli B1)
     fid = rec.get("fanout") or s.get("fanout") or (
         re.sub(r"-[0-9]{2}\Z", "", run_id) if isinstance(run_id, str) else None)
-    if w.get("branch") and repo and fid and not _kept(out, v):
+    keep = _kept(out, v)
+    if w.get("branch") and repo and fid and not keep:
         nxt.append("agentik agents fanout resume %s" % shlex.quote(fid))
+    else:
+        if w.get("branch") and repo and w.get("commit") == "ok" and keep:
+            nxt.append("git -C %s merge --no-ff %s" % (shlex.quote(repo),
+                                                       shlex.quote(w["branch"])))
+        if w.get("worktree") and repo:
+            nxt.append("git -C %s worktree remove %s" % (shlex.quote(repo),
+                                                         shlex.quote(w["worktree"])))
+        if w.get("branch") and repo:
+            nxt.append("git -C %s branch -D %s" % (shlex.quote(repo), shlex.quote(w["branch"])))
     out["next"] = nxt
     return out
 
 
 def _kept(out, v):
     """`fanout resume`'s rule (al25 R4): verified where the helper had a check, else `ok` with
-    commit `ok`."""
-    if v is not None:
+    commit `ok`; a `verify` that reads `no-check` is no check (adv-cli B3, B6)."""
+    if v is not None and v.get("why") != "no-check":
         return v.get("proof") == "verified" and out.get("state") == "ok"
     return out.get("state") == "ok" and out.get("commit") == "ok"
 
@@ -1059,6 +1072,15 @@ def helpers(roots, end):
             s = dict(s)
             s.setdefault("run", "%s-%02d" % (end.get("id"), n))
             out.append(helper(roots, s))
+    return held(out)
+
+
+def held(out):
+    """`out`, where a helper's `next` names `fanout resume`, with each `branch -D` line left out
+    of the others': the resume keeps their branches by name (review 1 N2)."""
+    if any(x.startswith("agentik agents fanout resume ") for h in out for x in h.get("next") or []):
+        for h in out:
+            h["next"] = [x for x in h.get("next") or [] if " branch -D " not in x]
     return out
 
 
@@ -1070,15 +1092,43 @@ def _phase(live, run_id):
     return {}
 
 
-def helpers_of(roots, fid):
-    """Each helper of a job: `helper`'s objects once it ended, else the live record's views."""
+def helpers_of(roots, fid, alive=None):
+    """Each helper of a job: `helper`'s objects once it ended, else the live record's views. In
+    a job neither running nor starting (lost), a helper with a `shard.end` reads as `helper`
+    gives it, one with none reads the job's state and `next` names `fanout resume ID` for a
+    writer (adv-cli B5). With no `alive` given, the lane is gone only where no process holds
+    its pid, so a caller that judged the job by a stand-in reads it as before."""
     run = read(roots, fid)
     if run is None:
         return []
     if run["end"]:
         return helpers(roots, run["end"])
-    return [running_helper(roots, fid, v) for v in _live(roots, run).get("shards") or []
-            if isinstance(v, dict)]
+    views = [v for v in _live(roots, run).get("shards") or [] if isinstance(v, dict)]
+    if alive is None:
+        from apilane import proc
+
+        def alive(pid, _at):
+            return proc.started(pid) is not None
+    st = state(run, alive)
+    if st in ("running", "starting"):
+        return [running_helper(roots, fid, v) for v in views]
+    from apilane import resume as _resume
+    got = {}
+    for e in _resume.events(run["folder"]):
+        if e.get("event") == "shard.end" and isinstance(e.get("record"), dict):
+            got.setdefault(e.get("run"), e["record"])
+    out = []
+    for v in views:
+        rid = v.get("run")
+        if isinstance(rid, str) and rid in got:
+            out.append(helper(roots, dict(got[rid], run=rid)))
+            continue
+        h = running_helper(roots, fid, v)
+        h["state"] = st
+        h["next"] = ["agentik agents fanout resume %s" % shlex.quote(fid)] if (
+            h.get("worktree") or h.get("branch")) else []
+        out.append(h)
+    return held(out)
 
 
 ENDED_KEYS = ("state", "verify", "commit", "branch", "head", "from_sha", "paths", "rounds",
