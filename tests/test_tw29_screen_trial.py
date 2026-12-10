@@ -94,7 +94,10 @@ class FoldTest(U.Fixture):
         p = U.subprocess.run(["git", "-C", self.repo, "hash-object", "-w", "--stdin"],
                              input=data, check=True, capture_output=True)
         blob = p.stdout.decode().strip()
-        U.g(self.repo, "update-index", "--add", "--cacheinfo", "100644,%s,%s" % (blob, rel))
+        # git on a Mac precomposes an NFD name it is handed (core.precomposeunicode), which would
+        # fold `café.txt` into the tree's `café.txt` before the screen saw two names
+        U.g(self.repo, "-c", "core.precomposeunicode=false", "update-index", "--add",
+            "--cacheinfo", "100644,%s,%s" % (blob, rel))
         U.g(self.repo, "commit", "-qm", "add " + rel)
 
     def screen(self, changed):
