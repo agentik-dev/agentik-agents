@@ -50,12 +50,13 @@ the call is to the platform's own wall, each command's profile carries a tag (ro
 file `<run>/check-tag/<token>` it alone may read, beside an `other` it may not, both written by
 the lane before the command starts, and its signals and process reads stay in its own sandbox.
 After the group's end `sweep` finds by `sandbox_check` every process of that sandbox, whatever
-its group, session or parent, stops each, scans again until no scan has found anything new for
-`SWEEP_QUIET_SEC` (at most `SWEEP_SCANS` scans), so a chain that forks and exits faster than a
-scan is met by a later one (n301), checks each match once more (one that fails gets SIGCONT) and
+its group, session or parent, stops each, scans again until `SWEEP_QUIET_SCANS` scans in a row
+have found nothing new (at most `SWEEP_SCANS` scans), checks each match once more (one that fails gets SIGCONT) and
 kills the rest. The record's `swept` is the count it ended, the count already ended where the
 recheck fails; `null` where no sweep ran (Linux, a stand-in wall) or it could not run, a planted
-tag folder included. A check is never refused for it.
+tag folder included. A check is never refused for it. Unclaimed: a chain that forks and exits
+faster than a scan can outlive the sweep; the later scans meet it often, not always (n301: 7 of
+10 runs at a load near 120, the base 1 of 4).
 
 The output: stdout and stderr merged and read to their end, whatever the size. The first
 megabyte is kept for the log `<run>/log/round-<k>-<n>.log`, the last 16 KB or 200 lines, the
@@ -92,7 +93,7 @@ LOG = "log"
 TAG = "check-tag"
 OTHER = "other"
 SWEEP_SCANS = 10
-SWEEP_QUIET_SEC = 0.1   # n301: the sweep's scans go on until none has found anything this long
+SWEEP_QUIET_SCANS = 3   # n301: the sweep ends after this many scans in a row found nothing new
 _LIBSYSTEM = "/usr/lib/libSystem.B.dylib"
 _SANDBOX_FILTER_PATH = 1
 LOG_CAP = 1 << 20
@@ -653,7 +654,7 @@ def sweep(tag, *, says=None, pids=None, kill=os.kill):
     """End every process whose sandbox reads `tag` and not the `other` beside it; the count
     ended, or None where the sweep cannot run (no call, a failed self-test of the lane's own pid,
     a scan of fewer than one pid, a fault), after a SIGCONT to what it stopped. It scans until no
-    scan has found anything new for `SWEEP_QUIET_SEC`, at most `SWEEP_SCANS` scans (n301); a
+    `SWEEP_QUIET_SCANS` scans in a row have found nothing new, at most `SWEEP_SCANS` (n301); a
     fault in the recheck sends SIGCONT to what is left and returns the count already ended."""
     other = os.path.join(os.path.dirname(tag), OTHER)
     held, ended = [], None
@@ -669,7 +670,7 @@ def sweep(tag, *, says=None, pids=None, kill=os.kill):
         def ours(pid):
             return says(pid, tag) == 0 and says(pid, other) == 1
 
-        quiet = time.monotonic() + SWEEP_QUIET_SEC
+        quiet = 0
         for _scan in range(SWEEP_SCANS):
             listed = listing()
             if len(listed) < 1:
@@ -681,9 +682,8 @@ def sweep(tag, *, says=None, pids=None, kill=os.kill):
                     held.append(p)
                 except OSError:
                     pass
-            if new:
-                quiet = time.monotonic() + SWEEP_QUIET_SEC
-            elif time.monotonic() >= quiet:
+            quiet = 0 if new else quiet + 1
+            if quiet >= SWEEP_QUIET_SCANS:
                 break
         ended = 0
         while held:

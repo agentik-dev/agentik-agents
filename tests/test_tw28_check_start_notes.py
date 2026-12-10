@@ -81,7 +81,7 @@ class RemoveTest(al28.Bin, unittest.TestCase):
 
 
 class SweepTest(unittest.TestCase):
-    """n301: the sweep scans until no scan has found anything new for `SWEEP_QUIET_SEC`, at most
+    """n301: the sweep scans until `SWEEP_QUIET_SCANS` scans in a row found nothing new, at most
     `SWEEP_SCANS` scans; a raise in the recheck returns the count already ended."""
 
     def setUp(self):
@@ -112,8 +112,8 @@ class SweepTest(unittest.TestCase):
         self.assertEqual(self.sent, [(6001, signal.SIGSTOP), (6002, signal.SIGSTOP),
                                      (6001, signal.SIGKILL), (6002, signal.SIGKILL)])
 
-    def test_past_the_quiet_time_the_sweep_stops_at_a_scan_with_nothing_new(self):
-        with mock.patch.object(C, "SWEEP_QUIET_SEC", 0):
+    def test_at_one_quiet_scan_the_sweep_stops_at_a_scan_with_nothing_new(self):
+        with mock.patch.object(C, "SWEEP_QUIET_SCANS", 1):
             n = C.sweep(self.tag, says=self.says([6001, 6002]), pids=self.chain(),
                         kill=self.kill)
         self.assertEqual(n, 1)
@@ -125,7 +125,7 @@ class SweepTest(unittest.TestCase):
         def pids():
             scans.append(1)
             return [7001]
-        with mock.patch.object(C, "SWEEP_QUIET_SEC", 3600):
+        with mock.patch.object(C, "SWEEP_QUIET_SCANS", 3600):
             self.assertEqual(C.sweep(self.tag, says=self.says([7001]), pids=pids,
                                      kill=self.kill), 1)
         self.assertEqual(len(scans), C.SWEEP_SCANS)
