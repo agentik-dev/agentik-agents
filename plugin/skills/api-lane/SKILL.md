@@ -32,8 +32,8 @@ agentik agents fanout example TYPE --json
 ## The order
 
 1. Check it. One object: each helper's worktree, branch and base, each check's resolved
-   command, the bound and its end time, the probes, and `refusals`, every refusal the run
-   would make, in order. Exit 0 with none, else the first one's code. It spends nothing.
+   command, the bound and its end time, the probes as of the CLI version on record, and
+   `refusals`, every refusal the run would make, in order. Exit 0 with none, else the first one's code. It spends nothing.
 
    ```
    agentik agents fanout plan JOB --json
@@ -88,7 +88,8 @@ A `why` of `check-no-start:<exit>` says a check command exited 126 or 127 before
 ever started: the sandbox reads only the job's `dirs` and the command's own folder, so a
 shim under the home whose tool is elsewhere cannot run. No mend turn is spent on it.
 Name an absolute path to a self-contained binary, or add the tool's folders to the job's
-`dirs`. A check's own script that exits 126 or 127 on its first run reads the same.
+`dirs`. A `dirs` entry may be a folder under the home; the home itself is refused. A
+check's own script that exits 126 or 127 on its first run reads the same.
 
 ## Before a branch is used
 
