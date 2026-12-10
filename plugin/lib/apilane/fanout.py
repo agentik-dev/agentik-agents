@@ -157,10 +157,12 @@ def capped(job, lane):
     return job._replace(check=dict(c, **over)) if over else job
 
 
-def plan(job, *, lane, roots, models=None, check_dirs=None, now=None, refusals=None):
-    """The dry run: refuse in R6's order, or return what would run. It starts
-    nothing, opens no key, runs no probe, writes no file and makes no folder. With a list for
-    `refusals` (al26 R1) every refusal is appended in that order and the plan is returned."""
+def plan(job, *, lane, roots, models=None, check_dirs=None, now=None, refusals=None, start=None):
+    """The dry run: refuse in R6's order, or return what would run. It opens no key, runs no
+    probe, writes no file and makes no folder; it starts the check's commands once each, where
+    the probe record holds a proved check pass, and nothing else (al28; `start` as `check_plan`
+    takes it). With a list for `refusals` (al26 R1) every refusal is appended in that order and
+    the plan is returned."""
     if lane.enabled is not True:
         raise FanoutError("lane.off", config=roots.config)
     job, raised = floored(job)
@@ -177,7 +179,7 @@ def plan(job, *, lane, roots, models=None, check_dirs=None, now=None, refusals=N
     dirs = _collect(refusals, lambda: list(check_dirs(list(job.dirs), home=roots.home)),
                     list(job.dirs))
     # al21b R2, R3, R9: before the money checks
-    ck = check_plan(job, lane, roots, refusals=refusals)
+    ck = check_plan(job, lane, roots, refusals=refusals, start=start)
     from apilane.config import SOFT
     asked = asked_usd(job, raised)
     warn = []       # al17 B2: past a ceiling warns, past SOFT times it refuses
@@ -233,10 +235,14 @@ def plan(job, *, lane, roots, models=None, check_dirs=None, now=None, refusals=N
     return out
 
 
-def check_plan(job, lane, roots, refusals=None):
+def check_plan(job, lane, roots, refusals=None, start=None):
     """A job's check as the plan holds it, or None where no shard has one (al21b R2, R3, R9):
     the caps judged against the user file's (`check.cap`), each shard's commands resolved as the
-    runner resolves them (`check.command`), and the job's bound (`job.long.check`)."""
+    runner resolves them (`check.command`), and the job's bound (`job.long.check`). Al28: where
+    the probe record holds a proved check pass, each command is then started once
+    (`check_starts`, `check.start`); where the pass failed or is owed nothing is started, so
+    `check.unproved` stays first. `start` is a callable of `check.start`'s shape, None for it,
+    False to hold the start back (the run starts after its own `check_probe`)."""
     from apilane import check as _check, job as _job
     if not _job.has_check(job):
         return None
@@ -270,8 +276,35 @@ def check_plan(job, lane, roots, refusals=None):
                 got.append(argv)
         shards.append(got if cmds else None)
     n, sec = _collect(refusals, lambda: _runs.check_bound(capped(job, lane), lane), (None, None))
-    return {"wall_sec": wall, "memory_mb": memory, "rounds": rounds, "jobs": cjobs,
-            "env": sorted((c.get("env") or {}).keys()), "bound_sec": sec, "shards": shards}
+    out = {"wall_sec": wall, "memory_mb": memory, "rounds": rounds, "jobs": cjobs,
+           "env": sorted((c.get("env") or {}).keys()), "bound_sec": sec, "shards": shards}
+    if start is not False and check_on_file(roots) == []:
+        check_starts(job, roots, out, refusals=refusals, start=start)
+    return out
+
+
+def check_starts(job, roots, ck, *, refusals=None, start=None):
+    """Al28: each distinct resolved command of `ck`, the plan's `check`, started once in the
+    runner's sandbox (`check.start`: the platform's own wall, never a stand-in a run was given,
+    an empty temporary folder, cut at `check.START_SEC`, its output discarded); an exit of 126 or
+    127 with no cut is `check.start`, the command could not start there. Any other exit, a cut
+    and a refusal of the runner pass."""
+    from apilane import check as _check
+    if start is None:
+        start = _check.start
+    c = getattr(job, "check", None) or {}
+    seen = []
+    for got in ck.get("shards") or ():
+        for argv in got or ():
+            if argv in seen:
+                continue
+            seen.append(argv)
+            rec = start(list(argv), dirs=list(getattr(job, "dirs", ()) or ()),
+                        env=c.get("env") or {}, memory_mb=ck.get("memory_mb") or 4096,
+                        home=roots.home)
+            if isinstance(rec, dict) and not rec.get("cut") and rec.get("exit") in (126, 127):
+                _refuse(refusals, FanoutError("check.start", command=_check._shown(argv)[:200],
+                                              exit=rec["exit"]))
 
 
 def _command(job, roots, a, entries, words, py):
@@ -1096,7 +1129,8 @@ def _write_end(slot, settle_one):
 
 def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=None,
         ensure_probe=None, started=None, emit=None, now=None, check_dirs=None,
-        models=None, settle_write=None, mark=True, check_probe=None, bound_sec=None):
+        models=None, settle_write=None, mark=True, check_probe=None, bound_sec=None,
+        check_start=None):
     """Plan, probe, key, reserve, then the shards; settle at the end. `mark` False leaves the
     month's notices unmarked, for a caller that marks them once it has shown them (review 1 F4)."""
     told = emit or _quiet
@@ -1109,7 +1143,8 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
         if event in ("plan", "reserved", "done"):
             _progress.add(events, event, **fields)
         told(event, **fields)
-    p = plan(job, lane=lane, roots=roots, models=models, check_dirs=check_dirs, now=now)
+    p = plan(job, lane=lane, roots=roots, models=models, check_dirs=check_dirs, now=now,
+             start=False)
     if events is not None:
         # al25 R3: the job as it was read, before its floors and the reservation, kept for a
         # resume; where it cannot be written the job runs, and `resume` reads `run.path`
@@ -1128,6 +1163,10 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
         failed = (check_probe or globals()["check_probe"])(roots, wrap)
         if failed:
             raise FanoutError("check.unproved", failed=", ".join(failed))
+        # al28: where the probe record holds the proved pass, as the plan reads it, each command
+        # is started once under the platform's own wall, before the key and the reservation
+        if check_on_file(roots) == []:
+            check_starts(job, roots, p["check"], start=check_start)
     ws = writes_of(p)
     if ensure_probe is None:
         from apilane import probe

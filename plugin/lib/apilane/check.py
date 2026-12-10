@@ -62,10 +62,12 @@ import os
 import pwd
 import re
 import select
+import shutil
 import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -772,3 +774,33 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
         if rec["cut"] or rec["exit"] != 0:
             break
     return out
+
+
+# -- the start, at the plan (al28) ----------------------------------------------------------------
+
+# A command's one start before anything is reserved: cut at this many seconds, a grace of one.
+START_SEC = 2
+
+
+def start(argv, *, dirs, env=(), memory_mb, home=None, path=None, wrap=None, wall_sec=START_SEC,
+          python=None):
+    """al28: `argv` run once by `run`, in its sandbox with its variables, in an empty temporary
+    folder as its worktree and another as its run's folder, cut at `wall_sec`; the one record, or
+    None where the runner refused (the start proves nothing; the run's own check meets it). The
+    temporary folder, its log among it, is gone on return: the output is never shown."""
+    try:
+        top = os.path.realpath(tempfile.mkdtemp(prefix="apilane-start-"))
+    except OSError:
+        return None
+    try:
+        worktree, run_dir = os.path.join(top, "tree"), os.path.join(top, "run")
+        os.mkdir(worktree, 0o700)
+        os.mkdir(run_dir, 0o700)
+        recs = run([list(argv)], worktree=worktree, run_dir=run_dir, dirs=dirs, env=env,
+                   wall_sec=wall_sec, memory_mb=memory_mb, round_no=1, wrap=wrap, home=home,
+                   path=path, grace_sec=1, python=python)
+        return recs[0] if recs else None
+    except (CheckError, OSError):
+        return None
+    finally:
+        shutil.rmtree(top, True)
