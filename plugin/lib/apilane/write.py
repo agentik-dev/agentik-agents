@@ -12,11 +12,13 @@ returns a record or raises a `WriteError` with a `code` and `fields` (seams sect
 """
 import contextlib
 import fnmatch
+import hashlib
 import os
 import re
 import shlex
 import stat
 import subprocess
+import unicodedata
 
 G_FLAGS = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "--literal-pathspecs")
 # n183: `--no-optional-locks`, so the screen's status takes no index.lock and rewrites no index
@@ -40,6 +42,9 @@ LOCK_WORDS = (b"index.lock", b".lock': File exists", b"Unable to create", b"cann
 # `update-ref <ref> <new> <old>` refused since the ref is gone or moved, said with the lock's words
 MOVED_WORDS = (b"but expected", b"unable to resolve reference", b"reference is missing")
 GONE = "is gone or moved"   # al21b review 2 B2: the refusal's words, read by `gone_line`
+SIZE_CAP = 50 * 1024 * 1024   # adv-commit B5: a changed file over it is refused, never read
+CHUNK = 1024 * 1024           # the screen reads a file this much at a time
+UNION_RE = re.compile(rb"(?:^|\s)merge=union(?:\s|$)")
 LIST_CAP = 64 * 1024     # a list's bytes read, at most, as the session plugin reads one
 
 
@@ -75,11 +80,12 @@ def _env():
     return env
 
 
-def git(path, *args):
-    """(rc, stdout bytes, stderr text) of `G path args`."""
+def git(path, *args, inp=None):
+    """(rc, stdout bytes, stderr text) of `G path args`; `inp`, bytes, its standard input."""
+    std = {"stdin": subprocess.DEVNULL} if inp is None else {"input": inp}
     try:
-        p = subprocess.run(G(path, *args), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, env=_env(), timeout=TIMEOUT_SEC)
+        p = subprocess.run(G(path, *args), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           env=_env(), timeout=TIMEOUT_SEC, **std)
     except (OSError, subprocess.TimeoutExpired) as e:
         return 127, b"", str(e)
     return p.returncode, p.stdout, p.stderr.decode("utf-8", "replace")
@@ -394,18 +400,83 @@ def _walk(tree, rel):
     return found
 
 
+def _key(part):
+    """A name as a folding volume reads it (adv-commit B1): NFD, `casefold`, NFC, so `ſ`
+    (U+017F) reads as `s` and the Kelvin sign as `k`, as APFS opens them."""
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFD", part).casefold())
+
+
 def _gitpart(rel):
-    return any(x.lower() == ".git" for x in _parts(rel))
+    return any(_key(x) == ".git" for x in _parts(rel))
+
+
+def _gitdir(p):
+    """adv-commit B2: a folder, by `lstat`, that git takes for a git folder: a `HEAD` beside
+    `objects`, `refs` or `commondir`, each name by `_key`."""
+    try:
+        if not stat.S_ISDIR(os.lstat(p).st_mode):
+            return False
+        names = {_key(n) for n in os.listdir(p)}
+    except OSError:
+        return False
+    return "head" in names and bool(names & {"objects", "refs", "commondir"})
+
+
+def _gitdirs(tree, rel, seen):
+    """Each folder on the way to `rel`, `rel` too, that is a git folder; never past a link."""
+    bad, parts = [], _parts(rel)
+    for i in range(1, len(parts) + 1):
+        sub = "/".join(parts[:i])
+        if sub not in seen:
+            q = os.path.join(tree, sub)
+            seen[sub] = None if os.path.islink(q) else _gitdir(q)
+        if seen[sub] is None:
+            break
+        if seen[sub]:
+            bad.append(sub)
+    return bad
+
+
+_HEX = frozenset(b"0123456789abcdefABCDEF")
+
+
+def _headlike(tree, rel):
+    """tw14 review 1 F1: a changed `commondir`, or a changed `HEAD` (each by `_key`) whose
+    bytes git takes for a head (`ref:`, spaces, `refs/`; or a 40- or 64-hex object id; a link
+    to `refs/`), whatever sits beside it, so no merge of two branches assembles a git folder."""
+    name = _key(_parts(rel)[-1]) if _parts(rel) else ""
+    if name == "commondir":
+        return True
+    if name != "head":
+        return False
+    p = os.path.join(tree, rel)
+    try:
+        if os.path.islink(p):
+            return os.readlink(p).startswith("refs/")
+        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return False                    # a deletion, or a kind `kinds` refuses
+    with os.fdopen(fd, "rb") as fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            return False
+        data = fh.read(256)
+    if data.startswith(b"ref:"):
+        return data[4:].lstrip(b" \t\n\v\f\r").startswith(b"refs/")
+    return any(len(data) >= n and set(data[:n]) <= _HEX for n in (40, 64))
 
 
 def nested(tree, changed, ignored, strict=False):
     """R10 b: each listed path with a `.git` part in any case, each listed folder, and each
     `.git` found under a listed folder by `lstat`, never through a link. `strict`, a shard with
-    a check, also walks no folder under a part that is a link (al21b review 1 B4)."""
-    bad = []
+    a check, also walks no folder under a part that is a link (al21b review 1 B4). A folder
+    on the way that is a git folder's layout is refused too (adv-commit B2), and a changed
+    file git would read as a git folder's `HEAD` or `commondir` (review 1 F1)."""
+    bad, seen = [], {}
+    bad += [r.rstrip("/") for r in changed if not r.endswith("/") and _headlike(tree, r)]
     for rel in changed + ignored:
         name = rel.rstrip("/")
         p = os.path.join(tree, name)
+        bad += _gitdirs(tree, name, seen)
         if _gitpart(rel) or rel.endswith("/"):
             bad.append(name)
         if (not strict or _real_parts(tree, name)) and os.path.isdir(p) \
@@ -610,7 +681,7 @@ def gated(tree, repo, home, changed, mine=None):
     bad = []
     for rel in changed:
         parts = _parts(rel)
-        low = [p.lower() for p in parts]
+        low = [_key(p) for p in parts]      # adv-commit B1: as the volume folds a name
         p = os.path.join(repo, rel)
         if (low and low[-1] in GATED_NAMES) or "hooks" in low[:-1] \
                 or any(gate_match(l, rel, fold) for l in mine) \
@@ -639,7 +710,7 @@ def odd(tree, skip=None):
         for name in dirs + files:
             p = os.path.join(root, name)
             rel = os.path.relpath(p, tree)
-            if name.lower() == ".git":
+            if _key(name) == ".git":
                 gits.append(rel)
             try:
                 mode = os.lstat(p).st_mode
@@ -650,11 +721,33 @@ def odd(tree, skip=None):
     return strange, gits
 
 
-def kinds(tree, changed, key, strict=False):
-    """R11 d: (kind, leak): each changed path not a regular file nor a deletion; each regular
-    file holding the key's value or an age key's prefix, opened without following a link.
-    `strict`, a shard with a check, also refuses a path under a part that is a link or another
-    kind (al21b review 1 B4)."""
+def _scan(fh, size, needles):
+    """(found, blob id): one file read in CHUNKs, each joined to the last one's tail (the
+    longest needle less one byte); the id `hash-object` gives the bytes read, None where they
+    are not `size` long."""
+    over = max(len(n) for n in needles) - 1
+    h, n, tail, found = hashlib.sha1(b"blob %d\0" % size), 0, b"", False
+    while True:
+        chunk = fh.read(CHUNK)
+        if not chunk:
+            break
+        n += len(chunk)
+        h.update(chunk)
+        buf = tail + chunk
+        found = found or any(x in buf for x in needles)
+        tail = buf[-over:]
+        if n > size:
+            break
+    return found, h.hexdigest() if n == size else None
+
+
+def kinds(tree, changed, key, strict=False, blobs=None, big=None):
+    """R11 d: (kind, leak): each changed path not a regular file nor a deletion, or over
+    SIZE_CAP by its `fstat` (adv-commit B5); each regular file holding the key's value or an age
+    key's prefix, opened without following a link and read in CHUNKs. `strict`, a shard with a
+    check, also refuses a path under a part that is a link or another kind (al21b review 1 B4).
+    `blobs`, a dict, gains each read file's blob id, which `commit_paths` checks (B4). `big`, a
+    list, takes each file over SIZE_CAP in place of `kind` (tw14 review 1 N3)."""
     kind, leak = [], []
     needles = [KEY_PREFIX] + ([key.encode()] if key else [])
     for rel in changed:
@@ -675,13 +768,38 @@ def kinds(tree, changed, key, strict=False):
             kind.append(rel)
             continue
         with os.fdopen(fd, "rb") as fh:
-            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
-                kind.append(rel)
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size > SIZE_CAP:
+                (big if big is not None and stat.S_ISREG(st.st_mode) else kind).append(rel)
                 continue
-            data = fh.read()
-        if any(n in data for n in needles):
+            found, blob = _scan(fh, st.st_size, needles)
+        if found:
             leak.append(rel)
+        if blobs is not None:
+            blobs[rel] = blob
     return kind, leak
+
+
+def unions(tree, changed):
+    """adv-commit B3: each changed attributes file (`.gitattributes` by `_key`) with a line that
+    sets `merge=union`, read without following a link; one over SIZE_CAP is left to `kinds`."""
+    bad = []
+    for rel in changed:
+        parts = _parts(rel)
+        if not parts or _key(parts[-1]) != ".gitattributes":
+            continue
+        try:
+            fd = os.open(os.path.join(tree, rel), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            continue
+        with os.fdopen(fd, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size > SIZE_CAP:
+                continue
+            lines = fh.read().splitlines()
+        if any(UNION_RE.search(l) for l in lines if not l.strip().startswith(b"#")):
+            bad.append(rel)
+    return bad
 
 
 def _control(rel):
@@ -703,10 +821,10 @@ def _shown_rec(rec):
 
 def check_paths(changed, ignored):
     """The changed paths that run outside a wall at a check (E16)."""
-    out = []
+    out, makes = [], {_key(m) for m in MAKE_NAMES}
     for rel in changed:
-        parts = _parts(rel)
-        if (parts and parts[-1] in MAKE_NAMES) or (parts and parts[0] in CHECK_TOPS) \
+        parts = [_key(p) for p in _parts(rel)]     # adv-commit B1: as the volume folds a name
+        if (parts and parts[-1] in makes) or (parts and parts[0] in CHECK_TOPS) \
                 or (parts and parts[-1].startswith(".git")):
             out.append(rel)
     return out
@@ -762,13 +880,59 @@ def _expected(tree, branch, expect):
     return ref, expect, None
 
 
-def commit_paths(tree, paths, message, branch=None, expect=None):
+def _swapped(tree, new, paths, blobs):
+    """adv-commit B4: the first of `paths` whose entry in the tree `new` is not what the screen
+    read: a regular file's blob of the id in `blobs`, or of the id `hash-object --path` gives
+    the bytes read where a filter or an end-of-line rule the base sets converts them; a path
+    the screen read as deleted holds no entry. None where every one is."""
+    rc, out, _e = git(tree, "ls-tree", "-r", "-z", new)
+    if rc != 0:
+        return paths[0] if paths else None
+    entries = {}
+    for e in out.split(b"\0"):
+        if b"\t" in e:
+            head_, rel = e.split(b"\t", 1)
+            entries[os.fsdecode(rel)] = head_.decode().split(" ")
+    for rel in paths:
+        e, want = entries.get(rel), blobs.get(rel)
+        if want is None or e is None:
+            if e is not None or rel in blobs or os.path.lexists(os.path.join(tree, rel)):
+                return rel
+            continue
+        if e[0] not in ("100644", "100755") or e[1] != "blob":
+            return rel
+        if e[2] != want and e[2] != _converted(tree, rel, want):
+            return rel
+    return None
+
+
+def _converted(tree, rel, want):
+    """The id git gives the bytes the screen read (blob id `want`), as `add` converts them at
+    `rel`; None where the file no longer holds those bytes."""
+    try:
+        fd = os.open(os.path.join(tree, rel), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size > SIZE_CAP:
+                return None
+            data = fh.read(SIZE_CAP + 1)
+    except OSError:
+        return None
+    if hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest() != want:
+        return None
+    rc, out, _e = git(tree, "hash-object", "--stdin", "--path", rel, inp=data)
+    return out.decode().strip() if rc == 0 else None
+
+
+def commit_paths(tree, paths, message, branch=None, expect=None, blobs=None):
     """`G add -- <paths>`, then the commit made onto the head the lane last saw and nowhere else
     (al21b review 2 B2): the index's tree written, a commit of it made with `expect` its one
     parent, and the branch's ref moved from `expect` to it by one compare-and-swap
     (`update-ref <ref> <new> <expect>`), so a branch gone or moved under a helper is refused and
     never made again as a root commit. (ok, git's first stderr line or the line that says the
-    branch is gone or moved). The message is the two paragraphs `git commit -m -m` would write."""
+    branch is gone or moved). The message is the two paragraphs `git commit -m -m` would write.
+    `blobs`, the screen's ids (`kinds`), refuses a tree whose changed paths hold other than
+    those files (adv-commit B4)."""
     ref, expect, line = _expected(tree, branch, expect)
     if line:
         return False, line
@@ -778,6 +942,9 @@ def commit_paths(tree, paths, message, branch=None, expect=None):
     rc, out, err = _locked_git(tree, "write-tree")
     if rc != 0:
         return False, _first(err) or "git write-tree exit %d" % rc
+    bad = _swapped(tree, out.decode().strip(), paths, blobs) if blobs is not None else None
+    if bad is not None:
+        return False, "%s changed after the screen" % shown(bad)
     rc, new, err = git(tree, "commit-tree", out.decode().strip(), "-p", expect,
                        "-m", message[0].rstrip(), "-m", message[1].rstrip())
     if rc != 0:
@@ -829,11 +996,12 @@ def ignored_gits(tree, ignored):
     return bad
 
 
-def _routing(tree, changed, base):
+def _routing(tree, changed, base, which=("filter", "merge")):
     """n176: the paths about to be added that an attributes file in the worktree (a helper's,
     ignored or not) routes to a filter or a merge driver the configuration at `tree` names (as
     the trial reads it, N4), where the attributes at `base` do not route them so. A git before
-    2.40 (no `check-attr --source`) reads every such route as new."""
+    2.40 (no `check-attr --source`) reads every such route as new. `which`, the attributes read;
+    the paths go to `check-attr` on its standard input, so no list is too long for a command."""
     adds = sorted(r for r in changed if os.path.lexists(os.path.join(tree, r)))
     from apilane import trial as _trial
     keys = _trial._config_routes(tree) if adds else []
@@ -842,7 +1010,8 @@ def _routing(tree, changed, base):
     drivers = {(k.split(".")[0].lower(), ".".join(k.split(".")[1:-1])) for k in keys}
 
     def attrs(*src):
-        rc, out, _e = git(tree, "check-attr", *src, "-z", "filter", "merge", "--", *adds)
+        rc, out, _e = git(tree, "check-attr", *src, "-z", "--stdin", *which,
+                          inp=b"".join(os.fsencode(a) + b"\0" for a in adds))
         f = out.split(b"\0")
         return {(os.fsdecode(f[n]), f[n + 1].decode()): f[n + 2].decode("utf-8", "replace")
                 for n in range(0, len(f) - 2, 3)} if rc == 0 else None
@@ -852,6 +1021,15 @@ def _routing(tree, changed, base):
     was = (attrs("--source", base) if base else None) or {}
     return sorted({p for (p, a), v in now.items() if v != was.get((p, a)) and (
         (a, v) in drivers or ("unreadable", "") in drivers and v not in ("unspecified", "unset"))})
+
+
+def tracked_routes(tree, base):
+    """n176's rest: the tracked paths (`ls-files`, which refreshes nothing and runs no filter)
+    that an attributes file in the worktree newly routes to a configured filter's command, read
+    before the listing, whose `git status` would run that command on a stat-dirty one."""
+    rc, out, _e = git(tree, "ls-files", "-z")
+    tracked = [os.fsdecode(p) for p in out.split(b"\0") if p] if rc == 0 else []
+    return _routing(tree, tracked, base, which=("filter",)) if tracked else []
 
 
 def settle(w, *, state, label, run, key=None, home=None, commit_step=None, kind="implement",
@@ -884,6 +1062,10 @@ def _settle(w, *, state, label, run, key, home, commit_step, shard_type="impleme
     tree = w["worktree"]
     if state in ("wall", "leak"):
         return rec
+    bad = tracked_routes(tree, expect or w.get("from_sha"))
+    if bad:         # n176's rest: refused before the listing's status runs the filter
+        rec.update(commit="refused:gated", refused=bad)
+        return rec
     try:
         changed, ignored, _deleted = listing(tree)
     except WriteError as e:
@@ -915,14 +1097,18 @@ def _settle(w, *, state, label, run, key, home, commit_step, shard_type="impleme
             return rec
     else:           # review 2 note 1: a job with no check reads the list as the pin did
         mine = _gate_lines(os.path.join(tree, ".claude", "edit-gates"), follow=False)
-    bad = gated(tree, w["repo"], home, changed, mine=mine) or _routing(tree, changed, expect or w.get("from_sha"))
+    bad = gated(tree, w["repo"], home, changed, mine=mine) or unions(tree, changed) or _routing(tree, changed, expect or w.get("from_sha"))
     if bad:
         rec.update(commit="refused:gated", refused=bad)
         return rec
-    kind, leak = kinds(tree, changed, key, strict=split)
+    blobs, big = {}, []
+    kind, leak = kinds(tree, changed, key, strict=split, blobs=blobs, big=big)
     kind = sorted(set(kind + strange))
     if kind:
         rec.update(commit="refused:kind", refused=kind)
+        return rec
+    if big:         # tw14 review 1 N3: a file over SIZE_CAP is refused by its own code
+        rec.update(commit="refused:size", refused=sorted(big))
         return rec
     if leak:
         rec.update(state="leak", refused=sorted(leak))
@@ -936,7 +1122,7 @@ def _settle(w, *, state, label, run, key, home, commit_step, shard_type="impleme
                + ("" if check is None else ", check %s" % check))
     expect = expect or w.get("from_sha")
     step = commit_step or (lambda t, p, m: commit_paths(t, p, m, branch=w.get("branch"),
-                                                        expect=expect))
+                                                        expect=expect, blobs=blobs))
     if before_commit is not None:
         before_commit(sorted(changed))
     with _held(lock):

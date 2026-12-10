@@ -12,6 +12,7 @@ hooks and the fsmonitor off. The lane pushes and removes nothing. Nothing here p
 import contextlib
 import os
 import re
+import shlex
 import stat
 
 SUFFIX = "-trial"
@@ -22,9 +23,17 @@ RAW = ("diff", "--raw", "-z", "--no-color", "--no-ext-diff", "--no-textconv", "-
 # design 3 F21 and N4: no rerere cache, no renormalising filter pass, no signing, no stat
 # n172: a submodule is never recursed into, so its own configuration routes no command
 NOREC = ("-c", "submodule.recurse=false")
+# tw15 N1: `-s ort`, so `pull.twohead` cannot pick `ours`; `_merge_one` empties the trial branch's
+# `mergeOptions`, whose `-s` and `-X` git adds to the command line's
 MERGE = NOREC + ("-c", "rerere.enabled=false", "-c", "merge.renormalize=false", "merge",
-                 "--no-ff", "--no-edit", "--no-gpg-sign", "--no-stat", "--no-verify-signatures")
+                 "-s", "ort", "--no-ff", "--no-edit", "--no-gpg-sign", "--no-stat",
+                 "--no-verify-signatures")
 HUNK = re.compile(rb"^@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@ ?(.*)\Z", re.S)
+# tw15 (adv-commit B3): `union`, a driver built into git, joins both sides of a conflict, and an
+# attributes file, a helper's or main's, can name it. A driver the configuration defines is found
+# before a built-in, so each trial merge defines `union` as git's own three-way text merge; it
+# lives on the command line, as `info/attributes` is the repository's, shared by every worktree.
+TEXT = "merge.union.driver=%s merge-file --marker-size=%%L %%A %%O %%B"
 # N4: a configured command a merge or a checkout can reach through an attributes file
 ROUTED = re.compile(r"^(merge\..+\.driver|filter\..+\.(clean|smudge|process))\Z", re.S | re.I)
 
@@ -382,6 +391,10 @@ def _run(rec, tried, *, job, repo, from_sha, helpers, lock, home, key, ctx, chec
     for h in helpers:
         if halt():
             break
+        keys = routed(tree)     # tw15 F1: a merged helper's file can define what an include names
+        if keys:
+            rec["head"] = _write.head(tree) or from_sha
+            return skip("config", keys=keys)
         try:
             _merge_one(rec, tree, h["branch"], lock)
         except Exception as e:      # review 2 B1: the branch is recorded before the raise goes on
@@ -407,7 +420,9 @@ def _merge_one(rec, tree, branch, lock):
     """One branch merged and recorded in `merged`, or taken back and recorded in `conflicts`."""
     from apilane import write as _write
     with _held(lock):
-        rc, _o, err = _write.git(tree, *(MERGE + (branch,)))
+        rc, _o, err = _write.git(tree, "-c", TEXT % shlex.quote(_write._git()),
+                                 "-c", "branch.%s.mergeOptions=" % rec["branch"],
+                                 *(MERGE + (branch,)))
     if rc == 0:
         rec["merged"].append(branch)
         rec["head"] = _write.head(tree) or rec["head"]
