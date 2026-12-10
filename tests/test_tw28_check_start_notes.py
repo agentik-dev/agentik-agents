@@ -34,7 +34,7 @@ class ShownTest(unittest.TestCase):
         got = C.shown_bytes(["é" * 150])
         self.assertEqual(got, "é" * 100)
         got = C.shown_bytes(["x" * 197 + "\udc80"])
-        self.assertEqual(got, "x" * 197 + "\\ud")
+        self.assertEqual(got, "x" * 197)     # n326: never a part of the escape
 
 
 class RemoveTest(al28.Bin, unittest.TestCase):
