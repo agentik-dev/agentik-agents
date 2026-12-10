@@ -2453,6 +2453,8 @@ def judged_lines(d):
     judged = read_judged(d)
     if not os.path.exists(os.path.join(d, "to-judge.json")):
         return ["- not run"], None
+    if judged is None and not (read_json(os.path.join(d, "to-judge.json")) or {}).get("runs"):
+        return ["- nothing to judge: no writing run of b, kb or d failed"], None     # n230
     if judged is None:
         return ["- not judged: the page has the driving session answer to-judge.json in judged.json"], None
     counts = {}

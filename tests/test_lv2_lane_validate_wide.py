@@ -732,6 +732,13 @@ class JudgedTest(Bench):
         self.assertNotIn("judge/", rep)
         self.assertEqual(self.summary(rep)["judged"]["out-of-scope"], 2)
 
+    def test_no_failed_run_is_nothing_to_judge(self):
+        """n230: a `to-judge.json` that names no run asks nothing of the driving session."""
+        os.makedirs(self.out)
+        LV.write_json(os.path.join(self.out, "to-judge.json"), {"schema": LV.JUDGE_SCHEMA, "runs": []})
+        self.assertEqual(LV.judged_lines(self.out),
+                         (["- nothing to judge: no writing run of b, kb or d failed"], None))
+
 
 class JudgedCopyTest(Bench):
     """Review 1 B4 and note 4: a reason holding a path or 20 characters of the run's own text is
