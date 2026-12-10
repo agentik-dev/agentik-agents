@@ -230,18 +230,45 @@ class BoundTest(al24.Stream):
         self.assertEqual((st["lines"], st["bad"], st["dropped"]), (3, 1, 1))
         self.assertEqual(self.job_events()[1:], [al24.result().encode()])
 
+    def assert_leak(self, off, cut=None):
+        r = self.turn(["x" * off + al1.KEY + "x" * 70000, "sleep 20", al24.result()])
+        self.assertEqual(r.state, "leak", (off, cut))
+        self.assertLess(self.took, 15, (off, cut))
+        for name in os.listdir(self.run_dir):
+            p = os.path.join(self.run_dir, name)
+            if os.path.isfile(p):
+                with open(p, "rb") as fh:
+                    self.assertNotIn(al1.KEY.encode(), fh.read(), (off, cut, name))
+
     def test_the_key_across_an_8_mib_piece_ends_the_turn_leak(self):
         """The cut falls on the pipe's reads; the key is placed across 8 MiB at four offsets."""
-        for off in (RUN.PIECE - len(KEY) // 2, RUN.PIECE + 1, RUN.PIECE + 40000,
+        for off in (RUN.PIECE - len(al1.KEY) // 2, RUN.PIECE + 1, RUN.PIECE + 40000,
                     RUN.PIECE + 65530):
-            r = self.turn(["x" * off + al1.KEY + "x" * 70000, "sleep 20", al24.result()])
-            self.assertEqual(r.state, "leak", off)
-            self.assertLess(self.took, 15, off)
-            for name in os.listdir(self.run_dir):
-                p = os.path.join(self.run_dir, name)
-                if os.path.isfile(p):
-                    with open(p, "rb") as fh:
-                        self.assertNotIn(al1.KEY.encode(), fh.read(), (off, name))
+            self.assert_leak(off)
+
+    def test_the_key_cut_at_each_place_by_a_fed_reader_ends_the_turn_leak(self):
+        """n266: the reader fed directly, so the piece's cut falls inside the key at a place the
+        test names, whatever the pipe's read size: its first byte, its middle, its last."""
+        off = RUN.PIECE + 100
+        for cut in (off + 1, off + len(al1.KEY) // 2, off + len(al1.KEY) - 1):
+            def pump(fd, q, done, cut=cut):
+                held = b""
+                for chunk in iter(lambda: os.read(fd, 65536), b""):
+                    held += chunk
+                    while b"\n" in held:
+                        line, held = held.split(b"\n", 1)
+                        items = [(line[:cut], False), (line[cut:] + b"\n", True)] \
+                            if len(line) > cut else [(line + b"\n", True)]
+                        for item in items:
+                            while not done.is_set():
+                                try:
+                                    q.put([item], timeout=0.1)
+                                    break
+                                except RUN.queue.Full:
+                                    pass
+                q.put(None)
+            with self.subTest(cut=cut), mock.patch.object(RUN, "_pump", pump):
+                self.assert_leak(off, cut)
 
 
 class BytesTest(unittest.TestCase):
@@ -473,10 +500,10 @@ class LinkResumeTest(al25.Resume):
             "budget_usd": 999.0}))
         got = al25.bounded(self, lambda: self.plan(alive=lambda pid, started: True),
                            lambda: None, sec=5)
-        if isinstance(got, Exception):
-            self.assertNotEqual(getattr(got, "fields", {}).get("running"), "c1", got)
-        else:
-            self.assertNotEqual(got[0].get("budget_usd"), 999.0)
+        # n268: the one outcome the code gives: a plan for c1-r2, the link's word not taken
+        self.assertNotIsInstance(got, Exception, got)
+        self.assertEqual(got[0]["id"], "c1-r2")
+        self.assertNotEqual(got[0].get("budget_usd"), 999.0)
 
     def test_a_checks_log_as_a_link_or_fifo_is_read_never_followed(self):
         new, _i = al25.KillTest.killed(self)
