@@ -769,11 +769,11 @@ class _Run(object):
         self.pool.settle(slot.grant, r.cost_usd)
         slot.counted = True
 
-    def _end(self, slot, result):
+    def _end(self, slot, result, phase="done"):
         with self.cond:
             slot.result = result
             slot.state = "done"
-            slot.view.update(phase="done", check=None, check_sec=None, state=result.state,
+            slot.view.update(phase=phase, check=None, check_sec=None, state=result.state,
                              changed=ledger.stamp(ledger.utcnow()))
             slot.check_t0 = None
             self.write_live()
@@ -784,8 +784,8 @@ class _Run(object):
         if not slot.begun and getattr(slot, "serve", None) is not None:
             slot.serve.close()      # n291: a helper that never began its turn closes its tool
 
-    def finish(self, slot, raw, error):
-        """A shard's own end, on its worker thread."""
+    def finish(self, slot, raw, error, phase="done"):
+        """A shard's own end, on its worker thread; `phase` is the view's next (n248)."""
         with self.cond:
             if slot.booked:     # a stop booked it at its grant already
                 slot.state = "done" if slot.result else slot.state
@@ -805,7 +805,7 @@ class _Run(object):
                              getattr(raw, "result_path", None), reason,
                              getattr(raw, "model", None) or slot.model)
         self._book(slot, result)
-        self._end(slot, result)
+        self._end(slot, result, phase)
 
     # -- a stop -----------------------------------------------------------
     def _group(self, slot):
@@ -1100,8 +1100,9 @@ class _Run(object):
             raw, error = slot.turn
             self.finish(slot, raw, error)
             return
-        self.finish(slot, raw, error)
-        if slot.w is not None and self.settle_one is not None:
+        screen = slot.w is not None and self.settle_one is not None
+        self.finish(slot, raw, error, "screen" if screen else "done")   # n248: no early `done`
+        if screen:
             # al20 R5: the screen and the commit on this shard's own thread, once its process
             # has ended; the record's `empty` or `leak` reaches the result at the job's end
             self.phase(slot, phase="screen")
