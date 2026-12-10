@@ -193,6 +193,12 @@ def routed(path):
     """The keys of any scope of the configuration git reads at `path` (system, global, local,
     worktree, includes) that name a merge driver or a filter's command (N4); `["unreadable"]`
     where git cannot list it."""
+    return _config_routes(path)
+
+
+def _config_routes(path):
+    """`routed`'s reading, which `write._routing` calls in a helper's settle, so that a patch of
+    `routed` reaches the trial alone."""
     from apilane import write as _write
     rc, out, _e = _write.git(path, "config", "--includes", "--list", "-z")
     if rc != 0:

@@ -836,7 +836,7 @@ def _routing(tree, changed, base):
     2.40 (no `check-attr --source`) reads every such route as new."""
     adds = sorted(r for r in changed if os.path.lexists(os.path.join(tree, r)))
     from apilane import trial as _trial
-    keys = _trial.routed(tree) if adds else []
+    keys = _trial._config_routes(tree) if adds else []
     if not keys:
         return []
     drivers = {(k.split(".")[0].lower(), ".".join(k.split(".")[1:-1])) for k in keys}
