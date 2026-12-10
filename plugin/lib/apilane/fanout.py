@@ -286,25 +286,69 @@ def check_plan(job, lane, roots, refusals=None, start=None):
 def check_starts(job, roots, ck, *, refusals=None, start=None):
     """Al28: each distinct resolved command of `ck`, the plan's `check`, started once in the
     runner's sandbox (`check.start`: the platform's own wall, never a stand-in a run was given,
-    an empty temporary folder, cut at `check.START_SEC`, its output discarded); an exit of 126 or
-    127 with no cut is `check.start`, the command could not start there. Any other exit, a cut
-    and a refusal of the runner pass."""
+    a temporary folder that holds an empty placeholder for each path tracked at the shard's base,
+    cut at `check.START_SEC`, its output discarded); an exit of 126 or 127 with no cut is
+    `check.start`, the command could not start there. Any other exit, a cut and a refusal of the
+    runner pass. Where the base is not read, or tracks more than `check.START_PATHS` paths, its
+    shards' commands are not started: the plan passes, as where nothing is proved."""
     from apilane import check as _check
     if start is None:
         start = _check.start
     c = getattr(job, "check", None) or {}
-    seen = []
-    for got in ck.get("shards") or ():
-        for argv in got or ():
-            if argv in seen:
+    seen, trees = [], {}
+    for shard, got in zip(job.shards, ck.get("shards") or ()):
+        base = _start_base(job, shard) if got else None
+        if base is None:
+            continue
+        if base not in trees:
+            trees[base] = _start_tree(job, base)
+        if trees[base] is None:
+            continue
+        for argv in got:
+            if (argv, base) in seen:
                 continue
-            seen.append(argv)
+            seen.append((argv, base))
             rec = start(list(argv), dirs=list(getattr(job, "dirs", ()) or ()),
                         env=c.get("env") or {}, memory_mb=ck.get("memory_mb") or 4096,
-                        home=roots.home)
+                        home=roots.home, tree=trees[base])
             if isinstance(rec, dict) and not rec.get("cut") and rec.get("exit") in (126, 127):
                 _refuse(refusals, FanoutError("check.start", command=_check._shown(argv)[:200],
                                               exit=rec["exit"]))
+
+
+def _start_base(job, shard):
+    """Al28 build 2: the commit a shard's worktree starts at, as `write.plan` resolves it (the
+    shard's own `from`, a resumed job's base, else the job's `from` branch), or None."""
+    from apilane import write as _write
+    repo = getattr(job, "repo", None)
+    if not isinstance(repo, str) or not repo:
+        return None
+    real = os.path.realpath(repo)
+    ref, res = getattr(shard, "from_ref", None), getattr(job, "resume", None)
+    if ref is not None:
+        return _write.resolve(real, ref)
+    if res:
+        return _write.resolve(real, res["base"])
+    return _write._local_branch(real, job.from_branch)
+
+
+def _start_tree(job, sha):
+    """Al28 build 2: the `(mode, path)` of each path tracked at `sha` in the job's repo
+    (`git ls-tree -r --full-tree`), or None where git fails or past `check.START_PATHS` paths."""
+    from apilane import check as _check, write as _write
+    rc, out, _err = _write.git(os.path.realpath(job.repo), "ls-tree", "-r", "-z", "--full-tree",
+                               sha)
+    if rc != 0:
+        return None
+    tree = []
+    for item in out.split(b"\0"):
+        head, tab, rel = item.partition(b"\t")
+        if not tab:
+            continue
+        tree.append((head.split(b" ", 1)[0].decode("ascii", "replace"), os.fsdecode(rel)))
+        if len(tree) > _check.START_PATHS:
+            return None
+    return tree
 
 
 def _command(job, roots, a, entries, words, py):

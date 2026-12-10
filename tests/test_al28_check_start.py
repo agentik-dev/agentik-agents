@@ -104,6 +104,16 @@ class StartTest(Bin, unittest.TestCase):
         self.assertFalse(os.path.lexists(top))
         self.assertIsNone(self.start(["made-up-relative/cmd"]))
 
+    def test_the_tree_holds_empty_placeholders_with_their_modes(self):
+        tree = [("100755", "scripts/check"), ("100644", "scripts/check.sh"),
+                ("120000", "made-up-link"), ("160000", "made-up-sub"), ("100644", "../out"),
+                ("100644", "/abs")]
+        rec = self.start([SH, "-c", "test -x scripts/check && test -f scripts/check.sh && "
+                          "! test -x scripts/check.sh && ! test -s scripts/check && "
+                          "test -x made-up-link && test -d made-up-sub && ! test -e ../out && "
+                          "exit 4"], tree=tree)
+        self.assertEqual((rec["exit"], rec["cut"]), (4, None))
+
 
 class PlanTest(Bin, al21b.Checks):
     """Rulings 2 and 3: with a proved pass on file the plan starts each command once."""
@@ -156,6 +166,60 @@ class PlanTest(Bin, al21b.Checks):
             F.plan(self.cjob({"commands": [[self.shim]]}), lane=self.lane(), roots=self.roots,
                    check_dirs=lambda d, home: list(d), start=False)
         self.assertEqual(self.started, [])
+
+
+class TreeTest(PlanTest):
+    """Review 1's N1: the start's folder holds an empty placeholder, with its mode, for each path
+    tracked at the job's base, and the folders between; past `check.START_PATHS` nothing starts."""
+
+    BASH = "/bin/bash"
+
+    def put(self, commit):
+        os.makedirs(os.path.join(self.repo, "scripts"), exist_ok=True)
+        script(os.path.join(self.repo, "scripts"), "check.sh", "exit 127\n", 0o644)
+        script(os.path.join(self.repo, "scripts"), "check", "#!/bin/sh\nexit 127\n", 0o755)
+        if commit:
+            self.git("add", "scripts/check.sh", "scripts/check")
+            self.git("commit", "-q", "-m", "made-up scripts")
+            self.assertEqual(self.git("ls-tree", "main", "scripts/check").split()[0], "100755")
+
+    def cmds(self):
+        return [[self.BASH, "scripts/check.sh"], [SH, "-c", "./scripts/check"],
+                [SH, "-c", "test -x scripts/check || exit 127"]]
+
+    def test_the_bases_tracked_scripts_start_by_relative_path(self):
+        self.put(True)
+        p = self.plan(self.cjob({"commands": self.cmds()}))
+        self.assertEqual(len(p["check"]["shards"][0]), 3)
+        self.assertEqual(len(self.started), 3)
+
+    def test_the_same_paths_untracked_are_refused(self):
+        self.put(False)
+        refs = []
+        self.plan(self.cjob({"commands": self.cmds()}), refusals=refs)
+        self.assertEqual([(r.code, r.fields["exit"]) for r in refs], [("check.start", 127)] * 3)
+
+    def test_a_shim_is_still_refused_among_the_tracked_paths(self):
+        self.put(True)
+        code, fields = code_of(self.plan, self.cjob({"commands": [[self.shim]]}))
+        self.assertEqual((code, fields["exit"]), ("check.start", 127))
+
+    def test_a_base_past_the_cap_starts_nothing(self):
+        self.put(True)      # README.md, src/a.txt, .gitignore and the two scripts: 5 paths
+        self.assertEqual(C.START_PATHS, 20000)
+        with mock.patch.object(C, "START_PATHS", 4):
+            p = self.plan(self.cjob({"commands": [[self.shim]]}))
+        self.assertIn("check", p)
+        self.assertEqual(self.started, [])
+        with mock.patch.object(C, "START_PATHS", 5):
+            code, _f = code_of(self.plan, self.cjob({"commands": [[self.shim]]}))
+        self.assertEqual(code, "check.start")
+
+    test_a_shim_and_a_missing_interpreter_are_refused = None
+    test_an_ordinary_and_a_slow_command_pass = None
+    test_a_command_named_by_two_shards_starts_once = None
+    test_the_list_holds_one_refusal_a_command = None
+    test_the_run_holds_the_start_back_at_its_plan = None
 
 
 class OrderTest(PlanTest):
@@ -226,7 +290,7 @@ class RunTest(Bin, al21b.Checks):
         with mock.patch.object(C, "start", start):
             code, _f = code_of(self.fan, self.cjob({"commands": [[SH, "-c", "exit 0"]]}))
         self.assertEqual(code, "check.start")
-        self.assertEqual(seen, [["dirs", "env", "home", "memory_mb"]])
+        self.assertEqual(seen, [["dirs", "env", "home", "memory_mb", "tree"]])
 
     def test_a_pass_the_record_does_not_hold_starts_nothing(self):
         seen = []

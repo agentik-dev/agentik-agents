@@ -780,14 +780,43 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
 
 # A command's one start before anything is reserved: cut at this many seconds, a grace of one.
 START_SEC = 2
+# Al28 build 2: past this many paths tracked at the job's base the start is skipped.
+START_PATHS = 20000
+
+
+def _placeholders(worktree, tree):
+    """Al28 build 2: an empty file for each `(mode, path)` of `tree`, a path tracked at the job's
+    base, executable where git's mode is 100755 (or 120000, a link whose target is not read),
+    a folder where it is 160000 (a submodule), and the folders between. A path that is not plain
+    and relative, or that meets another on the file system, is passed over."""
+    for mode, rel in tree or ():
+        parts = rel.split("/") if isinstance(rel, str) else []
+        if not parts or any(x in ("", ".", "..") or "\0" in x for x in parts):
+            continue
+        path = os.path.join(worktree, *parts)
+        try:
+            os.makedirs(os.path.dirname(path), 0o755, exist_ok=True)
+            if mode == "160000":
+                os.makedirs(path, 0o755, exist_ok=True)
+                continue
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            try:
+                os.fchmod(fd, 0o755 if mode in ("100755", "120000") else 0o644)
+            finally:
+                os.close(fd)
+        except OSError:
+            continue
 
 
 def start(argv, *, dirs, env=(), memory_mb, home=None, path=None, wrap=None, wall_sec=START_SEC,
-          python=None):
-    """al28: `argv` run once by `run`, in its sandbox with its variables, in an empty temporary
-    folder as its worktree and another as its run's folder, cut at `wall_sec`; the one record, or
-    None where the runner refused (the start proves nothing; the run's own check meets it). The
-    temporary folder, its log among it, is gone on return: the output is never shown."""
+          python=None, tree=None):
+    """al28: `argv` run once by `run`, in its sandbox with its variables, in a temporary folder
+    as its worktree and another as its run's folder, cut at `wall_sec`; the one record, or None
+    where the runner refused (the start proves nothing; the run's own check meets it). The
+    worktree holds an empty placeholder for each `(mode, path)` of `tree`, the paths tracked at
+    the job's base (`_placeholders`), so a command that runs a repo's script by a relative path
+    finds it; with no `tree` it is empty. The temporary folder, its log among it, is gone on
+    return: the output is never shown."""
     try:
         top = os.path.realpath(tempfile.mkdtemp(prefix="apilane-start-"))
     except OSError:
@@ -796,6 +825,7 @@ def start(argv, *, dirs, env=(), memory_mb, home=None, path=None, wrap=None, wal
         worktree, run_dir = os.path.join(top, "tree"), os.path.join(top, "run")
         os.mkdir(worktree, 0o700)
         os.mkdir(run_dir, 0o700)
+        _placeholders(worktree, tree)
         recs = run([list(argv)], worktree=worktree, run_dir=run_dir, dirs=dirs, env=env,
                    wall_sec=wall_sec, memory_mb=memory_mb, round_no=1, wrap=wrap, home=home,
                    path=path, grace_sec=1, python=python)
