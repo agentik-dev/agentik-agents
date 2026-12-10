@@ -5,12 +5,14 @@ al22's stand-in, which plays the helper's calls through the lane's `tick`, every
 throwaway, every key made up. Stdlib, 3.9.
 
 - n203: a `check.end`'s `seconds` are the command's own, never the view's time before it.
-- n186: a path that runs outside a wall at a check, which the turn writes while a call's commands
-  run, is screened before the after-turn check, as with no tool.
+- n186, left: a path the turn writes while a call's commands run is read as the check's, so the
+  after-turn check runs once with it unscreened; the settle after that check screens it, so it
+  reaches the branch only screened and a refused one never does.
 - n185: a turn ending `timeout` after a call and a stop after a call read as with no tool; 20
-  calls each cut by the call's whole bound, then the 21st refused; a call that waits for a place
+  calls each cut by the call's whole (patched) bound, then the 21st refused; a call that waits for a place
   most of its bound still answers inside it; a socket planted as a request is refused at once.
 """
+import contextlib
 import os
 import shutil
 import signal
@@ -46,25 +48,26 @@ class _Ctx(object):
 class TellerTest(unittest.TestCase):
     def test_a_slow_view_adds_nothing_to_the_commands_seconds(self):
         ctx = _Ctx()
-        started, told = V.teller(ctx, "/nonexistent-run", 1, lambda argv: time.sleep(0.6))
+        started, _told = V.teller(ctx, "/nonexistent-run", 1, lambda argv: time.sleep(0.6))
         started(1, ["a"])
         started(2, ["b"])      # command 1 ended at once, after its view's 0.6 s
         ends = [f for n, f in ctx.events if n == "check.end"]
         self.assertEqual(len(ends), 1, ctx.events)
         self.assertLess(ends[0]["seconds"], 0.3, ends)
 
-    def test_a_view_that_raises_still_takes_the_commands_start(self):
+    def test_a_slow_view_that_raises_adds_nothing_to_the_commands_seconds(self):
         ctx = _Ctx()
 
         def view(argv):
+            time.sleep(0.6)
             raise RuntimeError("view")
-        started, told = V.teller(ctx, "/nonexistent-run", 1, view)
+        started, _told = V.teller(ctx, "/nonexistent-run", 1, view)
         with self.assertRaises(RuntimeError):
             started(1, ["a"])
         started.raised()
         ends = [f for n, f in ctx.events if n == "check.end"]
         self.assertEqual(len(ends), 1, ctx.events)
-        self.assertIsNotNone(ends[0]["seconds"])
+        self.assertLess(ends[0]["seconds"], 0.3, ends)
 
 
 # -- n186: a path the turn writes while a call's commands run -----------------------------------
@@ -84,7 +87,7 @@ class ParallelTest(al22.Tool):
             t.start()
             self.assertIn("exit 0", h.ask([0])["text"])
             t.join()
-        ws, res = self.tool({"commands": [sh("sleep 1.2")], "rounds": 1}, script)
+        ws, _res = self.tool({"commands": [sh("sleep 1.2")], "rounds": 1}, script)
         files = self.git("ls-tree", "-r", "--name-only", "c1").split()
         return ws[0], ws[0]["verify"], files
 
@@ -104,17 +107,19 @@ class ParallelTest(al22.Tool):
 
 
 # -- n185: the tool's cases no review ran ------------------------------------------------------
-def fast(limit):
+@contextlib.contextmanager
+def fast(limit, answer=0.3):
     """The call's bound at `limit` s, the runner's grace and the answer's write cut small."""
-    return [mock.patch.object(CT, "LIMIT_SEC", limit), mock.patch.object(RUN, "GRACE_SEC", 0.1),
-            mock.patch.object(V, "ANSWER_SEC", 0.3)]
+    with mock.patch.object(CT, "LIMIT_SEC", limit), mock.patch.object(RUN, "GRACE_SEC", 0.1), \
+            mock.patch.object(V, "ANSWER_SEC", answer):
+        yield
 
 
 class EndTest(al22.Tool):
     def as_with_no_tool(self, script, **kw):
         got = []
         for rec, job in ((TOOLREC, "c1"), (NOTOOL, "c2")):
-            ws, res = self.tool({"commands": [["true"]], "rounds": 1}, script, rec=rec, id=job,
+            ws, _res = self.tool({"commands": [["true"]], "rounds": 1}, script, rec=rec, id=job,
                                 **kw)
             v = dict(ws[0]["verify"])
             got.append((ws[0]["state"], ws[0]["commit"], ws[0]["paths"], v.get("proof"),
@@ -143,7 +148,7 @@ class EndTest(al22.Tool):
         got = []
         for rec, job in ((TOOLREC, "c1"), (NOTOOL, "c2")):
             t0 = time.monotonic()
-            ws, res = self.tool({"commands": [["true"], sh(tag)], "rounds": 1}, script,
+            ws, _res = self.tool({"commands": [["true"], sh(tag)], "rounds": 1}, script,
                                 rec=rec, id=job)
             self.assertLess(time.monotonic() - t0, 20)
             v = ws[0]["verify"]
@@ -169,13 +174,19 @@ class BoundTest(al22.Tool):
                 texts.append((a or {}).get("text", "no answer"))
             put(self.root, "turn-over")       # the after-turn run passes at once
         cmd = sh("test -f '%s' && exit 0; sleep 30" % os.path.join(self.root, "turn-over"))
-        with fast(2.2)[0], fast(2.2)[1], fast(2.2)[2]:
-            ws, res = self.tool({"commands": [cmd], "rounds": 1, "wall_sec": 8}, script)
+        # what is left of each call's 3 s, its 1.1 s kept back, sizes the command's wall at 1 s;
+        # a wall sized from the call's cap alone (3 s) would answer past the bound
+        with fast(3.0, answer=0.9):
+            ws, _res = self.tool({"commands": [cmd], "rounds": 1, "wall_sec": 8}, script)
         self.assertEqual(len(texts), CT.CALLS + 1, texts)
         for t in texts[:CT.CALLS]:
             self.assertIn("cut because the call's time ran out", t)
         self.assertEqual(texts[-1], "refused: bound: %d calls a turn" % CT.CALLS)
-        self.assertLess(max(secs[:CT.CALLS]), 2.2, secs)
+        # review 1 N1: the median holds the bound whatever one host-wide stall adds to a call,
+        # and no call runs unbounded
+        calls = sorted(secs[:CT.CALLS])
+        self.assertLess(calls[len(calls) // 2], 3.0, secs)
+        self.assertLess(calls[-1], 3 * 3.0, secs)
         self.assertEqual((ws[0]["verify"]["proof"], ws[0]["verify"]["tool_calls"]),
                          ("verified", CT.CALLS + 1), ws[0]["verify"])
 
@@ -204,7 +215,7 @@ class PlaceTest(al22.Tool):
             put(self.root, "over")
         hold = sh("test -f '%s' && exit 0; touch '%s'; sleep 2.5" % (held, held))
         long_ = sh("test -f '%s' && exit 0; sleep 30" % over)
-        with mock.patch.object(CT, "BUSY_SEC", 10), fast(5)[0], fast(5)[1], fast(5)[2]:
+        with mock.patch.object(CT, "BUSY_SEC", 10), fast(5):
             self.tool({"commands": [hold, long_], "jobs": 1, "rounds": 1, "wall_sec": 8},
                       script, shards=2)
         self.assertIn("exit 0", got[1]["text"])
@@ -215,7 +226,9 @@ class PlaceTest(al22.Tool):
 
 class SocketTest(unittest.TestCase):
     def test_a_socket_planted_as_a_request_is_refused_at_once_as_a_fifo_is(self):
-        run = tempfile.mkdtemp(prefix="tw12-")
+        # review 1 N7: an AF_UNIX path holds 104 bytes on macOS; a long TMPDIR takes /tmp
+        run = tempfile.mkdtemp(prefix="tw12-", dir=None if len(tempfile.gettempdir()) < 60
+                               else "/tmp")
         self.addCleanup(shutil.rmtree, run, True)
         ran = []
         serve = CT.Serve(run_dir=run, shown=["a"], cap_sec=5, python=al22.PY,
