@@ -770,15 +770,13 @@ def _tool_work(ctx, slot, serve, idx, stop, n, deadline=None):
         results, code, short = [], None, False
         pre = _made_listing(w["worktree"])
         seen = frozenset(getattr(slot, "check_started", ()))    # al27 R3: before this call
-        spans = []
         try:
             got = _tool_cmds(ctx, slot, serve, cmds, w, run_dir, deadline, stop, results, n,
-                             nums=[k + 1 for k in idx], spans=spans)
+                             nums=[k + 1 for k in idx])
         finally:
             post = _made_listing(w["worktree"]) if pre is not None else None
             if post is not None:     # al22 review 2 B3: kept for the turn's after-turn step
-                slot.check_made = set(getattr(slot, "check_made", ())) | {
-                    p for p in post - pre if _in_run(w["worktree"], p, spans)}
+                slot.check_made = set(getattr(slot, "check_made", ())) | (post - pre)
             note_started(slot, zip(idx, results))
         if got is None:
             return None
@@ -786,20 +784,6 @@ def _tool_work(ctx, slot, serve, idx, stop, n, deadline=None):
         return tool_text(idx, cmds, results, code, ctx.key, short=short, started=seen)
     finally:
         _release(ctx)
-
-
-MADE_SLACK_SEC = 0.25   # n186: a change this near a command's run is still the command's
-
-
-def _in_run(tree, rel, spans):
-    """n186: whether `rel` last changed inside a command's run of the call (`spans`, wall-clock
-    pairs), by its ctime, which no command can set back; a path gone is the check's, as before.
-    One the turn wrote between or after the commands is the turn's, screened by its own step."""
-    try:
-        c = os.lstat(os.path.join(tree, rel.rstrip("/"))).st_ctime
-    except OSError:
-        return True
-    return any(a - MADE_SLACK_SEC <= c <= b + MADE_SLACK_SEC for a, b in spans)
 
 
 def _made_listing(tree):
@@ -813,13 +797,13 @@ def _made_listing(tree):
 
 
 def _tool_cmds(ctx, slot, serve, cmds, w, run_dir, deadline, stop, results, call=None,
-               nums=None, spans=None):
+               nums=None):
     """The commands of one call, in order, into `results`: (the lane's refusal code or None,
     whether the call's time ran out), or None where the call was ended. Each command's events
     carry the shard's run and `call` (al24, phase 2), and `command`, its number in the job's
     own commands (`nums`, the call's indexes + 1), the number the after-turn check gives it
     (review 3 B1); the helper's view names the command running and its seconds while its
-    phase stays `turn`. `spans`, where given, gets each command's wall-clock run (n186)."""
+    phase stays `turn`."""
     import time
     code, short, k, naming = None, False, _round(slot, run_dir), True
     nums = list(nums) if nums is not None else list(range(1, len(cmds) + 1))
@@ -833,14 +817,11 @@ def _tool_cmds(ctx, slot, serve, cmds, w, run_dir, deadline, stop, results, call
         started, told = teller(ctx, run_dir, log_round,
                                lambda a: ctx.progress(slot, check=_shown(a)[:200]), first=i,
                                run=slot.run, call=call)
-        t0 = time.time()
         try:
             got, code = _check_once(ctx, slot, [argv], w["worktree"], run_dir, log_round,
                                     stop=stop, wall_sec=max(1, int(min(serve.cap_sec, left))),
                                     started=started)
         finally:
-            if spans is not None:   # n186: when this command could write
-                spans.append((t0, time.time()))
             ctx.progress(slot, check=None)
         if j > 1 and naming:
             naming = _log_as(slot, got, k, j)

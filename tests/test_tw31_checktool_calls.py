@@ -8,9 +8,6 @@ system twin, every folder a throwaway. Stdlib, 3.9.
   with id null, and a notification, get no answer, as before.
 - n314: a client's response that arrives while a call waits gets no answer, as one outside a
   call gets none, and the call's own answer is as ever.
-- n186: a path the turn writes while a call's commands run, after them, is screened by the
-  helper's own step before the after-turn check reads it; one the call's commands made is
-  still the check's (al22's `made_by_check` tests).
 - n259: the view names a command before its `check.start` is told; a wrapper of `started`
   still ends the command it started on a raise.
 """
@@ -90,35 +87,8 @@ class HeldResponseTest(_Server):
         self.assertEqual(self.srv.hear(), {"jsonrpc": "2.0", "id": 8, "result": {}})
 
 
-# -- n186 --------------------------------------------------------------------------------------
-class TurnWriteTest(al22.Tool):
-    def test_a_path_the_turn_writes_while_a_call_runs_is_the_turns(self):
-        real, calls = V._made_listing, []
-
-        def listing(tree):
-            calls.append(tree)
-            if len(calls) == 2:     # the call's listing after its commands: the turn wrote
-                time.sleep(getattr(V, "MADE_SLACK_SEC", 0.25) + 0.3)
-                al22.put(tree, al22.al21b.GATED)
-            return real(tree)
-
-        answers = []
-
-        def script(h, n, turn):
-            if turn > 1:
-                return
-            al22.put(h.tree, "ok.txt")
-            with mock.patch.object(V, "_made_listing", listing):
-                answers.append(h.ask([0]))
-        ws, _res = self.tool({"commands": [al22.sh("true")], "rounds": 1}, script)
-        self.assertTrue(answers[0] and not answers[0]["error"], answers)
-        v = ws[0]["verify"]
-        self.assertEqual((ws[0]["commit"], v.get("why")), ("refused:gated", "refused"), v)
-        self.assertIn(al22.al21b.GATED, ws[0]["refused"])
-        self.assertEqual(v["commands"], [], v)   # the after-turn check never read it
-
-
 # -- n259 --------------------------------------------------------------------------------------
+
 class _Events(object):
     def __init__(self):
         self.events = []
