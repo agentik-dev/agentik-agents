@@ -198,8 +198,10 @@ def main(argv, *, roots=None, parts=None, stdin=None, stdout=None, stderr=None, 
         else:
             stdout.write(api_help + "\n")
         return 0
-    if argv[:2] == ["fanout", "example"]:    # al26 R2: text, read with the lane off
-        return example(argv[2:], stdout, err)
+    if argv[:1] == ["fanout"]:     # al26 R2: text, read with the lane off
+        i = next((k for k, a in enumerate(argv[1:], 1) if a != "--json"), None)
+        if i is not None and argv[i] == "example":   # tw4 n221: `--json` before the verb too
+            return example(argv[1:i] + argv[i + 1:], stdout, err)
     if roots is None:
         try:
             roots = paths.account()
@@ -338,6 +340,10 @@ def example(args, stdout, err):
     from apilane import messages, types as _types
     as_json = "--json" in args
     rest = [a for a in args if a != "--json"]
+    if rest in (["--help"], ["-h"]):    # tw4 n221: its usage line, asked for, exits 0
+        stdout.write("usage: agentik agents fanout example [TYPE] [--json]\n")
+        stdout.flush()
+        return 0
     if len(rest) > 1 or any(a.startswith("-") for a in rest):
         if as_json:
             fanout_error(stdout, "lane.usage")
@@ -460,7 +466,7 @@ def plan_json(job, roots, lane, parts, stdout, err, detach, resumed=None):
         owed = failed is None
     bound = ends = None
     try:
-        rounds, sec = runs.check_bound(job, lane)
+        rounds, sec = runs.check_bound(_fanout.capped(job, lane), lane)     # tw4 n219
         bound = {"rounds": rounds, "sec": sec, "ends_by": time.strftime(
             "%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + sec))}
         if detach:

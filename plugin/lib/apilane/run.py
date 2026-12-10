@@ -302,7 +302,8 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
     rc = child.returncode
     text = got["result"]
     envelope = None if timed_out else got["envelope"]
-    billed = _cost(envelope)
+    # tw4 n233: a turn cut at its deadline after its own result line keeps the billed figure
+    billed = _cost(got["envelope"] if got.get("own") is True else envelope)
     record["stream"] = {"lines": got["lines"], "bad": got["bad"], "dropped": got["dropped"],
                         "turns": got["turns"]}
 
@@ -317,7 +318,7 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
                                           raw=text, key=secret)
     secret = None
 
-    if billed is None or timed_out:
+    if billed is None:
         cost_usd, estimated = float(grant_usd), True
         if state == "ok":
             reason = "no-cost"
@@ -502,7 +503,8 @@ def _read_turn(child, prompt, secret, timeout_sec, fd, *, tree=None, tick=None,
     feeder.start()
     needle = secret.encode() if secret else None
     box = {"lines": 0, "bad": 0, "dropped": 0, "turns": 0, "last": None, "ids": set(),
-           "envelope": None, "result": "", "leak": False, "timed_out": False, "seen": False}
+           "envelope": None, "result": "", "leak": False, "timed_out": False, "seen": False,
+           "own": None}
     size, carry, part, ended, eof = 0, b"", b"", False, False
     start, cut = 0, False     # the size where the line began; whether it is dropped
     deadline = time.monotonic() + timeout_sec
@@ -563,6 +565,16 @@ def _read_turn(child, prompt, secret, timeout_sec, fd, *, tree=None, tick=None,
                         note(turns=box["turns"], last=box["last"])
                     except Exception:   # noqa: BLE001 -- a view's fault never ends a turn
                         pass
+                if box["own"] is None and box["envelope"] is not None:
+                    # tw4 n233: a result line read before the lane ended the group is the
+                    # turn's own end, so its billed figure is all the turn spent
+                    box["own"] = not ended
+                    billed = _cost(box["envelope"]) if box["own"] else None
+                    if billed is not None and note is not None:
+                        try:
+                            note(billed=billed)
+                        except Exception:   # noqa: BLE001
+                            pass
             now = time.monotonic()
             if now - last_tick >= WAKE_SEC and tick is None:
                 last_tick = now
