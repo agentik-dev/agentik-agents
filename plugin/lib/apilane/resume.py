@@ -72,7 +72,8 @@ def ends(run, evs, run_ids):
 
 def kept(end, checked):
     """True where the helper's end (its shard in `fanout.json` or its `shard.end` record) reads
-    verified, or `ok` with commit `ok` with no check."""
+    verified, or `ok` with commit `ok` where the helper has no check (`checked`: its own,
+    `job.shard_check`, adv-cli B3)."""
     w = end.get("write") if isinstance(end.get("write"), dict) else {}
     if end.get("state") != "ok" or w.get("state") != "ok":
         return False
@@ -83,19 +84,27 @@ def kept(end, checked):
 
 def booked(rec):
     """A helper's cost as the day counts it: its record's, a cut turn (still `running`, or no
-    cost) at its grant (N14)."""
+    cost) at its grant (N14). A kill in a later round's check leaves the last turn's cost alone
+    in `cost_usd`: the checkpoint's sum is taken where larger (adv-life B1)."""
     cost, grant = rec.get("cost_usd"), rec.get("grant_usd")
     if rec.get("state") in (None, "running") or not isinstance(cost, (int, float)):
         return float(grant) if isinstance(grant, (int, float)) else 0.0
-    return float(cost)
+    cp = (rec.get("checkpoint") if isinstance(rec.get("checkpoint"), dict) else {}).get("cost_usd")
+    return max(float(cost), float(cp) if isinstance(cp, (int, float))
+               and not isinstance(cp, bool) else 0.0)
 
 
 def live(roots, run, alive, first=None):
-    """`resume.live`'s reason, or None: the job runs, or its `resumed_as` names one that has not
-    ended, or (with `first`) a folder `<first>-rN` reads starting or running (review 1 note 9:
-    a resume between its folder and its reservation, not marked yet)."""
+    """`resume.live`'s reason, or None: the job runs, or a helper of it still runs (its
+    `run.json` reads running with its pid alive, as `fanout stop` finds it: adv-cli B4), or its
+    `resumed_as` names one that has not ended, or (with `first`) a folder `<first>-rN` reads
+    starting or running (review 1 note 9: a resume between its folder and its reservation, not
+    marked yet)."""
     if _runs.state(run, alive) in ("running", "starting"):
         return run["id"]
+    helpers = _runs.running_runs(roots, run["id"], alive, own=True)
+    if helpers:
+        return helpers[0].get("id") or run["id"]
     if first:
         try:
             here = sorted(os.listdir(os.path.join(roots.state, _runs.FOLDER)))
@@ -164,18 +173,23 @@ def failed_check(roots, evs, run_id, v):
             "no_start": str((v or {}).get("why") or "").startswith("check-no-start:")}
 
 
-def _start(repo, branch, since, from_branch, then=None):
+def _start(repo, branch, since, from_branch, then=None, first=None):
     """(the shard's `from`, the plan's note): the old branch's tip where it holds a commit past
     the helper's `from_sha` (`since`) and is not merged into the job's `from`, else None (the
     base). The branch is the job's own name for the helper (B3); where its tip is not the head
-    the job recorded (`then`), the note says so (n211)."""
+    the job recorded (`then`), the note says so (n211). Where the branch is gone or holds no
+    commit and `since` is not the first job's base (`first`), a resumed job's helper started at
+    an earlier checkpoint: it starts there again (adv-cli B2)."""
     from apilane import write as _write
     base = since
     tip = _write._branch_sha(repo, branch) if branch else None
-    if tip is None:
-        return None, "branch %s is gone; it starts from the base" % branch
-    if tip == since:
-        return None, "branch %s holds no commit; it starts from the base" % branch
+    back = since if first and since and since != first else None
+    if tip is None or tip == since:
+        why = "is gone" if tip is None else "holds no commit"
+        if back:
+            return back, "branch %s %s; it starts from its checkpoint %s" % (branch, why,
+                                                                             back[:12])
+        return None, "branch %s %s; it starts from the base" % (branch, why)
     head = _write._branch_sha(repo, from_branch)
     rc, _o, _e = _write.git(repo, "merge-base", "--is-ancestor", tip, head or base)
     if rc == 0:
@@ -276,7 +290,6 @@ def plan(roots, fid, *, alive, budget_usd=None, only=None, prompt=None):
     if who:
         raise ResumeError("resume.live", id=run["id"], running=who)
     new_id = next_id(roots, first)  # n216: read beside the live check, before any git call
-    checked = _job.has_check(old)
     from apilane import fanout as _fanout, write as _write
     names = _write.names(old)
     run_ids = ["%s-%02d" % (old.id, k) for k in range(1, len(old.shards) + 1)]
@@ -304,14 +317,14 @@ def plan(roots, fid, *, alive, budget_usd=None, only=None, prompt=None):
         cost = end.get("cost_usd")
         spent += float(cost) if isinstance(cost, (int, float)) and not isinstance(
             cost, bool) else booked(rec)
-        if (only is None or s.label != only) and kept(end, checked):
+        if (only is None or s.label != only) and kept(end, bool(_job.shard_check(old, s))):
             # n211: a follow-up (`--only`) keeps them too, so its trial merges them
             keep.append({"label": s.label, "branch": names[i], "head": _sha(w.get("head"))})
             continue
         if only is not None and s.label != only:
             continue
         since = _sha(w.get("from_sha")) or _sha(planned[i].get("from_sha")) or base
-        tip, note = _start(repo, names[i], since, old.from_branch, _sha(w.get("head")))
+        tip, note = _start(repo, names[i], since, old.from_branch, _sha(w.get("head")), base)
         cut = _cut(os.path.join(trees, names[i]), rec)
         turn = rec.get("state") == "running"
         v = w.get("verify") if isinstance(w.get("verify"), dict) else {}
@@ -320,8 +333,9 @@ def plan(roots, fid, *, alive, budget_usd=None, only=None, prompt=None):
         rounds = _int(v.get("rounds")) or max(_int(cp.get("round")) - (
             1 if cp.get("phase") in ("turn", "screen") else 0), 0)
         bad = failed_check(roots, evs, run_id, v)
-        text = (prompt if prompt is not None else s.prompt) + section(
-            old.id, repo, since, tip, cut, rounds, bad, turn=turn)
+        text = (prompt if prompt is not None else brief(old, s)) + section(
+            old.id, repo, base if tip and tip == since else since, tip, cut, rounds, bad,
+            turn=turn)
         shard = {k: v for k, v in _job.to_obj(old._replace(shards=(s,)))["shards"][0].items()
                  if k != "from"}
         shard["prompt"] = text
@@ -329,8 +343,11 @@ def plan(roots, fid, *, alive, budget_usd=None, only=None, prompt=None):
             shard["from"] = tip
         shards.append(shard)
         notes.append({"label": s.label, "from": tip or base, "note": note, "cut": cut})
-    if only is not None and not shards:
-        raise _job.JobError("job.shape", field="only", why="label")
+    gone = None
+    if only is not None and not shards:     # adv-cli B7: a label an earlier job kept
+        gone, shard, note = earlier(roots, res, only, repo, base, prompt)
+        shards.append(shard)
+        notes.append(note)
     if not shards:
         raise ResumeError("resume.done", id=old.id, kept=", ".join(k["label"] for k in keep))
     start = run.get("start") or {}
@@ -349,12 +366,59 @@ def plan(roots, fid, *, alive, budget_usd=None, only=None, prompt=None):
         res.get("kept") or []) else [""] * len(res.get("kept") or [])
     kept_all = list(res.get("kept") or []) + [k["branch"] for k in keep]
     labels = [lab or "?" for lab in labels] + [k["label"] for k in keep]
+    if gone is not None:
+        del kept_all[gone], labels[gone]
     order = list(res.get("order") or [s.label for s in old.shards])
     new = dict(_job.to_obj(old), id=new_id, budget_usd=budget, shards=shards,
                tag=None, resume={"from": old.id, "first": first, "base": base,
                                  "kept": kept_all, "labels": labels, "order": order})
     return new, {"from": old.id, "first": first, "base": base, "kept": keep, "notes": notes,
                  "budget_usd": budget, "spent_usd": round(spent, 6)}
+
+
+def brief(old, s):
+    """The shard's prompt as the caller gave it: a resumed job's has the lane's section cut, so
+    the new job's holds one (adv-cli B2)."""
+    if getattr(old, "resume", None):
+        at = s.prompt.find(SECTION.split("%s")[0])
+        if at >= 0:
+            return s.prompt[:at]
+    return s.prompt
+
+
+def earlier(roots, res, label, repo, base, prompt):
+    """(its index in `res["kept"]`, the shard, the plan's note) for `--only LABEL` where an
+    earlier job of the chain kept LABEL (adv-cli B7): the shard as that job read it, `from` the
+    kept branch's head, the prompt `prompt` (else its own) and a section; else job.shape."""
+    from apilane import write as _write
+    kept_b, labels = list(res.get("kept") or []), list(res.get("labels") or [])
+    hits = [k for k, lab in enumerate(labels) if lab == label and k < len(kept_b)]
+    if len(hits) != 1:
+        raise _job.JobError("job.shape", field="only", why="label")
+    k, branch = hits[0], kept_b[hits[0]]
+    m = re.match(r"^(.+)-([0-9]{2})\Z", branch)
+    for jid, n in ([(m.group(1), int(m.group(2)))] if m else []) + [(branch, 1)]:
+        run = _runs.read(roots, jid, own=True) if _job.ID_RE.match(jid) else None
+        raw = _runs._read_own(os.path.join(run["folder"], "job.json")) if run else None
+        try:
+            src = _job.from_obj(raw) if raw is not None else None
+        except (ValueError, _job.JobError):
+            src = None
+        if src is None or not 1 <= n <= len(src.shards) or (
+                _write.names(src)[n - 1] != branch or src.shards[n - 1].label != label):
+            continue
+        s = src.shards[n - 1]
+        tip = _write._branch_sha(repo, branch)
+        shard = {x: y for x, y in _job.to_obj(src._replace(shards=(s,)))["shards"][0].items()
+                 if x != "from"}
+        shard["prompt"] = (prompt if prompt is not None else brief(src, s)) + section(
+            src.id, repo, base, tip, [], 0, None)
+        if tip:
+            shard["from"] = tip
+        note = "from kept branch %s at %s" % (branch, tip[:12]) if tip else \
+            "kept branch %s is gone; it starts from the base" % branch
+        return k, shard, {"label": label, "from": tip or base, "note": note, "cut": []}
+    raise _job.JobError("job.shape", field="only", why="label")
 
 
 def mark(roots, old_id, new_id):
