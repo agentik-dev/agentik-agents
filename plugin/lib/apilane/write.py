@@ -12,6 +12,7 @@ returns a record or raises a `WriteError` with a `code` and `fields` (seams sect
 """
 import contextlib
 import fnmatch
+import functools
 import hashlib
 import os
 import re
@@ -48,6 +49,8 @@ SIZE_CAP = 50 * 1024 * 1024   # adv-commit B5: a changed file over it is refused
 CHUNK = 1024 * 1024           # the screen reads a file this much at a time
 QUOTED_RE = re.compile(rb'"(?:[^"\\]|\\[abfnrtv\\"]|\\[0-3][0-7][0-7])*"')   # git's unquote_c_style
 PATTERN_RE = re.compile(rb"[^ \t\r\n]*")
+KNOWN = frozenset(b"binary conflict-marker-size crlf delta diff encoding eol export-ignore "
+                  b"export-subst filter ident merge text whitespace working-tree-encoding".split())
 BLANK_RE = re.compile(rb"[ \t\r\n]+")      # n271: git's blanks in an attributes line, no other
 STATE_RE = re.compile(rb"[-!]?[A-Za-z0-9_.][-A-Za-z0-9_.]*(?:=.*)?\Z", re.S)   # a name git takes
 # n323: the bidirectional controls and invisible spaces `shown` escapes, as `run.HIDDEN`
@@ -812,33 +815,53 @@ def kinds(tree, changed, key, strict=False, blobs=None, big=None, plain=None):
     return kind, leak
 
 
-def unions(tree, changed):
+def unions(tree, changed, base=None):
     """adv-commit B3: each changed attributes file (`.gitattributes` by `_key`) with a line that
-    sets `merge=union`, read without following a link; one over SIZE_CAP is left to `kinds`."""
-    bad = []
+    sets `merge=union`, read without following a link; one over SIZE_CAP is left to `kinds`.
+    tw33 review 1 B3: one naming an attribute git does not document (a macro, it may be), or any
+    where the worktree's top `.gitattributes` defines a macro naming `merge`, is refused where
+    `check-attr` reads `merge=union` on a changed path that `base` does not."""
+    bad, odd = [], []
     for rel in changed:
         parts = _parts(rel)
         if not parts or _key(parts[-1]) != ".gitattributes":
             continue
-        try:
-            fd = os.open(os.path.join(tree, rel), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        except OSError:
-            continue
-        with os.fdopen(fd, "rb") as fh:
-            st = os.fstat(fh.fileno())
-            if not stat.S_ISREG(st.st_mode) or st.st_size > SIZE_CAP:
-                continue
-            data = fh.read()
-        lines = data[3 * data.startswith(b"\xef\xbb\xbf"):].split(b"\n")   # git skips a BOM
-        if any(_union_line(l) for l in lines):
+        lines = _attr_lines(os.path.join(tree, rel))
+        if any(b"merge=union" in w for _p, w in lines or ()):
             bad.append(rel)
-    return bad
+        elif lines:
+            odd.append((rel, {_attr_name(x) for _p, w in lines for x in w}))
+    if bad or not odd:
+        return bad
+    top = _attr_lines(os.path.join(tree, ".gitattributes"), big=[(b"[attr]", [b"merge"])])
+    macro = any(p.startswith((b"[attr]", b'"[attr]')) and b"merge" in map(_attr_name, w)
+                for p, w in top or ())
+    odd = [rel for rel, names in odd if macro or names - KNOWN]
+    now, was = _now_was(tree, changed, base, ("merge",)) if odd else ({}, {})
+    new = now is None or any(v == "union" and was.get(k) != "union" for k, v in now.items())
+    return odd if new else []
 
 
-def _union_line(line):
-    """n271: whether git reads `merge=union` in one attributes line."""
-    got = _attr_line(line)
-    return bool(got) and b"merge=union" in got[1]
+def _attr_lines(path, big=None):
+    """(pattern, state words) of each line git reads in the attributes file at `path`, read
+    without following a link; [] where it is no file to read, `big` where over SIZE_CAP."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return []
+    with os.fdopen(fd, "rb") as fh:
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            return []
+        if st.st_size > SIZE_CAP:
+            return big
+        data = fh.read()
+    lines = data[3 * data.startswith(b"\xef\xbb\xbf"):].split(b"\n")   # git skips a BOM
+    return [got for got in map(_attr_line, lines) if got]
+
+
+def _attr_name(word):
+    return word[1:].split(b"=")[0] if word[:1] in (b"-", b"!") else word.split(b"=")[0]
 
 
 def _attr_line(line):
@@ -1073,18 +1096,29 @@ def _routing(tree, changed, base, which=("filter", "merge")):
         return []
     drivers = {(k.split(".")[0].lower(), ".".join(k.split(".")[1:-1])) for k in keys}
 
-    def attrs(*src, index=None):
-        rc, out, _e = git(tree, "check-attr", *src, "-z", "--stdin", *which, index=index,
-                          inp=b"".join(os.fsencode(a) + b"\0" for a in adds))
-        f = out.split(b"\0")
-        return {(os.fsdecode(f[n]), f[n + 1].decode()): f[n + 2].decode("utf-8", "replace")
-                for n in range(0, len(f) - 2, 3)} if rc == 0 else None
-    now = attrs()
+    now, was = _now_was(tree, adds, base, which)
     if now is None:
         return adds
-    was = (attrs("--source", base) or _base_attrs(tree, base, attrs) if base else None) or {}
     return sorted({p for (p, a), v in now.items() if v != was.get((p, a)) and (
         (a, shown(v)) in drivers or ("unreadable", "") in drivers and v not in ("unspecified", "unset"))})
+
+
+def _check_attrs(tree, paths, which, *src, index=None):
+    rc, out, _e = git(tree, "check-attr", *src, "-z", "--stdin", *which, index=index,
+                      inp=b"".join(os.fsencode(a) + b"\0" for a in paths))
+    f = out.split(b"\0")
+    return {(os.fsdecode(f[n]), f[n + 1].decode()): f[n + 2].decode("utf-8", "replace")
+            for n in range(0, len(f) - 2, 3)} if rc == 0 else None
+
+
+def _now_was(tree, paths, base, which):
+    """`check-attr`'s `which` on `paths` at `tree`, None where git cannot say, and at `base`,
+    {} where git cannot say; the paths go on its standard input, so no list is too long."""
+    now = _check_attrs(tree, paths, which)
+    if now is None:
+        return None, {}
+    attrs = functools.partial(_check_attrs, tree, paths, which)
+    return now, (attrs("--source", base) or _base_attrs(tree, base, attrs) if base else None) or {}
 
 
 def _base_attrs(tree, base, attrs):
@@ -1171,7 +1205,9 @@ def _settle(w, *, state, label, run, key, home, commit_step, shard_type="impleme
             return rec
     else:           # review 2 note 1: a job with no check reads the list as the pin did
         mine = _gate_lines(os.path.join(tree, ".claude", "edit-gates"), follow=False)
-    bad = gated(tree, w["repo"], home, changed, mine=mine) or unions(tree, changed) or _routing(tree, changed, expect or w.get("from_sha"))
+    base = expect or w.get("from_sha")
+    bad = gated(tree, w["repo"], home, changed, mine=mine) or unions(tree, changed, base) \
+        or _routing(tree, changed, base)
     if bad:
         rec.update(commit="refused:gated", refused=bad)
         return rec

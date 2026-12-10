@@ -96,6 +96,73 @@ class UnionLineTest(S.Screen):
         self.check('"n.txt"merge=unions\n', "n.txt", False)
 
 
+# -- tw33 review 1 B3: a macro git reads as `merge=union`, used by a changed attributes file -------
+
+class MacroUnionTest(S.Screen):
+    base_files = {"m.py": "x = 1\n", "n.txt": "n\n",
+                  ".gitattributes": "[attr]u merge=union\n[attr]text merge=union\n"}
+
+    def refused(self, text, probe="sub/x.txt"):
+        self.put("sub/.gitattributes", text)
+        self.put(probe, "x\n")
+        self.assertTrue(self.git("check-attr", "merge", "--", probe, cwd=self.tree)
+                        .endswith(": merge: union"), text)
+        rec = self.settle()
+        self.assertEqual((rec["commit"], rec["refused"]), ("refused:gated", ["sub/.gitattributes"]),
+                         rec)
+
+    def test_b3_a_macro_the_base_defines_is_refused(self):
+        self.refused("* u\n")
+
+    def test_b3_a_known_name_the_base_redefines_as_a_macro_is_refused(self):
+        self.refused("*.txt text\n")
+
+    def test_b3_a_line_that_sets_no_union_still_commits(self):
+        self.put("sub/.gitattributes", "*.md diff\n")
+        self.put("sub/x.md", "x\n")
+        rec = self.settle()
+        self.assertEqual((rec["commit"], rec["refused"]), ("ok", []), rec)
+
+    def test_b3_a_check_attr_that_fails_refuses(self):
+        self.put("sub/.gitattributes", "*.md diff\n")
+        self.put("sub/x.md", "x\n")
+        real = W.git
+
+        def git(path, *args, **kw):
+            if args[:1] == ("check-attr",) and "merge" in args:
+                return 128, b"", "fatal: no"
+            return real(path, *args, **kw)
+        with mock.patch.object(W, "git", git):
+            self.assertEqual(W.unions(self.tree, ["sub/.gitattributes", "sub/x.md"], self.base),
+                             ["sub/.gitattributes"])
+
+
+class MacroElsewhereTest(S.Screen):
+    base_files = {"m.py": "x = 1\n", "n.txt": "n\n",
+                  ".gitattributes": "n.txt merge=union\n[attr]v -diff\n"}
+
+    def test_b3_a_macro_in_info_attributes_is_refused(self):
+        info = self.git("rev-parse", "--git-common-dir", cwd=self.tree)
+        S.put(os.path.join(self.tree, info, "info", "attributes"), "[attr]w merge=union\n")
+        self.put("sub/.gitattributes", "* w\n")
+        self.put("sub/x.txt", "x\n")
+        rec = self.settle()
+        self.assertEqual((rec["commit"], rec["refused"]), ("refused:gated", ["sub/.gitattributes"]),
+                         rec)
+
+    def test_b3_a_union_the_base_sets_still_commits(self):
+        for patch in (mock.patch.object(W, "SIZE_CAP", W.SIZE_CAP), old_git()):
+            with self.subTest(patch=patch), patch:
+                self.put("n.txt", "m\n")
+                self.put("docs/.gitattributes", "*.md linguist-documentation v\n")
+                self.put("docs/a.md", "x\n")
+                rec = self.settle()
+                self.assertEqual(rec["commit"], "ok", rec)
+                self.assertEqual(sorted(rec["paths"]),
+                                 ["docs/.gitattributes", "docs/a.md", "n.txt"])
+                self.git("reset", "-q", "--hard", self.base, cwd=self.tree)
+
+
 # -- n272: the base's routes on a git with no `check-attr --source` -------------------------------
 
 class OldGitRouteTest(S.Screen):
