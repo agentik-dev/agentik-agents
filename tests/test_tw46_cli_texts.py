@@ -95,6 +95,16 @@ class GoneWordsTest(tw40.Base):
                                              "state": "gone"}], []), fid)
         self.assertIsNone(kid.poll())
 
+    def test_n380_a_resumes_helper_note_says_the_same_words(self):
+        # the coordinator's: resume.left's note took the old words for every gone group
+        from apilane import resume as RES
+        notes = [{"label": "a", "note": "kept"}]
+        with mock.patch.object(RES._runs, "left_checks", return_value=[
+                {"run": "c9-01", "pid": 7, "state": "gone"}]):
+            RES.left([], "c9", lambda p: True, notes, {"c9-01": "a"})
+        self.assertEqual(notes[0]["note"], "kept; c9-01's check left process group 7 not "
+                         "signalled: its leader is not proved to be the check's process")
+
 
 if __name__ == "__main__":
     unittest.main()
