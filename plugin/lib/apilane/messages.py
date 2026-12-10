@@ -12,9 +12,10 @@ def money(v):
     """$25 for a whole number of dollars, else $0.41."""
     try:
         v = float(v)
-    except (TypeError, ValueError):
+        whole = v == int(v)
+    except (TypeError, ValueError, OverflowError):  # n376: too large for a float, inf or NaN
         return "$?"
-    return "$%d" % v if v == int(v) and v >= 1 else "$%.2f" % v
+    return "$%d" % v if whole and v >= 1 else "$%.2f" % v
 
 
 def cents(v):
