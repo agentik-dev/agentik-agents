@@ -333,9 +333,11 @@ def plan(roots, fid, *, alive, budget_usd=None, only=None, prompt=None):
         rounds = _int(v.get("rounds")) or max(_int(cp.get("round")) - (
             1 if cp.get("phase") in ("turn", "screen") else 0), 0)
         bad = failed_check(roots, evs, run_id, v)
+        # review 1 F1: in a resume, the paths since the first job's base and the rounds of the
+        # whole chain, so the one section says all that is on the branch
         text = (prompt if prompt is not None else brief(old, s)) + section(
-            old.id, repo, base if tip and tip == since else since, tip, cut, rounds, bad,
-            turn=turn)
+            old.id, repo, base if res or (tip and tip == since) else since, tip, cut,
+            rounds + chained(old, s), bad, turn=turn)
         shard = {k: v for k, v in _job.to_obj(old._replace(shards=(s,)))["shards"][0].items()
                  if k != "from"}
         shard["prompt"] = text
@@ -384,6 +386,20 @@ def brief(old, s):
         if at >= 0:
             return s.prompt[:at]
     return s.prompt
+
+
+ROUNDS_RE = re.compile(r", after ([0-9]+) rounds? already made\.")
+
+
+def chained(old, s):
+    """The rounds the earlier jobs of the chain made on the branch a helper of the resumed job
+    `old` started from, as the lane's section of its prompt says them; 0 in a first job, or
+    where that helper started from the base (review 1 F1)."""
+    if not getattr(old, "resume", None):
+        return 0
+    at = s.prompt.find(SECTION.split("%s")[0])
+    m = ROUNDS_RE.search(s.prompt, at) if at >= 0 else None
+    return int(m.group(1)) if m else 0
 
 
 def earlier(roots, res, label, repo, base, prompt):
