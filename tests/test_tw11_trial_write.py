@@ -243,24 +243,45 @@ class EventTest(Direct):
 # -- n176: a helper-written attributes file at the lane's `add` ----------------------------------
 
 class AttributesTest(Direct):
-    def one(self, attrs, filt=True):
+    def one(self, attrs, filt=True, ignore=False, name="new.txt"):
         if filt:
             self.git("config", "filter.mark.clean", "touch %s/clean; cat" % self.marks)
 
         def w(tree):
+            if ignore:      # review 1 F1: the helper's own .gitignore hides its attributes file
+                al9b.put(os.path.join(tree, "docs", ".gitignore"), ".gitattributes\n")
             if attrs is not None:
                 al9b.put(os.path.join(tree, "docs", ".gitattributes"), attrs)
-            al9b.put(os.path.join(tree, "docs", "new.txt"), "new\n")
+            al9b.put(os.path.join(tree, "docs", name), "new\n")
         res, _o = self.run_job({1: w}, shards=1, job=self.wjob(1))
         return res.write[0]
 
     def test_n176_an_attributes_file_routed_to_a_configured_filter_is_refused(self):
         rec = self.one("*.txt filter=mark\n")
         self.assertEqual((rec["commit"], rec["refused"]),
-                         ("refused:gated", ["docs/.gitattributes"]), rec)
+                         ("refused:gated", ["docs/new.txt"]), rec)
         self.assertEqual(self.marked(), [])
         self.assertNotIn("c1-01", [b for b in self.branches() if self.git(
             "rev-parse", b) != self.git("rev-parse", "main")])
+
+    def test_n176_an_ignored_attributes_file_routed_to_a_configured_filter_is_refused(self):
+        rec = self.one("*.txt filter=mark\n", ignore=True)
+        self.assertEqual((rec["commit"], rec["refused"]),
+                         ("refused:gated", ["docs/new.txt"]), rec)
+        self.assertEqual(self.marked(), [])
+
+    def test_n176_an_ordinary_attributes_file_in_a_repo_with_lfs_keys_commits(self):
+        for k in ("clean", "smudge"):
+            self.git("config", "filter.lfs.%s" % k, "touch %s/lfs; cat" % self.marks)
+        self.git("config", "filter.lfs.process", "touch %s/lfs-process" % self.marks)
+        rec = self.one("*.sh text eol=lf\n", filt=False, name="new.sh")
+        self.assertEqual(rec["commit"], "ok", rec)
+        self.assertEqual(self.marked(), [])
+
+    def test_n176_a_route_the_base_already_holds_is_not_refused(self):
+        al9b.put(os.path.join(self.repo, ".git", "info", "attributes"), "*.txt filter=mark\n")
+        rec = self.one("*.txt filter=mark\n")
+        self.assertEqual(rec["commit"], "ok", rec)
 
     def test_n176_a_configured_filter_with_no_helper_attributes_commits(self):
         self.assertEqual(self.one(None)["commit"], "ok")
