@@ -897,10 +897,17 @@ def watch(roots, word, *, session, since=0, alive=None, clock=time.monotonic, sl
     run = resolve(roots, word, session, alive, "watch")
     fid = run["id"]
     path = os.path.join(run["folder"], _progress.NAME)
-    offset = 0
+    offset, ident = 0, None
     while True:
         run = read(roots, fid) or run
         st = state(run, alive)
+        try:    # n188: an events file made again, or cut, is read from its start
+            f = os.stat(path)
+            if ident is not None and ((f.st_dev, f.st_ino) != ident or f.st_size < offset):
+                offset = 0
+            ident = (f.st_dev, f.st_ino)
+        except OSError:
+            pass
         got, offset = _progress.read(path, offset)
         for obj in got:
             n = obj.get("n")
@@ -926,8 +933,8 @@ def own_bytes(path, limit=OWN_MAX, tail=False):
         return None
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or (st.st_size > limit and not tail):
-            return None
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or (st.st_size > limit and not tail):
+            return None     # n201: a hard link is no file of the run's own
         if tail and st.st_size > limit:
             os.lseek(fd, st.st_size - limit, os.SEEK_SET)
         chunks, left = [], limit + 1
@@ -963,7 +970,8 @@ def _read_own(path, limit=OWN_MAX):
 
 def _regular(path):
     try:
-        return stat.S_ISREG(os.lstat(path).st_mode)
+        st = os.lstat(path)
+        return stat.S_ISREG(st.st_mode) and st.st_nlink == 1    # n201
     except OSError:
         return False
 
@@ -1096,6 +1104,11 @@ def running_helper(roots, fid, view):
     known = helper(roots, {"run": run_id}) if isinstance(run_id, str) else {}
     out = {k: None for k in ENDED_KEYS + RECORD_KEYS}
     out.update((k, known.get(k)) for k in ("turns", "cost_usd", "events_path", "logs"))
+    if view.get("phase") == "done" and isinstance(run_id, str) and "/" not in run_id:
+        # n223: a helper done in a running job reads the proof and commit its record holds
+        rec = _read_own(os.path.join(roots.state, "runs", run_id, "run.json")) or {}
+        out.update((k, rec[k]) for k, kind in (("verify", dict), ("commit", str))
+                   if isinstance(rec.get(k), kind))
     out.update(view)
     if out.get("state") is None:
         out["state"] = "running"
