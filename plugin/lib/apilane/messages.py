@@ -509,7 +509,8 @@ def trial_lines(obj):
         at = " at %s" % t["head"][:7] if t.get("head") else ""
         out = ["trial: branch %s%s, merged %d of %d%s" % (t.get("branch"), at, len(merged), of,
                                                          not_tried),
-               "trial: ended on an error: %s" % control_text(str(t["error"]).split(":", 1)[-1])]
+               "trial: ended on an error: %s" % control_text(  # n260: one space
+                   str(t["error"]).split(":", 1)[-1].lstrip())]
     elif t.get("skipped") and not merged and not conflicts:
         why = "skipped (%s)" % control_text(str(t["skipped"]))
         detail = t.get("keys") or t.get("taken") or t.get("error")
