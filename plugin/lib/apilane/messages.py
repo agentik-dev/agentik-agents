@@ -81,7 +81,7 @@ TEXTS = {
     "resume.from": "%s fanout resume: the base {sha} of job {id} is not in {repo}. Nothing ran; "
                    "the old job's records name a commit this repository no longer holds." % DOOR,
     "resume.done": "%s fanout resume: every helper of job {id} is kept ({kept}). Nothing to "
-                   "resume." % DOOR,
+                   "resume{checks_left_text}." % DOOR,
     "resume.only": "%s fanout resume: {count} helpers of job {id} share the label {label}, and "
                    "--only names one helper. Nothing ran; resume the job without --only." % DOOR,
     "write.from": "%s: {from} is not a local branch of {repo}. Nothing ran; name one in the "
@@ -349,6 +349,11 @@ def _texts(fields):
     out["need_text"] = "" if isinstance(need, (int, float)) and not odd and (
         need <= 0 or cents(need) == "$0.00") else (
         ", under the %s the helpers to resume need" % ("$?" if odd else cents(need)))
+    out["checks_left_text"] = "".join(   # review 1 F1: a group `resume.done` names, as notes do
+        "; %s's check left process group %s%s" % (g.get("run"), g.get("pid"), LEFT.get(
+            g.get("state"), " with its start time changed: not signalled"))
+        for g in (fields.get("checks_left") if isinstance(fields.get("checks_left"), list)
+                  else []) if isinstance(g, dict))
     run, fid = fields.get("running"), fields.get("id")
     if isinstance(run, str) and isinstance(fid, str):   # n287 N3: a helper's job, else the job
         rest = run[len(fid) + 1:]       # n310: the job's id, a dash, any count of digits
@@ -364,6 +369,9 @@ def _texts(fields):
                            ", .claude/worktrees/ not added to .git/info/exclude"}.get(fields.get("exclude"), "")
     return out
 
+
+# The words for a check's group a killed lane left, by its state (`runs.left_checks`).
+LEFT = {"running": " running: a resume that is not a dry run ends it", "ended": ": ended"}
 
 # A field a sentence names only where a refusal gives it: missing, it reads as nothing (al20 R3).
 OPTIONAL = ("writers",)

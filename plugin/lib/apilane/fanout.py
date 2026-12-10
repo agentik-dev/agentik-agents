@@ -1328,9 +1328,16 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
         from apilane import month as _month
         if mark:
             _month.mark(roots, levels(p), now=now)
+        # n210: the check groups the killed lane of the job this one resumes left, ended here
+        from apilane import proc as _proc
+        was = (getattr(job, "resume", None) or {}).get("from")
+        try:
+            left = _runs.left_checks(roots, was, _proc.alive) if _job.ID_RE.match(str(was)) else []
+        except Exception:   # noqa: BLE001 -- a fault here never stops the job
+            left = []
         emit("reserved", fanout=job.id, budget_usd=job.budget_usd,
              day_sum_usd=ledger.day(roots, now=now)["sum_usd"], **({"warn": warned} if warned else {}),
-             **({"late": late} if late else {}))
+             **({"late": late} if late else {}), **({"checks_left": left} if left else {}))
 
         cwd = _runs.cwd_for((ws or [{}])[0].get("repo") or getattr(job, "repo", None),
                             p.get("dirs") or getattr(job, "dirs", None))

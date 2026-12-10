@@ -539,9 +539,23 @@ def fanout_resume(args, roots, lane, parts, stdin, stdout, err, child, dry, yes,
     except _resume.ResumeError as e:
         if e.code != "resume.done":
             raise
+        if e.fields.get("checks_left") and not dry:     # review 1 F1: no lane starts to end it
+            from apilane import runs as _runs
+            try:
+                e.fields["checks_left"] = _runs.left_checks(roots, e.fields["id"], parts.alive)
+            except Exception:   # noqa: BLE001 -- the refusal is said as the plan named it
+                pass
+        text = messages.say(e.code, **e.fields)
         if as_json:
-            fanout_error(stdout, e.code, e.fields)
-        err(messages.say(e.code, **e.fields))
+            obj = error_obj(e.code, e.fields, text)
+            if "checks_left" in e.fields:
+                obj["fields"]["checks_left"] = e.fields["checks_left"]
+            try:
+                stdout.write(json.dumps(obj, sort_keys=True) + "\n")
+                stdout.flush()
+            except (OSError, ValueError):
+                pass
+        err(text)
         return 0
     job = _jobs.from_obj(new)
     return _run_job(job, roots, lane, parts, stdin, stdout, err, child, dry, yes, as_json, detach,
