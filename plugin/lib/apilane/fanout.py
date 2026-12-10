@@ -522,6 +522,7 @@ class _Run(object):
         self.signame = None
         self.closed = False
         self.last_write = 0.0
+        self.last_beat = time.time()    # n246: the beat's own clock, apart from any rewrite
         self.bound_hit = False  # the run passed its bound (al21b R9)
         self.bound_sec = None   # a job with a check: its run ends past this, as a stop ends it
         self.t0 = time.monotonic()
@@ -936,9 +937,9 @@ class _Run(object):
             with self.cond:
                 if self.stop.is_set() or ready():
                     return
-                if time.time() - self.last_write >= BEAT_SEC:
+                if time.time() - self.last_beat >= BEAT_SEC:
                     self.write_live()
-                    beat = True
+                    self.last_beat, beat = self.last_write, True
                 else:
                     beat = False
                     if (time.time() - self.last_write >= CHECK_BEAT_SEC and any(

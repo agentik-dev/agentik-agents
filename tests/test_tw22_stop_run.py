@@ -16,6 +16,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from unittest import mock
@@ -219,6 +220,32 @@ class TrialRaiseTest(tw6.World):
             res, obj = self.run_job(tw6.two())
         self.ends(res, obj)
         self.assertIsNotNone(res.overlap)
+
+
+class BeatTest(al3.Base):
+    """n246: a `beat` every BEAT_SEC, while a helper's check command rewrites the live record each
+    CHECK_BEAT_SEC too."""
+
+    def beats(self, check):
+        job = al3.make_job()
+        said = []
+        state = F._Run(job, al3.make_lane(), self.roots, "sess-1",
+                       lambda e, **f: said.append(e), None, lambda pid: "s", "s")
+        slot = F._Slot(1, job.shards[0], "t1-01", "m")
+        slot.state, slot.check_t0 = "running", (time.monotonic() if check else None)
+        state.slots = [slot]
+        end = time.monotonic() + 1.0
+        with mock.patch.object(F, "BEAT_SEC", 0.3), mock.patch.object(F, "CHECK_BEAT_SEC", 0.05):
+            with state.cond:
+                state.write_live()
+            state.wait(lambda: time.monotonic() >= end)
+        return said.count("beat")
+
+    def test_beats_while_a_check_command_runs(self):
+        self.assertGreaterEqual(self.beats(True), 2)
+
+    def test_beats_with_no_check(self):
+        self.assertGreaterEqual(self.beats(False), 2)
 
 
 if __name__ == "__main__":
