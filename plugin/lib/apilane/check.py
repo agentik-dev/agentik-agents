@@ -59,8 +59,10 @@ faster than a scan can outlive the sweep; the later scans meet it often, not alw
 10 runs at a load near 120, the base 1 of 4).
 
 The output: stdout and stderr merged and read to their end, whatever the size. The first
-megabyte is kept for the log `<run>/log/round-<k>-<n>.log`, the last 16 KB or 200 lines, the
-smaller, for the record's `tail`, cut on a byte bound and decoded as UTF-8 with replacement.
+megabyte is kept for the log `<run>/log/round-<k>-<n>.log` (n357: a tool call's command then has
+it renamed `round-<k>-call-<n>.log`, n its place in the call, by `verify._log_as`; where that
+rename fails it keeps the runner's name), the last 16 KB or 200 lines, the smaller, for the
+record's `tail`, cut on a byte bound and decoded as UTF-8 with replacement.
 The lane's key scan (`classify.holds_secret`, with the key where the caller gives it) reads the
 whole stream as it is read, decoded with replacement, behind a carry across reads one character
 shorter than the longest pattern, so a key across the log's cut, in the middle of a long output or
@@ -1036,13 +1038,16 @@ def start(argv, *, dirs, env=(), memory_mb, home=None, path=None, wrap=None, wal
     finds it; with no `tree` it is empty. The temporary folder, its log among it, is gone on
     return: the output is never shown. N297: where the command left the placeholders as they
     were made, they are kept for the next start of the same `tree` object, which takes them in
-    place of a second build (at the cap a build and its removal take over 2 s)."""
+    place of a second build (at the cap a build and its removal take over 2 s). N352: the folder
+    is `apilane-start-<pid>-*`, so a start ended by a signal it cannot catch leaves one the next
+    start removes (`_sweep_starts`)."""
     kept = _take(tree) if tree else None
     if kept:
         top, scan = kept
     else:
+        _sweep_starts()
         try:
-            top = os.path.realpath(tempfile.mkdtemp(prefix="apilane-start-"))
+            top = os.path.realpath(tempfile.mkdtemp(prefix="apilane-start-%d-" % os.getpid()))
         except OSError:
             return None
         scan = None
@@ -1066,6 +1071,32 @@ def start(argv, *, dirs, env=(), memory_mb, home=None, path=None, wrap=None, wal
             _keep(tree, top, scan)
         else:
             _remove(top)
+
+
+def _sweep_starts():
+    """N352: each `apilane-start-<pid>-*` folder of this account in the temp folder whose pid is
+    gone removed: a start ended by SIGKILL or a default SIGTERM ran no `finally`. A folder of a
+    live pid, of another account, or of another name stays; nothing is raised."""
+    tmp = tempfile.gettempdir()
+    try:
+        names = os.listdir(tmp)
+    except OSError:
+        return
+    for name in names:
+        pid, dash, _rest = name[len("apilane-start-"):].partition("-")
+        if not (name.startswith("apilane-start-") and dash and pid.isdigit()):
+            continue
+        path = os.path.join(tmp, name)
+        try:
+            st = os.lstat(path)
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+                continue
+            os.kill(int(pid), 0)
+            continue        # its owner is alive (or the pid is taken again): it stays
+        except ProcessLookupError:
+            _remove(path)
+        except (OSError, OverflowError, ValueError):
+            continue
 
 
 # n297: `[tree, top, scan]` of the placeholders the last start left, for the next start of `tree`

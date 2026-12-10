@@ -68,7 +68,8 @@ class Server(object):
         return json.loads(line)
 
     def quiet(self, sec=0.5):
-        """No line held and none arrives in `sec` seconds."""
+        """No line held, whole or partial (n359: a partial line is a line begun), and none
+        arrives in `sec` seconds."""
         return not self.buf and not select.select([self.proc.stdout], [], [], sec)[0]
 
 

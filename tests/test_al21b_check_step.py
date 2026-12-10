@@ -25,6 +25,7 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 import test_al20_writers_job as al20  # noqa: E402  (its writers' world and stand-ins)
 import test_al9b_implement as al9b  # noqa: E402
+from apilane import check as CK  # noqa: E402
 from apilane import cli as CLI  # noqa: E402
 from apilane import fanout as F  # noqa: E402
 from apilane import job as J  # noqa: E402
@@ -37,6 +38,7 @@ PIN = os.path.join(HERE, "al21b-no-check.json")
 SH = "/bin/sh"
 GATED = "CLAUDE" + ".md"      # a gated name, spelled so no hook reads this file as its edit
 code_of = al20.code_of
+REAL_START = CK.start         # n351: the harness's stub stands in for this one alone
 
 
 def sh(text):
@@ -96,8 +98,10 @@ class Checks(al20.Writers):
                     check_dirs=lambda d, home: [os.path.realpath(x) for x in d],
                     check_probe=lambda roots, wrap: [],
                     # n293: a pass the probe returns now starts each command; the harness's
-                    # is a stub, so no test starts one but where it names its own
-                    check_start=lambda argv, **k: None)
+                    # is a stub, so no test starts one but where it names its own. N351: only
+                    # while `check.start` is the module's own; a test that patches it gets the
+                    # run's default, which reaches the patch
+                    check_start=(lambda argv, **k: None) if CK.start is REAL_START else None)
         args.update(kw)
         return F.run(job, lane=lane or self.lane(), roots=self.roots, session="sess-1",
                      claude="/bin/false", **args)
