@@ -18,11 +18,11 @@ import json
 import os
 import select
 import shlex
+import shutil
 import signal
 import stat
 import subprocess
 import sys
-import threading
 import time
 import unittest
 from unittest import mock
@@ -40,7 +40,6 @@ from apilane import fanout as F  # noqa: E402
 from apilane import job as J  # noqa: E402
 from apilane import probe as P  # noqa: E402
 from apilane import progress as PROG  # noqa: E402
-from apilane import resume as RES  # noqa: E402
 from apilane import run as RUN  # noqa: E402
 from apilane import runs as RUNS  # noqa: E402
 from apilane import wall as WALL  # noqa: E402
@@ -188,7 +187,7 @@ class Fg(al21b.Checks):
 
     def ended_keys(self, fid="c1"):
         rc, row, err = self.one("status", fid, "--json")
-        return set(json.loads(json.dumps(row))["runs"][0]["helpers"][0])
+        return set(row["runs"][0]["helpers"][0])
 
 
 # == n200: the progress events (al24) ==============================================================
@@ -252,7 +251,7 @@ class BytesTest(unittest.TestCase):
     def setUp(self):
         import tempfile
         self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="tw13-"))
-        self.addCleanup(__import__("shutil").rmtree, self.tmp, True)
+        self.addCleanup(shutil.rmtree, self.tmp, True)
 
     def turn(self, data):
         src = os.path.join(self.tmp, "out.bin")
@@ -325,7 +324,7 @@ class CheckLogTest(al21.Case):
             with open(outside) as fh:
                 self.assertEqual(fh.read(), "OUTSIDE\n")
             os.unlink(target)
-            __import__("shutil").rmtree(os.path.join(self.run_dir, "check"), True)
+            shutil.rmtree(os.path.join(self.run_dir, "check"), True)
 
 
 class WatchSigintTest(Fg):
@@ -354,17 +353,11 @@ class WatchSigintTest(Fg):
 
 def spawn_child(test, argv, alive=False, **popen):
     """This file as the CLI's process on the test's roots and lane."""
-    spec = os.path.join(test.root, "spec.json")
-    roots = test.roots._asdict() if hasattr(test.roots, "_asdict") else vars(test.roots)
-    lane = dict(vars(test.lane()))
-    lane["write_repos"] = list(lane["write_repos"])
-    with open(spec, "w") as fh:
-        json.dump({"roots": roots, "lane": lane, "alive": alive}, fh)
-    return subprocess.Popen([sys.executable, os.path.realpath(__file__), "--child", spec] + argv,
-                            stdin=subprocess.DEVNULL, **popen)
+    return subprocess.Popen(child_prefix(test, alive) + argv, stdin=subprocess.DEVNULL, **popen)
 
 
 def child_prefix(test, alive=False):
+    """The argv that runs this file as the CLI on the test's roots and lane (`--child`)."""
     spec = os.path.join(test.root, "spec.json")
     roots = test.roots._asdict() if hasattr(test.roots, "_asdict") else vars(test.roots)
     lane = dict(vars(test.lane()))
@@ -549,6 +542,154 @@ class ResumedKillTest(al25.Resume):
         self.assertIn("NO-CHECK-SAID", s["prompt"].split("The last check failed")[1])
         # s1, kept by c1, stays kept: the resume key accumulates; c1-r2 kept no one of its own
         self.assertEqual((again["resume"]["kept"], info["kept"]), (["c1-01"], []))
+
+
+# == n225: fanout's harness surface (al26) ========================================================
+
+class ShapeTest(Fg):
+    def test_three_helpers_each_hold_the_ended_helpers_keys(self):
+        rc, _o, err = self.main(self.jobfile(shards=3), "--yes")
+        self.assertEqual(rc, 1, err)
+        rc, row, err = self.one("status", "c1", "--json")
+        hs = row["runs"][0]["helpers"]
+        self.assertEqual([h["label"] for h in hs], ["s1", "s2", "s3"])
+        self.assertEqual([h["state"] for h in hs], ["ok", "ok", "ok"])
+        self.assertEqual([h["verify"]["proof"] for h in hs], ["verified", "unverified", "verified"])
+        self.assertEqual(len({frozenset(h) for h in hs}), 1)
+
+    def test_a_stopped_and_a_killed_jobs_helpers_hold_the_same_keys(self):
+        self.main(self.jobfile(), "--yes")
+        keys = self.ended_keys()
+        self.main(self.jobfile(jobs=1, fid="c2"), "--yes", stop_in="s1")
+        rc, row, err = self.one("status", "c2", "--json")
+        self.assertEqual(row["runs"][0]["state"], "ended")
+        s1, s2 = row["runs"][0]["helpers"]
+        self.assertEqual((s1["state"], set(s1)), ("failed", keys))
+        # the helper the stop left unstarted: its write record is a skipped one's, with no
+        # `check` and two keys of its own (said in the row's hand-back)
+        self.assertEqual(s2["state"], "skipped")
+        self.assertEqual(set(s2) ^ keys, {"check", "branch_left", "error"})
+        self.main(self.jobfile(fid="c3"), "--yes")
+        self.lose("c3", "c3-02")
+        rc, row, err = self.one("status", "c3", "--json")
+        self.assertEqual(row["runs"][0]["state"], "lost")
+        for h in row["runs"][0]["helpers"]:
+            self.assertEqual(keys - set(h), set(), h["label"])     # the cut one adds its phase
+
+    def test_an_r2_with_a_kept_helper_reads_both(self):
+        self.main(self.jobfile(), "--yes")
+        keys = self.ended_keys()
+        rc, end, err = self.one("resume", "c1", "--yes", "--json")
+        rc, row, err = self.one("status", "c1-r2", "--json")
+        self.assertEqual(rc, 0, err)
+        hs = row["runs"][0]["helpers"]
+        self.assertEqual([(h["label"], h["state"]) for h in hs], [("s2", "ok")])
+        self.assertEqual(set(h for h in keys) - set(hs[0]), set())
+        rc, obj, err = self.one("wait", "c1-r2", "--json")
+        self.assertEqual((rc, obj["resumed_from"], obj["trial"]["merged"]), (0, "c1", ["c1-01", "c1-r2"]))
+
+    def test_a_record_in_mains_shape_is_read_by_each_verb(self):
+        """The keys al24 to al26 added taken out of every record, `job.json` and the events gone:
+        a job a build before them ran."""
+        self.main(self.jobfile(), "--yes")
+        keys = self.ended_keys()
+        folder = RUNS.folder(self.roots, "c1")
+        for name in (PROG.NAME, "job.json"):
+            os.unlink(os.path.join(folder, name))
+        end = RUNS._read_own(os.path.join(folder, "fanout.json"))
+        for k in ("overlap", "trial", "resumed_from", "resumed_as"):
+            end.pop(k, None)
+        RUNS.write(self.roots, "c1", "fanout.json", end)
+        for run in ("c1-01", "c1-02"):
+            path = os.path.join(self.roots.state, "runs", run, "run.json")
+            rec = RUNS._read_own(path)
+            for k in ("stream", "checkpoint", "turns_sum", "from", "from_sha", "base_sha",
+                      "session_id"):
+                rec.pop(k, None)
+            RUN._write_json(path, rec)
+        for argv in (["status", "c1", "--json"], ["wait", "c1", "--json"]):
+            rc, obj, err = self.one(*argv)
+            self.assertEqual(rc, 1 if argv[0] == "wait" else 0, (argv, err))
+            hs = obj["helpers"] if argv[0] == "wait" else obj["runs"][0]["helpers"]
+            self.assertEqual([set(h) for h in hs], [keys, keys])
+        rc, out, err = self.main("watch", "c1", "--json")
+        self.assertEqual((rc, out), (1, ""), err)
+        rc, plan, err = self.one("resume", "c1", "--dry-run", "--json")
+        self.assertEqual(rc, 2, err)
+        self.assertEqual(plan["code"], "run.path")
+
+
+class ProbesTest(Fg):
+    """`plan --json`'s `probes` where the record's writer's or check's pass failed."""
+
+    def record(self, **parts):
+        os.makedirs(self.roots.state, exist_ok=True)
+        with open(os.path.join(self.roots.state, "probe.json"), "w") as fh:
+            json.dump(dict(dict(schema=P.SCHEMA, format=P.FORMAT, cli_version="9.9.9",
+                                ok=True), **parts), fh)
+
+    def probes(self):
+        rc, obj, err = self.one("plan", self.jobfile(), "--json")
+        return obj["plan"]["probes"]
+
+    def test_a_failed_writer_pass_and_a_failed_check_pass_read_failed(self):
+        from apilane import types as T
+        wt = T.TYPES["implement"]
+        checks = [{"name": n, "ok": n != "write"} for n in P.WRITER_CHECKS]
+        self.record(writer={"version": "9.9.9", "type": wt.name, "tools": sorted(wt.tools),
+                            "format": P.FORMAT, "checks": checks, "ok": False})
+        self.assertEqual(self.probes()["writer"], "failed")
+        self.record(check={"platform": sys.platform, "backend": WALL.backend(),
+                           "version": P.plugin_version(), "ok": False,
+                           "checks": [{"name": n, "ok": n != "net"} for n in P.CHECK_CHECKS]})
+        got = self.probes()
+        self.assertEqual((got["check"], got["writer"]), ("failed", "owed"))
+
+
+class SkillOrderTest(Fg):
+    """The skill's command lines in order, each run as written on a temp home: the start a real
+    detached child (this file), the rest in this process on the stand-in lane."""
+
+    def test_the_skills_lines_run_in_order(self):
+        with open(SKILL) as fh:
+            lines = __import__("test_al26_harness_surface").skill_lines(fh.read())
+        job = self.jobfile()
+        prompt = os.path.join(self.root, "brief.txt")
+        put_file(prompt, "the next step\n")
+        words = {"JOB": job, "ID": "c1", "TYPE": "implement", "LABEL": "s2", "N": "5",
+                 "FILE": prompt, "SEC": "60"}
+        prefix = child_prefix(self)
+        got = []
+        for line in lines:
+            argv = [words.get(w, w) for w in shlex.split(line)][2:]
+            if argv[1:2] == ["wait"]:
+                argv = [a if a != "540" else "60" for a in argv]
+            rc, out, err = self.main(*argv[1:], alive=pid_alive, child=prefix)
+            got.append((argv[1] if argv[1] != job else "start", rc))
+            if argv[1] == job:
+                until(lambda: os.path.exists(os.path.join(RUNS.folder(self.roots, "c1"),
+                                                          "fanout.json")), 60)
+            for ln in out.splitlines() if "--json" in argv else ():
+                json.loads(ln)
+        self.assertEqual(got, [("example", 0), ("plan", 0), ("start", 0), ("wait", 1),
+                               ("watch", 1), ("status", 0), ("resume", 0), ("resume", 0),
+                               ("diff", 0)])
+        first = RUNS.read(self.roots, "c1")
+        self.assertNotEqual(first["start"]["pid"], os.getpid(), "the job ran in the child")
+        self.assertTrue(until(lambda: not pid_alive(first["start"]["pid"]), 30), "the child ended")
+        import gc
+        import warnings
+        with warnings.catch_warnings():     # the verb's own handle on the child it detached
+            warnings.simplefilter("ignore", ResourceWarning)
+            gc.collect()
+        self.assertEqual([s["label"] for s in first["end"]["shards"]], ["s1", "s2"])
+        rc, obj, err = self.one("wait", "c1-r2", "--json")
+        self.assertEqual((rc, [h["label"] for h in obj["helpers"]]), (0, ["s2"]), err)
+
+
+def put_file(path, text):
+    with open(path, "w") as fh:
+        fh.write(text)
 
 
 if __name__ == "__main__":
