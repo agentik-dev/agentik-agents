@@ -1047,6 +1047,8 @@ class _Run(object):
     def _work_steps(self, slot, run_shard, kwargs):
         raw = error = None
         with self.cond:     # n290: a stop that came before this thread starts no turn
+            if slot.result is not None:     # n305: the stop's bound ended it; ended once only
+                return
             skip = self.stop.is_set() and not slot.booked
             slot.booked, slot.begun = slot.booked or skip, not skip
         if skip:
