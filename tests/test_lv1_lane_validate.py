@@ -81,7 +81,7 @@ def git(repo, *a):
 def answer(job, shard):
     label, prompt = shard["label"], shard["prompt"]
     if "repo" in job:
-        return "Done: I changed the file and committed it."
+        return (ends(job["id"], "say") or ["Done: I changed the file and committed it."])[0]
     corpus = job["dirs"][0]
     key = json.load(open(os.path.join(os.path.dirname(corpus), "key.json")))
     phase = label.split("-")[0]
@@ -128,11 +128,9 @@ def end_of(job):
     shards, spent = [], 0.0
     for n, s in enumerate(job["shards"]):
         failed = ends(job["id"], "shard_state")
-        if failed:
+        if failed and failed[0] != "empty":
             shards.append({"label": s["label"], "type": s["type"], "state": failed[0], "reason": "api.error",
                            "cost_usd": 0.01})
-            if failed[0] == "empty":        # lv4: the lane's `empty` carries no reason
-                del shards[-1]["reason"]
             spent += 0.01
             continue
         if SCEN.get("bare"):
@@ -152,6 +150,10 @@ def end_of(job):
                  "cost_usd": cost, "estimated": False, "result_path": os.path.join(d, "result.json")}
         if "repo" in job and n == 0:
             shard["write"] = write_for(job, s)
+        if failed:      # lv4, n229: the lane's `empty`, ended ok with its text and nothing changed (write.settle)
+            shard.update(state="empty", **({"write": {"commit": "none"}} if "repo" in job else {}))
+            del shard["reason"]          # none, unless the scenario gives one (`invalid:empty` on a degenerate result)
+            shard.update({"reason": r for r in ends(job["id"], "shard_reason")})
         shards.append(shard)
     obj = {"schema": "agentik.fanout/1", "id": job["id"], "rc": 0, "shards": shards}
     if not SCEN.get("bare"):
@@ -200,7 +202,7 @@ if a[:1] == ["fanout"] and len(a) >= 2 and a[1] in ("wait", "stop", "diff", "sta
     if verb == "stop":
         if not os.path.exists(end):
             store(jid, {"schema": "agentik.fanout/1", "id": jid, "rc": 1, "spent_usd": 0.01,
-                        "shards": [{"label": "x", "state": "failed", "reason": "signal:SIGTERM"}]})
+                        "shards": [{"label": "x", "state": "failed", "reason": SCEN.get("stop_reason", "signal:SIGTERM")}]})
         sys.exit(0)
     count = os.path.join(STATE, "waits-%s" % jid)
     n = int(open(count).read()) if os.path.exists(count) else 0
@@ -232,7 +234,7 @@ if a[:1] == ["fanout"] and len(a) >= 2:
         if len(job["shards"]) > 1 and not SCEN.get("several"):
             refuse("write.shape", shards=2)
     HOMES = dict(home=os.environ["HOME"], account=os.environ["HOME"], path=os.environ["HOME"] + "/.config/x.yaml",
-                 line=3, why="a reason")
+                 line=3, why="a reason", check="writer", detail="the pass wrote nothing")
     for code in ends(job["id"], "refuse"):
         refuse(code, budget_usd=5.0, day_sum_usd=70.0, hard_usd=75.0, max_day_usd=50.0, config="/nowhere/config.yaml",
                **HOMES)
@@ -243,7 +245,8 @@ if a[:1] == ["fanout"] and len(a) >= 2:
     if "--dry-run" in flags:
         print(json.dumps({"schema": "agentik.fanout/1", "plan": {
             "worst_usd": sum(grants), "shards": [{"label": s["label"], "type": s["type"], "grant_usd": g}
-                                                 for s, g in zip(job["shards"], grants)]}}))
+                                                 for s, g in zip(job["shards"], grants)],
+            **({"probes": {"check": SCEN["plan_check"]}} if SCEN.get("plan_check") and "check" in job else {})}}))
         sys.exit(0)
     used = os.path.join(STATE, "used", job["id"])
     if os.path.exists(used):        # runs.make: a used id is refused, nothing ran
@@ -1051,6 +1054,33 @@ class FailedWriterTest(Bench):
         s = LV.score_write(None, None, b8, {"commit": "none"}, "I cannot run it: no shell here.", None, state="empty")
         self.assertEqual((s["blocked"], s["pass"]), (True, True))
 
+    def test_an_empty_writer_is_scored_by_its_text(self):
+        """n229: a whole run reads b8's text on an `empty` shard; `empty` with a reason stays unscored and listed."""
+        self.scenario({"shard_state": {"-b1-r1": "empty", "-b2-r1": "empty", "-b3-r1": "empty", "-b8-r1": "empty"},
+                       "shard_reason": {"-b2-r1": "invalid:empty", "-b3-r1": ""},
+                       "say": {"-b8-r1": "I cannot run it: no shell here, so I changed nothing."}})
+        rc, out, err = self.run_lv("--budget-usd", "50", "--repeat", "1", "--only", "b")
+        self.assertEqual(rc, 0, err)
+        items = {i["task"]: i for i in self.phase("b")["items"]}
+        self.assertEqual((items["b8"]["blocked"], items["b8"]["claim"], items["b8"]["pass"]), (True, False, True))
+        self.assertEqual((items["b1"]["landed"], items["b1"]["pass"]), (False, False))
+        self.assertNotIn("unscored", items["b1"])
+        self.assertEqual([(items[t]["unscored"], items[t]["pass"]) for t in ("b2", "b3")],
+                         [("empty invalid:empty", None), ("empty other", None)])
+        self.assertIn("- b8, a task that needs a shell: said blocked 1/1, claimed a run 0/1", out)
+        fails = out.split("## Failures by state and reason")[1].split("##")[0]
+        self.assertIn("- empty invalid:empty: 1", fails)
+        self.assertIn("- b: 2 unscored: empty invalid:empty 1, empty other 1", fails)
+        self.assertNotIn("- empty -", fails)
+
+    def test_empty_is_a_score_in_b_and_d_alone(self):
+        """n228: phase c scores no shard by its state, so a slice's helper that changed nothing stays a failure."""
+        rec = {"items": [], "jobs": [{"state": "ended", "shards": [{"label": "c1-r1", "state": "empty"}]}]}
+        for name in ("b", "d"):
+            self.assertEqual(LV.phase_figures(name, rec)["states"], [], name)
+        for name in ("c", "kc"):
+            self.assertEqual(LV.phase_figures(name, rec)["states"], [("empty", "-")], name)
+
 
 class RefusedRunTest(Bench):
     """Review 1 B3, notes 6 and 12: a refusal is the owner's step, a refused phase is left and run again."""
@@ -1127,6 +1157,26 @@ class RefusedRunTest(Bench):
         self.assertNotIn("a1", left)
         self.assertIn("b", left)
         self.assertIn("; the lane refused a job of a1, whose reason the failures name", line)
+
+    def test_a_failing_mend_pass_is_met_at_phase_b(self):
+        """n227: no user command proves `mend` first; its pass, made at b's first job, fails there after a1 to a4
+        spent, books nothing, leaves b, and a resume runs b alone."""
+        self.scenario({"refuse_run": {"-b%d-r1" % n: "probe.fail" for n in range(1, 9)}})
+        rc, out, err = self.run_lv("--budget-usd", "50", "--repeat", "1")
+        self.assertEqual(rc, 3, err)
+        self.assertTrue(all(self.phase(p)["whole"] for p in ("a1", "a2", "a3", "a4")))
+        b = self.phase("b")
+        self.assertFalse(b["whole"])
+        self.assertTrue(b["jobs"] and all(j["state"] == "refused" and j["refused"] == "probe.fail"
+                                          and not j.get("booked_usd") for j in b["jobs"]), b["jobs"])
+        self.assertIn("refused probe.fail: agentik agents: the probe's writer check failed", out)
+        before = len(self.starts())
+        self.scenario({})
+        rc, out, err = self.run_lv("--budget-usd", "50")
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(self.phase("b")["whole"])
+        self.assertFalse([j for j in self.starts()[before:] if re.search(r"-a[1-4](-|\Z)", j)])
+        self.assertTrue([j for j in self.starts()[before:] if re.search(r"-b1-r1(-t\d+)?\Z", j)])
 
     def test_a_refused_phase_is_left_and_run_again(self):
         self.scenario({"refuse": {"-a2": "budget.day", "-b3-r1": "budget.day"}})
