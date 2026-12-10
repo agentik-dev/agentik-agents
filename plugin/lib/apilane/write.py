@@ -828,6 +828,17 @@ def ignored_gits(tree, ignored):
     return bad
 
 
+def _routing(tree, changed):
+    """n176: the attributes files among `changed`, there now, where the configuration git reads
+    at `tree` names a filter's command or a merge driver (as the trial reads it, N4)."""
+    attrs = sorted(r for r in changed if _fold(r.rsplit("/", 1)[-1]) == ".gitattributes"
+                   and os.path.lexists(os.path.join(tree, r)))
+    if not attrs:
+        return []
+    from apilane import trial as _trial
+    return attrs if _trial.routed(tree) else []
+
+
 def settle(w, *, state, label, run, key=None, home=None, commit_step=None, kind="implement",
            lock=None, split=False, expect=None, skip=None, check=None):
     """After the shard (R10, R11): the record R12 names. A refused run commits nothing and
@@ -841,7 +852,9 @@ def settle(w, *, state, label, run, key=None, home=None, commit_step=None, kind=
     commit is made onto (review 2 B2). `skip`, the paths a check tool's call made in the turn
     (al22 review 2 B3), are left out of the listing as if absent; None leaves it as it was.
     `check`, the last check's result where the shard has a check (al25 R2), ends the message's
-    second line."""
+    second line. An attributes file among the
+    changed paths, where the tree's configuration names a filter's command or a merge driver, is
+    `refused:gated` (n176: the lane's `add` would run that command on the helper's files)."""
     return _shown_rec(_settle(w, state=state, label=label, run=run, key=key, home=home,
                               commit_step=commit_step, shard_type=kind, lock=lock, split=split,
                               expect=expect, skip=skip, check=check))
@@ -885,7 +898,7 @@ def _settle(w, *, state, label, run, key, home, commit_step, shard_type="impleme
             return rec
     else:           # review 2 note 1: a job with no check reads the list as the pin did
         mine = _gate_lines(os.path.join(tree, ".claude", "edit-gates"), follow=False)
-    bad = gated(tree, w["repo"], home, changed, mine=mine)
+    bad = gated(tree, w["repo"], home, changed, mine=mine) or _routing(tree, changed)
     if bad:
         rec.update(commit="refused:gated", refused=bad)
         return rec

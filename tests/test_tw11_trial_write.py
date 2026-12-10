@@ -238,5 +238,34 @@ class EventTest(Direct):
                          (["c1-01", "c1-02"], ["def f():"], True), over[0])
 
 
+# -- n176: a helper-written attributes file at the lane's `add` ----------------------------------
+
+class AttributesTest(Direct):
+    def one(self, attrs, filt=True):
+        if filt:
+            self.git("config", "filter.mark.clean", "touch %s/clean; cat" % self.marks)
+
+        def w(tree):
+            if attrs is not None:
+                al9b.put(os.path.join(tree, "docs", ".gitattributes"), attrs)
+            al9b.put(os.path.join(tree, "docs", "new.txt"), "new\n")
+        res, _o = self.run_job({1: w}, shards=1, job=self.wjob(1))
+        return res.write[0]
+
+    def test_n176_an_attributes_file_routed_to_a_configured_filter_is_refused(self):
+        rec = self.one("*.txt filter=mark\n")
+        self.assertEqual((rec["commit"], rec["refused"]),
+                         ("refused:gated", ["docs/.gitattributes"]), rec)
+        self.assertEqual(self.marked(), [])
+        self.assertNotIn("c1-01", [b for b in self.branches() if self.git(
+            "rev-parse", b) != self.git("rev-parse", "main")])
+
+    def test_n176_a_configured_filter_with_no_helper_attributes_commits(self):
+        self.assertEqual(self.one(None)["commit"], "ok")
+
+    def test_n176_an_attributes_file_with_no_configured_command_commits(self):
+        self.assertEqual(self.one("*.txt text\n", filt=False)["commit"], "ok")
+
+
 if __name__ == "__main__":
     unittest.main()
