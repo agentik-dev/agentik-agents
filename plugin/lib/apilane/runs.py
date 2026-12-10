@@ -940,7 +940,7 @@ def _swept(path, name, alive, now):
 
 
 def _sweep(roots, alive, now):
-    from apilane import report
+    from apilane import check as _check, report
     for kind, name in ((FOLDER, "start.json"), ("runs", "run.json")):
         base = os.path.join(roots.state, kind)
         try:
@@ -951,6 +951,17 @@ def _sweep(roots, alive, now):
             path = os.path.join(base, n)
             if not n.startswith(".") and _swept(path, name, alive, now):
                 shutil.rmtree(path, True)
+        for n in names if kind == "runs" else ():
+            # n377: a check's group record beside a run folder goes once that folder is gone and
+            # the record is a week old; a live run writes and removes it while its check runs
+            m = re.match(r"\.(.+)\.%s\Z" % re.escape(_check.GROUP), n)
+            path = os.path.join(base, n)
+            try:
+                old = m and now - os.lstat(path).st_mtime > WEEK
+            except OSError:
+                old = False
+            if old and not os.path.lexists(os.path.join(base, m.group(1))):
+                _unlink(path)
     base = os.path.join(roots.state, "live")
     try:
         sessions = os.listdir(base)
