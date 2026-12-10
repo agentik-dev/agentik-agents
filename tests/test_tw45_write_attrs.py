@@ -6,12 +6,16 @@ before any `check-attr` opens it, so the settle never stalls to the timeout on o
 open, and `unions()` reads none; a tracked one still stalls the listing's `git status` first.
 n382, the order: `unions()` and `_routing` come before `kinds`, so a link in place of an
 attributes file is read as gone there and refused by its kind after. n384, `_less_index` takes
-the empty index by a failed `rev-parse`'s own code, never by the copy's error.
+the empty index by a failed `rev-parse`'s own code, never by the copy's error. n385, a cone-mode
+sparse checkout with a sparse index: `_less_index` builds its index from it, and the deleted or
+emptied file's `ls-tree` reads the paths outside the cone.
 
 Run as `python3 tests/test_tw45_write_attrs.py [Class]`. Every repo a throwaway in a temp
 folder, every key made up; no turn and no check runs. Stdlib, 3.9.
 """
+import hashlib
 import os
+import re
 import sys
 import time
 import unittest
@@ -26,6 +30,11 @@ import test_tw14_screen as S  # noqa: E402  (its throwaway repo and worktree)
 W = S.W
 BASE = {"m.py": "x = 1\n", ".gitattributes": "[attr]u merge=union\n*.txt merge=union\n",
         "sub/.gitattributes": "*.txt -merge\n", "sub/x.txt": "x\n"}
+
+
+def git_version():
+    out = S.subprocess.run(["git", "--version"], capture_output=True, text=True).stdout
+    return tuple(int(n) for n in re.findall(r"\d+", out)[:2])
 
 
 # -- n383: a FIFO in place of an attributes file -----------------------------------------------
@@ -120,6 +129,53 @@ class LessIndexRcTest(S.Screen):
         os.mkdir(d)
         self.assertEqual(W._less_index(self.tree, ["sub/.gitattributes"], d),
                          os.path.join(d, "index"))
+
+
+# -- n385: a cone-mode sparse checkout with a sparse index ---------------------------------------
+
+class SparseIndexTest(S.Screen):
+    """`core.attributesFile` sets `merge=union` and the top file unsets it; the cone is `in`."""
+    base_files = {"m.py": "x = 1\n", ".gitattributes": "*.txt -merge\n", "in/a.md": "a\n",
+                  "out/x.txt": "x\n"}
+
+    def setUp(self):
+        super().setUp()
+        S.put(os.path.join(self.d, "attrs"), "*.txt merge=union\n")
+        self.git("config", "core.attributesFile", os.path.join(self.d, "attrs"))
+        self.git("sparse-checkout", "set", "--cone", "--sparse-index", "in", cwd=self.tree)
+        self.assertFalse(os.path.lexists(os.path.join(self.tree, "out")))
+        self.assertIn("out/", self.git("ls-files", "--sparse", cwd=self.tree).split("\n"))
+
+    def index_sum(self):
+        p = os.path.join(self.tree, self.git("rev-parse", "--git-path", "index", cwd=self.tree))
+        with open(p, "rb") as fh:
+            return hashlib.sha256(fh.read()).hexdigest()
+
+    def test_less_index_is_built_from_a_sparse_index(self):
+        before = self.index_sum()
+        d = os.path.join(self.d, "less")
+        os.mkdir(d)
+        self.assertEqual(W._less_index(self.tree, [".gitattributes"], d), os.path.join(d, "index"))
+        self.assertEqual(self.index_sum(), before)
+
+    def test_emptying_the_top_file_reads_a_path_outside_the_cone(self):
+        self.put(".gitattributes", "")
+        self.assertEqual(W.unions(self.tree, [".gitattributes"], self.base), [".gitattributes"])
+        rec = self.settle()
+        self.assertEqual((rec["commit"], rec["refused"]), ("refused:gated", [".gitattributes"]),
+                         rec)
+        self.assertEqual(self.branch_head(), self.base)
+
+
+class SparseIndexEntryTest(SparseIndexTest):
+    """A file inside the left-out folder unsets it again: git 2.45 reads it from the sparse
+    directory entry; an older git reads none there, so the read refuses (the docstring's limit)."""
+    base_files = dict(SparseIndexTest.base_files, **{"out/.gitattributes": "*.txt -merge\n"})
+
+    def test_emptying_the_top_file_reads_a_path_outside_the_cone(self):
+        self.put(".gitattributes", "")
+        want = [] if git_version() >= (2, 45) else [".gitattributes"]
+        self.assertEqual(W.unions(self.tree, [".gitattributes"], self.base), want)
 
 
 if __name__ == "__main__":
