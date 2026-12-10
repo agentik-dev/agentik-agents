@@ -216,6 +216,22 @@ class CancelTest(Lane):
         self.assertEqual((self.ran, self.serve.calls), ([[0], [1]], 2))
 
 
+# -- n204, the pickup half -----------------------------------------------------------------------
+class PickupTest(Lane):
+    def test_the_wait_before_the_pickup_does_not_count_against_the_turn(self):
+        self.serve.work = lambda idx, stop, n, *a: (time.sleep(0.1), ("ran", False))[1]
+        spent = self.serve.tick()
+        request(self.dir, 1)
+        time.sleep(0.4)             # the request waits for the next tick
+        spent += self.serve.tick()
+        self.assertTrue(wait_for(lambda: response(self.dir, 1) is not None))
+        self.serve.thread.join()
+        spent += self.serve.tick()
+        self.assertGreater(spent, 0.45)     # the 0.4 s wait and the 0.1 s call
+        self.assertLess(spent, 1.5)
+        self.assertEqual(self.serve.tick(), 0.0)
+
+
 # -- n181 --------------------------------------------------------------------------------------
 class RpcTest(unittest.TestCase):
     def setUp(self):

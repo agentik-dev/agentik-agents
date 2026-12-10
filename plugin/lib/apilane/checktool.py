@@ -270,7 +270,7 @@ class Serve(object):
         self.ended = None
         self.active = None      # when the running call began, or None
         self.banked = 0.0
-        self.last = clock()
+        self.last = self.prev = clock()     # this tick's time and the one before it
 
     def turn(self):
         """Before a turn: `<run>/tool/` cleared and made again, the config file written; the
@@ -294,6 +294,7 @@ class Serve(object):
             self.calls, self.expected, self.seen = 0, 1, set()
             self.ended, self.active, self.banked, self.last = threading.Event(), None, 0.0, \
                 self.clock()
+            self.prev = self.last
         return {"tick": self.tick, "mcp": path}
 
     def tick(self):
@@ -304,7 +305,7 @@ class Serve(object):
             spent, self.banked = self.banked, 0.0
             if self.active is not None:
                 spent += now - max(self.active, self.last)
-            self.last = now
+            self.prev, self.last = self.last, now
         if self.fd is not None and self.ended is not None and not self.ended.is_set():
             self._scan()
         return max(0.0, spent)
@@ -339,7 +340,7 @@ class Serve(object):
             if n in self.seen:
                 continue
             try:
-                os.stat(name, dir_fd=self.fd, follow_symlinks=False)
+                st = os.stat(name, dir_fd=self.fd, follow_symlinks=False)
             except OSError:
                 continue
             self.seen.add(n)
@@ -378,14 +379,16 @@ class Serve(object):
                 self._answer(n, nonce, "refused: commands: a list of indexes from 0 to %d, or "
                              "none for all" % (len(self.shown) - 1))
                 continue
-            self._start(n, nonce, idx)
+            self._start(n, nonce, idx, st.st_mtime)
 
-    def _start(self, n, nonce, idx):
+    def _start(self, n, nonce, idx, mtime=None):
         ended, cancel = self.ended, threading.Event()
         deadline = time.monotonic() + LIMIT_SEC     # B1: the call's whole time, from its arrival
         self.running = (n, nonce, cancel)
-        with self.lock:
-            self.active = self.clock()
+        with self.lock:     # n204: dated from its pickup, and the wait before it is banked
+            self.active = self.last
+            if mtime is not None:   # from the request's write, never before the tick before
+                self.banked += min(max(0.0, time.time() - mtime), self.last - self.prev)
 
         def go():
             got = None
