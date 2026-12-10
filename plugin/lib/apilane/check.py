@@ -68,6 +68,7 @@ across two reads is seen; the kept head and tail are scanned again before either
 returned. On a hit the record reads `cut` `leak`, with no tail and no log.
 """
 
+import atexit
 import errno
 import os
 import platform
@@ -1013,16 +1014,25 @@ def start(argv, *, dirs, env=(), memory_mb, home=None, path=None, wrap=None, wal
     worktree holds an empty placeholder for each `(mode, path)` of `tree`, the paths tracked at
     the job's base (`_placeholders`), so a command that runs a repo's script by a relative path
     finds it; with no `tree` it is empty. The temporary folder, its log among it, is gone on
-    return: the output is never shown."""
+    return: the output is never shown. N297: where the command left the placeholders as they
+    were made, they are kept for the next start of the same `tree` object, which takes them in
+    place of a second build (at the cap a build and its removal take over 2 s)."""
+    kept = _take(tree) if tree else None
+    if kept:
+        top, scan = kept
+    else:
+        try:
+            top = os.path.realpath(tempfile.mkdtemp(prefix="apilane-start-"))
+        except OSError:
+            return None
+        scan = None
+    worktree, run_dir = os.path.join(top, "tree"), os.path.join(top, "run")
     try:
-        top = os.path.realpath(tempfile.mkdtemp(prefix="apilane-start-"))
-    except OSError:
-        return None
-    try:
-        worktree, run_dir = os.path.join(top, "tree"), os.path.join(top, "run")
-        os.mkdir(worktree, 0o700)
+        if not kept:
+            os.mkdir(worktree, 0o700)
+            _placeholders(worktree, tree)
+            scan = _scan(worktree) if tree else None
         os.mkdir(run_dir, 0o700)
-        _placeholders(worktree, tree)
         recs = run([list(argv)], worktree=worktree, run_dir=run_dir, dirs=dirs, env=env,
                    wall_sec=wall_sec, memory_mb=memory_mb, round_no=1, wrap=wrap, home=home,
                    path=path, grace_sec=1, python=python)
@@ -1030,7 +1040,61 @@ def start(argv, *, dirs, env=(), memory_mb, home=None, path=None, wrap=None, wal
     except (CheckError, OSError):
         return None
     finally:
-        _remove(top)
+        if scan is not None:
+            shutil.rmtree(run_dir, True)
+        if scan is not None and not os.path.lexists(run_dir) and _scan(worktree) == scan:
+            _keep(tree, top, scan)
+        else:
+            _remove(top)
+
+
+# n297: `[tree, top, scan]` of the placeholders the last start left, for the next start of `tree`
+_KEPT = []
+_KEPT_LOCK = threading.Lock()
+
+
+def _scan(worktree):
+    """N297: `(path, mode, size)` of each entry under `worktree`, sorted; None where one is not
+    read."""
+    out, faults = [], []
+    for here, folders, files in os.walk(worktree, onerror=faults.append):
+        for name in folders + files:
+            try:
+                st = os.lstat(os.path.join(here, name))
+            except OSError:
+                return None
+            out.append((os.path.join(here, name), st.st_mode, st.st_size))
+    return None if faults else sorted(out)
+
+
+def _take(tree):
+    """N297: the kept `(top, scan)` where it was made for `tree`, the same object, else None; a
+    kept folder of another tree is removed. A folder taken is no longer kept, so two starts at
+    once never share one."""
+    with _KEPT_LOCK:
+        kept = list(_KEPT)
+        del _KEPT[:]
+    if kept and kept[0] is tree:
+        return kept[1], kept[2]
+    if kept:
+        _remove(kept[1])
+    return None
+
+
+def _keep(tree, top, scan):
+    with _KEPT_LOCK:
+        old = list(_KEPT)
+        _KEPT[:] = [tree, top, scan]
+    if old:
+        _remove(old[1])
+
+
+def _drop_kept():
+    """N297: the kept folder removed; run at the process's exit."""
+    _take(None)
+
+
+atexit.register(_drop_kept)
 
 
 def _remove(top):
