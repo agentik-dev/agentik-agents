@@ -15,7 +15,11 @@ Run as `python3 tests/test_tw38_attr_sources.py [Class]`. Every repo a throwaway
 folder, every key made up; no turn and no check runs. Stdlib, 3.9.
 """
 import os
+import shutil
+import subprocess
 import sys
+import tempfile
+import time
 import unittest
 
 sys.dont_write_bytecode = True
@@ -137,6 +141,35 @@ class OverlapRawTest(S.Screen):
             {"branch": "c2", "head": "0" * 40, "paths": rec["paths"]}])
         self.assertEqual([(f["path"], f["helpers"]) for f in got["files"]],
                          [("a\\u200bb.txt", ["c1", "c2"])], got)
+
+
+# -- n332: `lost()` on an unborn HEAD ---------------------------------------------------------
+
+class UnbornLostTest(unittest.TestCase):
+    def git(self, *a):
+        return subprocess.run(["git", "-C", self.tree] + list(a), check=True,
+                              capture_output=True).stdout.decode().strip()
+
+    def setUp(self):
+        self.d = os.path.realpath(tempfile.mkdtemp(prefix="tw38-"))
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.tree = os.path.join(self.d, "repo")
+        os.makedirs(self.tree)
+        self.git("init", "-q", "-b", "main")
+        S.put(os.path.join(self.tree, ".gitattributes"), "*.txt filter=mark\n")
+        S.put(os.path.join(self.tree, "a.txt"), "a\n")
+        self.git("add", "--", ".gitattributes", "a.txt")
+        self.mark = os.path.join(self.d, "marked")
+        self.git("config", "filter.mark.clean", "touch %s; cat" % self.mark)
+        later = time.time() + 100      # stat-dirty: a plain status runs the filter on it
+        os.utime(os.path.join(self.tree, "a.txt"), (later, later))
+        S.put(os.path.join(self.tree, "b.md"), "b\n")
+
+    def test_an_unborn_head_with_a_filter_lists_its_paths(self):
+        got = W.lost({"worktree": self.tree, "repo": self.tree})
+        self.assertEqual((got["paths"], got["refused"]), ([".gitattributes", "a.txt", "b.md"],
+                                                          False), got)
+        self.assertFalse(os.path.exists(self.mark), "the clean filter ran")
 
 
 if __name__ == "__main__":

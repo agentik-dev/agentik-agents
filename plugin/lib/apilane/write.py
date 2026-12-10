@@ -1265,8 +1265,12 @@ def lost(rec, home=None, key=None):
     if not tree or not repo or not os.path.isdir(tree):
         return None
     blind = False   # n306: no base read and a filter configured, so no plain status runs
+    src = rec.get("head") or rec.get("from_sha") or "HEAD"
+    if src == "HEAD" and git(tree, "rev-parse", "-q", "--verify", "HEAD")[0] != 0:
+        rc, out, _e = git(tree, "hash-object", "-t", "tree", "/dev/null")   # n332: unborn
+        src = out.decode().strip() if rc == 0 else src      # the empty tree's attributes
     try:            # n274: no filter a helper's attributes file routes runs in the status
-        changed, ignored, _d = listing(tree, rec.get("head") or rec.get("from_sha") or "HEAD")
+        changed, ignored, _d = listing(tree, src)
     except WriteError:
         from apilane import trial as _trial
         changed, ignored, blind = [], [], bool(_trial._config_routes(tree))
