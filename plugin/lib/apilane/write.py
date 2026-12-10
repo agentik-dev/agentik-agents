@@ -437,12 +437,42 @@ def _gitdirs(tree, rel, seen):
     return bad
 
 
+_HEX = frozenset(b"0123456789abcdefABCDEF")
+
+
+def _headlike(tree, rel):
+    """tw14 review 1 F1: a changed `commondir`, or a changed `HEAD` (each by `_key`) whose
+    bytes git takes for a head (`ref:`, spaces, `refs/`; or a 40- or 64-hex object id; a link
+    to `refs/`), whatever sits beside it, so no merge of two branches assembles a git folder."""
+    name = _key(_parts(rel)[-1]) if _parts(rel) else ""
+    if name == "commondir":
+        return True
+    if name != "head":
+        return False
+    p = os.path.join(tree, rel)
+    try:
+        if os.path.islink(p):
+            return os.readlink(p).startswith("refs/")
+        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return False                    # a deletion, or a kind `kinds` refuses
+    with os.fdopen(fd, "rb") as fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            return False
+        data = fh.read(256)
+    if data.startswith(b"ref:"):
+        return data[4:].lstrip(b" \t\n\v\f\r").startswith(b"refs/")
+    return any(len(data) >= n and set(data[:n]) <= _HEX for n in (40, 64))
+
+
 def nested(tree, changed, ignored, strict=False):
     """R10 b: each listed path with a `.git` part in any case, each listed folder, and each
     `.git` found under a listed folder by `lstat`, never through a link. `strict`, a shard with
     a check, also walks no folder under a part that is a link (al21b review 1 B4). A folder
-    on the way that is a git folder's layout is refused too (adv-commit B2)."""
+    on the way that is a git folder's layout is refused too (adv-commit B2), and a changed
+    file git would read as a git folder's `HEAD` or `commondir` (review 1 F1)."""
     bad, seen = [], {}
+    bad += [r.rstrip("/") for r in changed if not r.endswith("/") and _headlike(tree, r)]
     for rel in changed + ignored:
         name = rel.rstrip("/")
         p = os.path.join(tree, name)

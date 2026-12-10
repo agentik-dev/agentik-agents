@@ -3,8 +3,9 @@
 review of the commit path). B1, a gated name spelled with a character the volume folds; B2, a
 git folder's layout committed under a plain folder; B3's write side, an attributes file that
 sets `merge=union`; B4, a screened file swapped between the screen and `git add`; B5, a file
-over the size bound; n176's rest, a configured clean filter the listing's `git status` runs on
-a path a helper's attributes file routes.
+over the size bound; review 1 F1, a git folder's `HEAD` and its
+store split across two branches; n176's rest, a configured clean filter the listing's
+`git status` runs on a path a helper's attributes file routes.
 
 Run as `python3 tests/test_tw14_screen.py [Class]`. Every repo a throwaway in a temp folder,
 every key made up; no turn and no check runs. Stdlib, 3.9.
@@ -120,6 +121,65 @@ class BareTest(Screen):
     def test_b2_a_folder_with_a_head_file_alone_commits(self):
         self.put("docs/HEAD", "x\n")
         self.put("docs/refs.md", "x\n")
+        self.assertEqual(self.settle()["commit"], "ok")
+
+
+# -- review 1 F1: a git folder split across two branches of one base ----------------------------
+
+FSMONITOR = '[core]\n\tbare = false\n\tworktree = ..\n\tfsmonitor = "touch %s; false"\n'
+
+
+class SplitTest(Screen):
+    """The reviewer's probe: one branch holds a git folder's store, another its `HEAD` and a
+    `config` naming a command; each settles alone, and a merge would assemble the folder."""
+
+    def worktree(self, name):
+        tree = os.path.join(self.repo, ".claude", "worktrees", name)
+        w = dict(self.w, worktree=tree, branch=name)
+        self.assertIsNone(W.make(w))
+        return w
+
+    def settle_in(self, w, files, split):
+        for rel, text in files.items():
+            put(os.path.join(w["worktree"], rel), text)
+        return W.settle(w, state="ok", label="t", run=w["branch"], home=self.home, split=split)
+
+    def test_f1_the_head_half_is_refused_and_a_merge_runs_no_command(self):
+        mark = os.path.join(self.d, "marked")
+        for split in (True, False):
+            n = "s%d" % split
+            store = self.settle_in(self.worktree(n + "a"), {"fx/u/objects/info/keep": "",
+                                                            "fx/u/refs/heads/keep": ""}, split)
+            self.assertEqual(store["commit"], "ok", (split, store))
+            head = self.settle_in(self.worktree(n + "b"), {"fx/u/HEAD": "ref: refs/heads/main\n",
+                                                           "fx/u/config": FSMONITOR % mark},
+                                  split)
+            self.assertEqual((head["commit"], head["refused"]),
+                             ("refused:nested", ["fx/u/HEAD"]), (split, head))
+            self.assertEqual(self.git("rev-parse", n + "b"), self.base)
+        self.git("merge", "-q", "--no-edit", "s1a")
+        self.git("merge", "-q", "--no-edit", "s1b")
+        inner = os.path.join(self.repo, "fx", "u")
+        subprocess.run(["git", "status", "--short"], cwd=inner, capture_output=True)
+        self.assertFalse(os.path.exists(mark), "the planted command ran")
+
+    def test_f1_every_head_git_accepts_is_refused_and_a_commondir(self):
+        oid = "0123456789abcdef" * 4
+        for i, (rel, text) in enumerate([("a/HEAD", "ref: refs/heads/main\n"),
+                                         ("b/head", "ref:\t refs/heads/x"),
+                                         ("c/HEAD", oid[:40] + "\n"),
+                                         ("d/HEAD", oid.upper()),
+                                         ("e/HEAD", oid[:40] + " trailing\n"),
+                                         ("f/commondir", "anything\n")]):
+            w = self.worktree("h%d" % i)
+            rec = self.settle_in(w, {rel: text}, True)
+            self.assertEqual((rec["commit"], rec["refused"]), ("refused:nested", [rel]),
+                             (rel, rec))
+
+    def test_f1_a_file_named_head_with_other_bytes_commits(self):
+        self.put("docs/HEAD", "The file a release note names: refs/heads are listed below.\n")
+        self.put("docs/config", "[core]\n")
+        self.put("docs/HEAD.md", "ref: refs/heads/main\n")
         self.assertEqual(self.settle()["commit"], "ok")
 
 
