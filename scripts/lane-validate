@@ -275,6 +275,7 @@ REFUSALS = (("the day's hard bound", "budget.day"), ("the fan-out's hard bound",
             ("a writing job holds exactly one shard", "write.shape"),             # the lane before 1.19.0
             ("a writing job's shards are each of a writing type", "write.shape"),  # 1.19.0 on (al20)
             ("is not a local branch of", "write.from"),
+            ("a commit this repository no longer holds", "resume.from"),           # 1.37.0 on (n253)
             ("is not a shard type", "job.type"), ("has no absolute home in the password database", "home.none"),
             ("the API lane is off under this HOME", "home.differs"), ("Nothing runs until it is mended", "config.fault"),
             ("the API lane is off", "lane.off"),

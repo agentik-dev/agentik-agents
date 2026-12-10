@@ -24,7 +24,12 @@ re-allowed folder denied. So a shard writes its `write` folders and nothing else
 repoint its worktree's link at another repository. `net="loopback"` denies the network and
 re-allows loopback alone, so no request can leave the machine. `net="none"` denies the network
 whole, loopback included, with no allow: no listener of the host is reachable, and the command
-cannot bind or connect anywhere (a lane-run check, row al21).
+cannot bind or connect anywhere (a lane-run check, row al21). `contain`, a tag file's path the
+check runner alone gives (row mc2), adds after the secret roots `(deny signal process-info*)`
+and its re-allow toward the command's own sandbox, so a check signals and inspects no process
+outside it, and the tag: its folder denied for reading and the tag file alone re-allowed, a mark
+no process of the sandbox can shed, read from outside by `sandbox_check`. Unset, the profile is
+as before; the reader's and the writer's CLI never set it.
 
 What the wall does not hide, said once: the system's folders, `/opt` and `/Library`, the
 account's temp and cache folders under `/private/var/folders` (readable, no longer writable), the
@@ -58,6 +63,7 @@ bind does not stop a connect: one under `/usr`, `/opt`, `/etc`, `/snap` or the n
 one inside a `read` or `write` folder; under `net="all"` the resolver's own sockets in its folder
 and the host's abstract sockets; a plaintext secret inside a job dir; and a hard link inside a
 job dir to a file outside it. The emptied folders are writable inside and thrown away after.
+`contain` changes nothing here: the process namespace already holds the check's processes.
 """
 
 import os
@@ -94,8 +100,9 @@ def backend():
     return None
 
 
-def wrap(argv, *, read, write, net, home):
-    """`argv` behind this platform's wall, as an argv to run as it is."""
+def wrap(argv, *, read, write, net, home, contain=None):
+    """`argv` behind this platform's wall, as an argv to run as it is; `contain`, where given, is
+    the check's tag file, an absolute path in its `normpath` spelling."""
     name = backend()
     if name is None:
         raise WallError("wall.platform", platform=sys.platform)
@@ -104,9 +111,12 @@ def wrap(argv, *, read, write, net, home):
         raise ValueError("wall.wrap: argv[0] must be an absolute real path")
     if net not in NETS:
         raise ValueError("wall.wrap: net is %r, not one of %s" % (net, ", ".join(NETS)))
+    if contain is not None and (not isinstance(contain, str) or not os.path.isabs(contain)
+                                or os.path.normpath(contain) != contain):
+        raise ValueError("wall.wrap: contain is %r, not an absolute normal path" % (contain,))
     if name == "bwrap":
-        return _bwrap_wrap(argv, read=read, write=write, net=net, home=home)
-    return _sandbox_exec_wrap(argv, read=read, write=write, net=net, home=home)
+        return _bwrap_wrap(argv, read=read, write=write, net=net, home=home, contain=contain)
+    return _sandbox_exec_wrap(argv, read=read, write=write, net=net, home=home, contain=contain)
 
 
 def check_dirs(dirs, *, home):
@@ -303,7 +313,7 @@ def _git_rules(writes):
     return " ".join(out)
 
 
-def _sandbox_exec_wrap(argv, *, read, write, net, home):
+def _sandbox_exec_wrap(argv, *, read, write, net, home, contain=None):
     home_real = _canon(home)
     reads = [_canon(p) for p in read] + [os.path.dirname(argv[0])]
     writes = [_canon(p) for p in write]
@@ -321,6 +331,13 @@ def _sandbox_exec_wrap(argv, *, read, write, net, home):
     if gits:
         rules.append("(deny file-write* %s)" % gits)
     rules.append("(deny file-read* file-write* %s)" % _filters(_secret_paths(home_real)))
+    if contain is not None:
+        # mc2: signals and process reads stay in the check's own sandbox (a new-session child of
+        # the check stays signalable), and the tag no process inside can shed
+        rules.append("(deny signal process-info*)")
+        rules.append("(allow signal process-info* (target same-sandbox))")
+        rules.append("(deny file-read* %s)" % _filters([os.path.dirname(contain)]))
+        rules.append("(allow file-read* %s)" % _filters([contain], "literal"))
     if net in ("loopback", "none"):
         rules.append("(deny network*)")
     if net == "loopback":
@@ -442,7 +459,7 @@ def _depth(path):
     return 0 if path == "/" else path.rstrip("/").count("/")
 
 
-def _bwrap_wrap(argv, *, read, write, net, home):
+def _bwrap_wrap(argv, *, read, write, net, home, contain=None):  # noqa: ARG001 -- mc2
     home_real = _canon(home)
     emptied = []
     for p in list(_BWRAP_EMPTY) + [_BWRAP_RUN, _BWRAP_VAR, os.path.join(_BWRAP_VAR, "tmp")] \

@@ -73,7 +73,8 @@ TEXTS = {
     "write.repo": "%s: {repo} is not a repo the writing type may write ({why}); api.write_repos "
                   "lists each by its top. Nothing ran." % DOOR,
     "resume.live": "%s fanout resume: job {id} has not ended ({running} runs). Nothing ran; "
-                   "resume it once {running} has ended." % DOOR,
+                   "resume it once {running} has ended; agentik agents fanout stop {stop_text} "
+                   "ends it." % DOOR,
     "resume.budget": "%s fanout resume: job {id} has {left_usd_text} of its {budget_usd_text} left "
                      "after the {spent_usd_text} its helpers booked{need_text}. Nothing ran; give "
                      "the new job its budget with --budget-usd." % DOOR,
@@ -343,6 +344,10 @@ def _texts(fields):
     need = fields.get("need_usd")    # n212: a need of 0 is not said
     out["need_text"] = "" if isinstance(need, (int, float)) and need <= 0 else (
         ", under the %s the helpers to resume need" % cents(need))
+    run, fid = fields.get("running"), fields.get("id")
+    if isinstance(run, str) and isinstance(fid, str):   # n287 N3: a helper's job, else the job
+        out["stop_text"] = fid if run == fid or (run.startswith(fid + "-") and len(run) == len(
+            fid) + 3 and run[-2:].isdigit()) else run
     if "why" in fields:
         out["why_text"] = WALL_DIR.get(fields["why"], fields["why"])
     out["trial_text"] = (", then the trial merge's check of %s s" % fields["trial"]

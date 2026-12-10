@@ -59,7 +59,9 @@ inside), `wall` (a command past a 2 s cap ended) and `memory` (a command past a 
 It is the record's `check` object (`ok`, `platform`, `backend`, `version`, the plugin's, and
 `checks`); it never changes the record's `ok` or the writer's verdict. `check_verdict(rec)` holds
 only for a pass of this platform, backend and plugin version with each of the nine true. On
-macOS `signal` and `environ` fail (the design record's M4 and M3), so the step is not proved there.
+macOS `environ` fails (the design record's M3: no profile rule closes `KERN_PROCARGS2`), so the
+step is not proved there; `signal` holds since the check's profile keeps signals in its own
+sandbox (row mc2).
 
 Where the wall gives the command a network namespace of its own (bwrap), a stub outside cannot be
 reached from inside, so the stub starts inside the wall: `run` picks a port, hands the builders

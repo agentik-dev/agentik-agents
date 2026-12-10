@@ -246,9 +246,11 @@ def _unmerged(tree):
     return paths
 
 
-def screen(tree, repo, home, key, changed, ignored):
+def screen(tree, repo, home, key, changed, ignored, swap=None):
     """(refusal, paths) as al21b's ruling 5 screens a check's tree (`write.settle` with `split`):
-    `kind`, `nested`, `gated` or `leak`; (None, []) where the tree passes."""
+    `kind`, `nested`, `gated` or `leak`; (None, []) where the tree passes. `swap`, a commit:
+    a changed file whose bytes the screen read are not its entry there is `kind` (n274, tw14's
+    B4 as `commit_paths` reads it)."""
     from apilane import write as _write
     bad = sorted(r for r in changed + ignored if _write._control(r))
     if bad:
@@ -264,13 +266,15 @@ def screen(tree, repo, home, key, changed, ignored):
     bad = _write.gated(tree, repo, home, changed, mine=mine)
     if bad:
         return "gated", bad
-    kind, leak = _write.kinds(tree, changed, key, strict=True)
+    blobs = {}
+    kind, leak = _write.kinds(tree, changed, key, strict=True, blobs=blobs)
     kind = sorted(set(kind + strange))
     if kind:
         return "kind", kind
     if leak:
         return "leak", sorted(leak)
-    return None, []
+    bad = _write._swapped(tree, swap, sorted(changed), blobs) if swap else None
+    return ("kind", [bad]) if bad else (None, [])
 
 
 def _verify(why, rounds=0, commands=()):
@@ -388,11 +392,12 @@ def _run(rec, tried, *, job, repo, from_sha, helpers, lock, home, key, ctx, chec
         rc, _o, err = _write.git(tree, *(NOREC + ("reset", "--hard", "-q", from_sha)))
     if rc != 0:
         return skip("worktree", error=_write._fatal(err) or "git exit %d" % rc)
+    seen = 0                # n299: the merges the last `routed` read saw
     for h in helpers:
         if halt():
             break
-        keys = routed(tree)     # tw15 F1: a merged helper's file can define what an include names
-        if keys:
+        keys, seen = routed(tree), len(rec["merged"])   # tw15 F1: a merged helper's file can
+        if keys:                                        # define what an include names
             rec["head"] = _write.head(tree) or from_sha
             return skip("config", keys=keys)
         try:
@@ -403,7 +408,8 @@ def _run(rec, tried, *, job, repo, from_sha, helpers, lock, home, key, ctx, chec
         finally:
             rec["untried"].remove(h["branch"])
     rec["head"] = _write.head(tree) or from_sha
-    keys = [] if halt() else routed(tree)   # n279: what the last merged helper's file defines
+    keys = [] if halt() or len(rec["merged"]) == seen else routed(tree)   # n279: the last
+    # merged helper's file can define a route; where no merge landed since the last read, none
     if keys:
         return skip("config", keys=keys)
     if halt():      # B4: a halt that cut the merges skipped the trial; one after them did not
@@ -468,7 +474,7 @@ def _checked(rec, tree, repo, home, key, ctx, commands, run_dir, halt):
     except _write.WriteError:
         return _verify("git")
     present = [p for p in paths if os.path.lexists(os.path.join(tree, p))]
-    code, bad = screen(tree, repo, home, key, present, ignored)
+    code, bad = screen(tree, repo, home, key, present, ignored, swap="HEAD")
     if code:
         rec["refused"] = sorted(_write.shown(p) for p in bad)
         return _verify("state:leak" if code == "leak" else "refused")
