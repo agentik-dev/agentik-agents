@@ -562,7 +562,7 @@ def _check_once(ctx, slot, commands, tree, run_dir, round_no, wall_sec=None, sto
         else:       # raised before any command was named: no argv (review 2 note 3)
             argv = None
         return list(getattr(e, "records", None) or []) + [_refusal_rec(e, argv)], e.code
-    except Exception:
+    except BaseException:   # review 1 F1: an interrupt too, which goes up unchanged
         getattr(started, "raised", lambda: None)()  # n197: the started command's `check.end`
         raise
     finally:     # al23's trial runs with no slot, so it counts no round

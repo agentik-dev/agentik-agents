@@ -347,7 +347,10 @@ def _run(rec, tried, *, job, repo, from_sha, helpers, lock, home, key, ctx, chec
         rc, _o, err = _write.git(repo, "worktree", "add", "--no-checkout", "-b", name, tree,
                                  from_sha)
     if rc != 0:
-        return skip("worktree", error=_write._fatal(err) or "git exit %d" % rc)   # n175
+        why = _write._fatal(err) or "git exit %d" % rc
+        if "already exists" in why:     # review 1 note 4: git's own `taken` keeps its label
+            return skip("taken", taken=why)
+        return skip("worktree", error=why)   # n175: a refusal of another kind
     rec["head"] = from_sha
     try:
         mode = os.lstat(os.path.join(tree, ".git")).st_mode

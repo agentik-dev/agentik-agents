@@ -135,10 +135,24 @@ class AddTest(World):
         self.assertNotIn("taken", " ".join(lines))
         self.assertTrue(lines[-1].endswith("branch -D c1-trial"), lines)
 
+    def test_a_branch_made_between_the_look_and_the_add_is_still_taken(self):
+        real = W.git    # review 1 note 4: git's own "already exists" keeps the label `taken`
 
-def raising(where):
-    """`check.run` that starts its first command and then raises a `RuntimeError`, for the
-    after-turn check (`where` "turn") or for the trial's (`where` "trial") alone."""
+        def git(path, *args):
+            if args[:2] == ("worktree", "add") and "c1-trial" in args:
+                real(path, "branch", "c1-trial", args[-1])
+            return real(path, *args)
+        with mock.patch.object(W, "git", git):
+            _r, obj = self.run_job(two())
+        t = obj["trial"]
+        self.assertEqual((t.get("skipped"), t["verify"]["why"]), ("taken", "skipped:taken"), t)
+        self.assertIn("already exists", t["taken"])
+        self.assertNotIn("error", t)
+
+
+def raising(where, kind=RuntimeError):
+    """`check.run` that starts its first command and then raises `kind`, for the after-turn
+    check (`where` "turn") or for the trial's (`where` "trial") alone."""
     real = CHECK.run
 
     def run(commands, **kw):
@@ -146,7 +160,7 @@ def raising(where):
         if (where == "trial") != trial:
             return real(commands, **kw)
         kw["started"](1, list(commands[0]))
-        raise RuntimeError("made-up")
+        raise kind("made-up")
     return run
 
 
@@ -173,6 +187,16 @@ class CheckRaiseTest(World):
         got = self.pairs(lambda e: e.get("trial"))
         self.assertEqual(got, [("check.start", 1), ("check.end", 1)], self.job_events())
         self.assertEqual(self.names()[-2:], ["trial", "done"])
+
+    def test_an_interrupt_in_the_trials_check_ends_its_command_and_goes_up(self):
+        job = self.wjob(check={"commands": [al21b.sh("true")]})    # review 1 F1
+        with mock.patch.object(CHECK, "run", raising("trial", KeyboardInterrupt)):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_job(two(), job=job)
+        got = self.pairs(lambda e: e.get("trial"))
+        self.assertEqual(got, [("check.start", 1), ("check.end", 1)], self.job_events())
+        self.assertEqual(self.names()[-1], "trial")
+        self.assertEqual(self.job_events()[-1]["trial"]["error"], "error:KeyboardInterrupt")
 
 
 class ViewFaultTest(unittest.TestCase):
