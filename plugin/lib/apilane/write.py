@@ -19,6 +19,7 @@ import shlex
 import stat
 import subprocess
 import tempfile
+import threading
 import unicodedata
 
 G_FLAGS = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "--literal-pathspecs")
@@ -83,12 +84,23 @@ def _env():
     return env
 
 
-def git(path, *args, inp=None, index=None):
+def git(path, *args, inp=None, index=None, cap=None):
     """(rc, stdout bytes, stderr text) of `G path args`; `inp`, bytes, its standard input;
-    `index`, an index file git reads in place of the worktree's (n272)."""
+    `index`, an index file git reads in place of the worktree's (n272); `cap`, the most stdout
+    bytes read, a git with more to write stopped there, its standard error unread (n298)."""
     std = {"stdin": subprocess.DEVNULL} if inp is None else {"input": inp}
     env = dict(_env(), GIT_INDEX_FILE=index) if index else _env()
     try:
+        if cap:
+            with subprocess.Popen(G(path, *args), stdin=subprocess.DEVNULL, env=env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as p:
+                timer = threading.Timer(TIMEOUT_SEC, p.kill)
+                timer.start()
+                out = p.stdout.read(cap)
+                if len(out) == cap:
+                    p.kill()
+                timer.cancel()
+                return p.wait(TIMEOUT_SEC), out, ""
         p = subprocess.run(G(path, *args), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                            env=env, timeout=TIMEOUT_SEC, **std)
     except (OSError, subprocess.TimeoutExpired) as e:
@@ -472,7 +484,9 @@ def _headlike(tree, rel):
         data = fh.read(SIZE_CAP)
     if HEADLIKE_RE.search(data):
         return True
-    rc, base, _e = git(tree, "cat-file", "blob", "HEAD:" + rel)
+    rc, base, _e = git(tree, "cat-file", "blob", "HEAD:" + rel, cap=SIZE_CAP + 1)
+    if len(base) > SIZE_CAP:            # n298: a base over the bound is refused, read no further
+        return True
     return rc == 0 and bool(HEADLIKE_RE.search(base))
 
 
