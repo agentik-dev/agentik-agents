@@ -287,6 +287,24 @@ class DoneTest(Base):
         self.assertIn("; %s-trial's check left process group %d running: not ended, the "
                       "resume's end of it failed" % (job.id, kid.pid), err)
 
+    def test_n367_a_fault_keeps_a_group_the_lane_never_signals_as_the_plan_named_it(self):
+        # review 1 F1: only a `running` group reads `unended`; a reused pid's stays `gone`
+        job = self.no_check()
+        kid, _at = self.kid()
+        self.plant(beside(self.folder(job.id + "-trial")), {"pid": kid.pid, "at": time.time() - 3600})
+
+        def fault(*a, **k):
+            if k.get("end", True):
+                raise OSError("injected")
+            return real(*a, **k)
+        real = RES._runs.left_checks
+        with mock.patch.object(RES._runs, "left_checks", fault):
+            rc, _lines, err = self.main(job.id)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("process group %d with its start time changed: not signalled" % kid.pid, err)
+        self.assertNotIn("the resume's end of it failed", err)
+        self.assertIsNone(kid.poll())
+
 
 class CentsTest(unittest.TestCase):
     def test_n358_an_int_too_large_for_a_float_reads_as_not_a_figure(self):

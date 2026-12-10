@@ -544,8 +544,10 @@ def fanout_resume(args, roots, lane, parts, stdin, stdout, err, child, dry, yes,
             try:
                 e.fields["checks_left"] = _runs.left_checks(roots, e.fields["id"], parts.alive)
             except Exception:   # noqa: BLE001 -- n367: said as not ended, never as the plan's
-                e.fields["checks_left"] = [dict(g, state="unended") for g in e.fields["checks_left"]
-                                           if isinstance(g, dict)]
+                # review 1 F1: only a group the plan read as `running` was to be ended
+                e.fields["checks_left"] = [
+                    dict(g, state="unended") if g.get("state") == "running" else g
+                    for g in e.fields["checks_left"] if isinstance(g, dict)]
         text = messages.say(e.code, **e.fields)
         if as_json:
             obj = error_obj(e.code, e.fields, text)     # n366: `checks_left` a string, as al24 R9
