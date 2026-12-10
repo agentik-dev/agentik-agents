@@ -543,13 +543,14 @@ def fanout_resume(args, roots, lane, parts, stdin, stdout, err, child, dry, yes,
             from apilane import runs as _runs
             try:
                 e.fields["checks_left"] = _runs.left_checks(roots, e.fields["id"], parts.alive)
-            except Exception:   # noqa: BLE001 -- the refusal is said as the plan named it
-                pass
+            except Exception:   # noqa: BLE001 -- n367: said as not ended, never as the plan's
+                # review 1 F1: only a group the plan read as `running` was to be ended
+                e.fields["checks_left"] = [
+                    dict(g, state="unended") if g.get("state") == "running" else g
+                    for g in e.fields["checks_left"] if isinstance(g, dict)]
         text = messages.say(e.code, **e.fields)
         if as_json:
-            obj = error_obj(e.code, e.fields, text)
-            if "checks_left" in e.fields:
-                obj["fields"]["checks_left"] = e.fields["checks_left"]
+            obj = error_obj(e.code, e.fields, text)     # n366: `checks_left` a string, as al24 R9
             try:
                 stdout.write(json.dumps(obj, sort_keys=True) + "\n")
                 stdout.flush()

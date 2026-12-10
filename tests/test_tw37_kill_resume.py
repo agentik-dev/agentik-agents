@@ -21,11 +21,16 @@ from test_tw16_resume_next import al25, RUNS, RES, J, CLI  # noqa: E402
 from apilane import proc as PROC  # noqa: E402
 from apilane import progress as PROG  # noqa: E402
 from apilane import messages as MSG  # noqa: E402
+from apilane import check as CHECK  # noqa: E402
 
 al21b = al25.al21b
 RUN, sh, put, obj = al21b.RUN, al21b.sh, al21b.put, al21b.obj
 PARTS = CLI.Parts()
-GROUP = "check-group.json"   # check.GROUP, by name so the test runs on main too
+
+
+def at_(folder):
+    """tw40 n361: the record is kept beside the run's folder, which its helper writes."""
+    return CHECK.group_at(folder)
 
 
 def began(pid):
@@ -106,7 +111,7 @@ class KillTest(tw16.Base):
             sleeper = int(fh.read().strip())
         self.addCleanup(lambda: gone(sleeper) or os.kill(sleeper, signal.SIGKILL))
         self.assertFalse(gone(sleeper), "the finding: the check's process runs on")
-        path = os.path.join(self.roots.state, "runs", "c1-02", GROUP)
+        path = at_(os.path.join(self.roots.state, "runs", "c1-02"))
         self.assertTrue(os.path.isfile(path), "no record of the check's group")
         with open(path) as fh:
             rec = json.load(fh)
@@ -127,8 +132,8 @@ class KillTest(tw16.Base):
         self.assertEqual(res[0].get("checks_left"),
                          [{"run": "c1-02", "pid": rec["pid"], "state": "ended"}])
         for run in ("c1-r2-01",):
-            self.assertFalse(os.path.lexists(os.path.join(self.roots.state, "runs", run,
-                                                          GROUP)), "kept past its end")
+            self.assertFalse(os.path.lexists(at_(os.path.join(self.roots.state, "runs", run))),
+                             "kept past its end")
 
 
 class LeftTest(tw16.Base):
@@ -138,7 +143,7 @@ class LeftTest(tw16.Base):
                                                    "pid": pid, "pid_started": at})
         folder = os.path.join(self.roots.state, "runs", run)
         os.makedirs(folder, exist_ok=True)
-        with open(os.path.join(folder, GROUP), "w") as fh:
+        with open(at_(folder), "w") as fh:
             json.dump(rec, fh)
 
     def test_n210_a_changed_start_time_is_named_and_never_signalled(self):
@@ -195,7 +200,7 @@ class LeftTest(tw16.Base):
         self.record("c8", "c8-01", {})
 
         def state(at, off):
-            with open(os.path.join(self.roots.state, "runs", "c8-01", GROUP), "w") as fh:
+            with open(at_(os.path.join(self.roots.state, "runs", "c8-01")), "w") as fh:
                 json.dump({"pid": me, "at": at}, fh)
             sent = []
             got = RUNS.left_checks(
@@ -223,7 +228,7 @@ class DoneTest(tw16.Base):
         self.addCleanup(lambda: kid.poll() is not None or os.killpg(kid.pid, signal.SIGKILL))
         folder = os.path.join(self.roots.state, "runs", job.id + "-trial")
         os.makedirs(folder, exist_ok=True)
-        with open(os.path.join(folder, GROUP), "w") as fh:
+        with open(at_(folder), "w") as fh:
             json.dump({"pid": kid.pid, "at": at, "wall_sec": 5}, fh)
         return job, kid
 
@@ -242,8 +247,8 @@ class DoneTest(tw16.Base):
         job, kid = self.trial()
         rc, lines, err = self.main(job.id, "--dry-run", "--json")
         got = json.loads(lines[0])
-        self.assertEqual((rc, got["code"], got["fields"]["checks_left"]), (0, "resume.done", [
-            {"run": job.id + "-trial", "pid": kid.pid, "state": "running"}]), err)
+        self.assertEqual((rc, got["code"], got["fields"]["checks_left"]), (0, "resume.done", str([
+            {"run": job.id + "-trial", "pid": kid.pid, "state": "running"}])), err)  # tw40 n366
         self.assertIn("running: a resume that is not a dry run ends it.", got["text"])
         time.sleep(0.3)
         self.assertIsNone(kid.poll(), "a dry run signals nothing")

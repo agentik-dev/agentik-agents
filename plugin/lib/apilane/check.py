@@ -717,15 +717,37 @@ def _new_file(path):
                      0o600))
 
 
-def _mark(path, pg, wall_sec, at):
-    """n210: the command's group (its pid and start time, `at`, the clock read at its start) at
-    `path`, where a start after the lane's kill reads it (`runs.left_checks`); True where it was
-    written. No process is started for it."""
+def group_at(run_dir):
+    """n361: where the record of `run_dir`'s running check is kept: beside the run's folder, in
+    the folder that holds it, which a helper's turn never writes (it writes its run folder)."""
+    return os.path.join(os.path.dirname(run_dir), ".%s.%s" % (os.path.basename(run_dir), GROUP))
+
+
+def _mark(path, pg, wall_sec, at, by):
+    """n210: the command's group (its pid; `at` and `by`, the clock read before its start and
+    after it, n369) at `path`, where a start after the lane's kill reads it
+    (`runs.left_checks`); the bytes written, else None. No process is started for it."""
+    data = json.dumps({"pid": pg, "at": round(at, 3), "by": round(by, 3),
+                       "wall_sec": wall_sec}).encode()
     try:
-        _write_log(path, json.dumps({"pid": pg, "at": round(at, 3), "wall_sec": wall_sec}).encode())
+        _write_log(path, data)
     except OSError:
-        return False
-    return True
+        return None
+    return data
+
+
+def _unmark(path, data):
+    """n365: remove the record at `path` only where it is still the one this check wrote."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            same = os.read(fd, len(data) + 1) == data
+        finally:
+            os.close(fd)
+        if same:
+            os.unlink(path)
+    except OSError:
+        pass
 
 
 def _one(argv, *, cmd, worktree, log_path, wall_sec, memory_mb, key, stop, grace, sample_sec,
@@ -743,17 +765,18 @@ def _one(argv, *, cmd, worktree, log_path, wall_sec, memory_mb, key, stop, grace
                              why="the worktree cannot be entered: %s" % (e.strerror or e))
         raise CheckError("check.command", command=_shown(argv)[:200],
                          why="it could not be started: %s" % (getattr(e, "strerror", None) or e))
-    pg = proc.pid
-    marked = group is not None and _mark(group, pg, wall_sec, at)
+    pg, marked = proc.pid, None
     sink, quit_, done, over = _Sink(key), threading.Event(), threading.Event(), threading.Event()
     reader = threading.Thread(target=_drain, args=(proc.stdout.fileno(), sink, quit_), daemon=True)
     sampler = threading.Thread(target=_sample, args=(proc, pg, int(memory_mb) * 1024, over, done,
                                                      sample_sec), daemon=True)
-    reader.start()
-    sampler.start()
     cut = None
     deadline = t0 + float(wall_sec)
     try:
+        if group is not None:   # n364: inside the `try`, so every end below removes it
+            marked = _mark(group, pg, wall_sec, at, time.time())
+        reader.start()
+        sampler.start()
         while True:
             try:
                 proc.wait(timeout=0.05)
@@ -772,15 +795,14 @@ def _one(argv, *, cmd, worktree, log_path, wall_sec, memory_mb, key, stop, grace
         # every end, the command's own exit included, ends what is left of its group
         end_group(pg, proc, grace)
         if marked:
-            try:
-                os.unlink(group)
-            except OSError:
-                pass
+            _unmark(group, marked)
         done.set()
-        reader.join(grace)
+        if reader.ident is not None:    # n364: a thread that never started is not joined
+            reader.join(grace)
         quit_.set()
-        reader.join()
-        sampler.join()
+        for t in (reader, sampler):
+            if t.ident is not None:
+                t.join()
         proc.stdout.close()
     # mc2: a process that left the group, found by its sandbox's tag
     swept = sweep(tag) if tag else None
@@ -960,7 +982,7 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
                     rec = _one(argv, cmd=cmd, worktree=worktree, log_path=log,
                                wall_sec=wall_sec, memory_mb=memory_mb, key=key, stop=stop,
                                grace=grace, sample_sec=sample_sec, popen_env=popen_env, tag=tag,
-                               group=os.path.join(run_dir, GROUP))
+                               group=group_at(run_dir))
                 finally:
                     if tag:
                         try:
