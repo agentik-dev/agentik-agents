@@ -400,8 +400,9 @@ class ResumeTest(Resume):
         put(self.trees[2], "left.txt")
         new, info = self.plan()
         self.assertEqual(info["notes"][0]["cut"], ["left.txt"])
-        self.assertIn("uncommitted in its old worktree; none of that is here: left.txt.",
-                      new["shards"][0]["prompt"])
+        self.assertIn("uncommitted in its old worktree; none of that is here.\nThe paths it left "
+                      "uncommitted are in the block below", new["shards"][0]["prompt"])
+        self.assertIn("\n```\nleft.txt\n```", new["shards"][0]["prompt"])    # tw7: fenced (n212)
 
     def test_only_of_a_label_two_helpers_share_is_refused(self):
         """Review 1 note 4: `--only` names one helper (ruling 4's "that helper alone")."""
