@@ -519,6 +519,8 @@ def trial_lines(obj):
         out = ["trial: %s" % why]
     else:
         proof = proof_text(t).replace("edited, not verified", "not verified")
+        if t.get("skipped") == "config" and t.get("keys"):     # n280: the keys it refused
+            proof += ": " + keys_text(t["keys"])
         out = ["trial: branch %s at %s, merged %d of %d; %s" % (
             t.get("branch"), (t.get("head") or "")[:7], len(merged),
             of, proof) + not_tried]
@@ -534,6 +536,19 @@ def trial_lines(obj):
         out.append("trial left: git -C %s branch -D %s" % (shlex.quote(repo),
                                                            shlex.quote(str(t.get("branch")))))
     return out
+
+
+KEYS_MAX = 120     # n280: the bytes a trial's line gives the keys it refused
+
+
+def keys_text(keys):
+    """The keys joined, as many as fit KEYS_MAX bytes whole, then how many more."""
+    keys = [str(k) for k in keys] if isinstance(keys, list) else [str(keys)]
+    for n in range(len(keys), 0, -1):
+        text = ", ".join(keys[:n]) + (", and %d more" % (len(keys) - n) if n < len(keys) else "")
+        if len(text.encode("utf-8")) <= KEYS_MAX:
+            return text
+    return "%d key%s" % (len(keys), "" if len(keys) == 1 else "s")
 
 
 def write_text(w):
