@@ -939,12 +939,13 @@ class IdTest(Resume):
         with self.assertRaises(J.JobError):
             J.from_obj(obj(None, shards=2, repo=self.repo, id="x" * 56))
 
-    def test_a_resume_base_that_is_no_commit_is_write_from(self):
+    def test_a_resume_base_that_is_no_commit_is_resume_from(self):
+        """tw10 n211: the refusal names the old job's base, no longer the job's `from`."""
         res = {"from": "c0", "first": "c0", "base": "0" * 40, "kept": []}
         with self.assertRaises(W.WriteError) as e:
             W.plan(J.from_obj(obj(None, repo=self.repo, id="c0-r2", resume=res)), self.lane(),
                    self.roots)
-        self.assertEqual(e.exception.code, "write.from")
+        self.assertEqual(e.exception.code, "resume.from")
 
 
 # -- ruling 8: a mend turn continues the helper's session, where the probe proved it -------------
