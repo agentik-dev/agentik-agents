@@ -1057,7 +1057,7 @@ def run_verbs(picked, roots, parts, stdout, err):
             rows = runs.status(roots, word, every_run=every, session=session, alive=parts.alive)
             if word is not None:    # al24 R5, R8: each helper of the job named
                 for r in rows:
-                    r["helpers"] = runs.helpers_of(roots, r["id"])
+                    r["helpers"] = runs.helpers_of(roots, r["id"], alive=parts.alive)
                     # phase 2: an ended job's `overlap` and `trial` (al23), where it holds them
                     end = (runs.read(roots, r["id"]) or {}).get("end") or {}
                     r.update((k, end[k]) for k in ("overlap", "trial") if k in end)
@@ -1227,7 +1227,8 @@ def show(verb, res, as_json, timeout, stdout, err, roots=None):
         rc = end.get("rc") if end.get("rc") in (0, 1) else 1
     else:
         if as_json and verb == "wait" and roots is not None:     # al26 R8: each helper
-            row = dict(row, helpers=runs.helpers_of(roots, fid))
+            row = dict(row, helpers=runs.helpers_of(       # tw16 B5: the lane as `wait` judged it
+                roots, fid, alive=lambda _p, _a: kind == "running"))
         stdout.write((json.dumps(row) if as_json else fid) + "\n")
         groups = res.get("groups", 0)
         if kind == "lost":

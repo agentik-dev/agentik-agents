@@ -5,15 +5,19 @@
 Run as `python3 tests/test_tw16_resume_next.py [Class]`. No test starts the real claude: al25's
 world, every repo a throwaway in a temp folder, every turn a stand-in. Stdlib, 3.9.
 """
+import io
+import json
 import os
 import shutil
 import sys
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 import test_al25_checkpoint_resume as al25  # noqa: E402
+from apilane import cli as CLI  # noqa: E402
 from apilane import job as J  # noqa: E402
 from apilane import resume as RES  # noqa: E402
 from apilane import runs as RUNS  # noqa: E402
@@ -26,10 +30,10 @@ class Base(al25.Resume):
     def helper(self, run):
         return RUNS.helper(self.roots, {"run": run, "state": "ok", "write": self.run_json(run)})
 
-    def started(self, job):
+    def started(self, job, pid=1):
         RUNS.make(self.roots, job.id)
         RUNS.write(self.roots, job.id, "start.json", {"schema": RUNS.START_SCHEMA, "id": job.id,
-                                                      "pid": 1, "pid_started": "x",
+                                                      "pid": pid, "pid_started": "x",
                                                       "session": "sess-1", "budget_usd": 3.0})
 
     def no_check(self):
@@ -65,10 +69,11 @@ class NextTest(Base):
 
 
 class LostTest(Base):
-    def test_b5_a_lost_jobs_helper_with_no_end_reads_lost_and_next_resumes(self):
+    def lost_job(self, pid=1):
+        """c1 killed mid-run: its live record as it was while s2 worked, s2 with no end."""
         job = J.from_obj(obj({"commands": [sh("test -f fixed.txt")], "rounds": 1}, shards=2,
                              repo=self.repo))
-        self.started(job)
+        self.started(job, pid)
         live = os.path.join(self.roots.state, "live", "sess-1", "c1.json")
         snap = live + ".snap"
 
@@ -80,11 +85,30 @@ class LostTest(Base):
         self.assertTrue(os.path.exists(snap), "no live record seen mid-run")
         shutil.copy(snap, live)     # the kill: the live record stays as it was mid-run
         self.cut("c1-02")           # and s2 has no end
+
+    def test_b5_a_lost_jobs_helper_with_no_end_reads_lost_and_next_resumes(self):
+        self.lost_job()
         self.assertEqual(RUNS.state(RUNS.read(self.roots, "c1"), dead), "lost")
         got = {h["label"]: h for h in RUNS.helpers_of(self.roots, "c1", alive=dead)}
         self.assertEqual(got["s2"]["state"], "lost")
         self.assertEqual(got["s2"]["next"], [RESUME])
         self.assertNotIn("agentik agents fanout wait c1", got["s1"]["next"])
+
+    def test_b5_status_and_wait_json_judge_the_lane_as_the_job_row_does(self):
+        """Build 2: the lane's pid now held by another process (this one, another start time):
+        the job row reads lost by the caller's `alive`, and so does each helper with no end."""
+        self.lost_job(pid=os.getpid())
+        parts = mock.Mock()
+        parts.alive = dead
+        for verb in ("status", "wait"):
+            out, errs = io.StringIO(), []
+            with mock.patch.object(CLI, "session_id", lambda *a: "sess-1"):
+                CLI.run_verbs((verb, ["c1"], True), self.roots, parts, out, errs.append)
+            o = json.loads(out.getvalue())
+            row = o["runs"][0] if verb == "status" else o
+            self.assertEqual(row["state"], "lost", (verb, errs))
+            got = {h["label"]: h for h in row["helpers"]}
+            self.assertEqual((got["s2"]["state"], got["s2"]["next"]), ("lost", [RESUME]), verb)
 
 
 class ResumeChainTest(Base):
