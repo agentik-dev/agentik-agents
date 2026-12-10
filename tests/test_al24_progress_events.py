@@ -86,8 +86,10 @@ class StreamTest(Stream):
         r = self.turn([tool("Read", a, "m1"), "sleep 0.6", tool("Grep", b, "m2"), "sleep 0.6",
                        result()], note=lambda **f: seen.append((time.monotonic(), f)))
         self.assertEqual(r.state, "ok")
+        # tw4 n233: the result line read before any end is told as the turn's billed figure
         self.assertEqual([f for _t, f in seen], [{"turns": 1, "last": "Read " + a},
-                                                 {"turns": 2, "last": "Grep " + b}])
+                                                 {"turns": 2, "last": "Grep " + b},
+                                                 {"billed": 0.0421}])
         self.assertLess(seen[0][0], seen[1][0] - 0.4, "the first note came as its line came")
         self.assertEqual(self.run_rec()["stream"], {"lines": 4, "bad": 0, "dropped": 0,
                                                     "turns": 2})

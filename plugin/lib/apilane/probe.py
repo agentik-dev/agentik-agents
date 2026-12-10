@@ -1052,6 +1052,32 @@ def _private_dir(path):
     return os.path.realpath(path)
 
 
+class locked(object):
+    """Tw4 n239: the probe's own lock, `<state>/probe.lock`, held while a run makes the owed
+    check pass, so jobs started together make it once. Where the lock cannot be opened the pass
+    runs unlocked, as before."""
+
+    def __init__(self, roots):
+        self.path, self.fd = os.path.join(roots.state, "probe.lock"), None
+
+    def __enter__(self):
+        import fcntl
+        try:
+            self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+            fcntl.flock(self.fd, fcntl.LOCK_EX)
+        except OSError:
+            if self.fd is not None:
+                os.close(self.fd)
+            self.fd = None
+        return self
+
+    def __exit__(self, *_exc):
+        if self.fd is not None:
+            os.close(self.fd)
+        self.fd = None
+        return False
+
+
 def _write_private(path, rec):
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".probe-", suffix=".tmp")
     try:
