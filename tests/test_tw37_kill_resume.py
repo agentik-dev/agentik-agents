@@ -167,11 +167,11 @@ class LeftTest(tw16.Base):
         self.assertEqual(sent, [])
 
     def test_n210_a_group_deaf_to_term_is_killed_after_the_bound(self):
+        at = time.time()    # read before the start, as `check._one` reads it (F2)
         kid = subprocess.Popen(["/bin/sh", "-c", "trap '' TERM; sleep 30 & sleep 30; wait"],
                                start_new_session=True)
         self.addCleanup(kid.wait)
         self.addCleanup(lambda: kid.poll() is not None or os.killpg(kid.pid, signal.SIGKILL))
-        at = time.time()
         time.sleep(0.3)
         self.record("c9", "c9-trial", {"pid": kid.pid, "at": at})
         sent = []
@@ -185,6 +185,28 @@ class LeftTest(tw16.Base):
         kid.wait(5)
         with self.assertRaises(ProcessLookupError):
             os.killpg(kid.pid, 0)
+
+    def test_f2_only_a_start_in_ats_second_or_the_next_is_the_checks(self):
+        """Review 1 F2: `ps` dates a start to the second, and the check's process starts after
+        `at` is read and within a second of it: a start at `at`'s second or the next is the
+        check's; two seconds after, or a second before, is another process and is not ended."""
+        me = os.getpid()
+        self.record("c8", "c8-01", {})
+
+        def state(at, off):
+            with open(os.path.join(self.roots.state, "runs", "c8-01", GROUP), "w") as fh:
+                json.dump({"pid": me, "at": at}, fh)
+            sent = []
+            got = RUNS.left_checks(
+                self.roots, "c8", PROC.alive, end=False, getpgid=lambda p: p,
+                killpg=lambda p, s: sent.append((p, s)),
+                started=lambda p: time.strftime("%a %b %d %H:%M:%S %Y",
+                                                time.gmtime(int(at) + off)))
+            self.assertEqual(sent, [])
+            return got[0]["state"]
+        for at in (1765400000.1, 1765400000.9):
+            self.assertEqual([state(at, off) for off in (0, 1, 2, -1)],
+                             ["running", "running", "gone", "gone"], at)
 
 
 class EarlierTest(tw16.Base):

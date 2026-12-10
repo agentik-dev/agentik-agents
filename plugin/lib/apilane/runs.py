@@ -774,10 +774,12 @@ def end_groups(roots, fid, alive, *, killpg=os.killpg, sleep=time.sleep, clock=t
 
 
 def _began(started, pid, at):
-    """n210: `pid` lives and `ps` dates its start (to the second, UTC) within a second of `at`."""
+    """n210: `pid` lives and `ps` dates its start (whole seconds, UTC) to `at`'s second or the
+    next: the check's process starts after `at` is read and within a second of it, so a start
+    in [floor(at), floor(at) + 2) is taken and none before `at`'s second (review 1 F2)."""
     try:
         when = calendar.timegm(time.strptime(started(pid), "%a %b %d %H:%M:%S %Y"))
-        return abs(when - float(at)) <= 1.5
+        return 0 <= when - math.floor(float(at)) <= 1
     except (TypeError, ValueError, OverflowError):
         return False
 
