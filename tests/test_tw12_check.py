@@ -103,5 +103,149 @@ class ParallelTest(al22.Tool):
         self.assertEqual(v["why"], "check-wrote:%s" % w["commit"].split(":", 1)[1], v)
 
 
+# -- n185: the tool's cases no review ran ------------------------------------------------------
+def fast(limit):
+    """The call's bound at `limit` s, the runner's grace and the answer's write cut small."""
+    return [mock.patch.object(CT, "LIMIT_SEC", limit), mock.patch.object(RUN, "GRACE_SEC", 0.1),
+            mock.patch.object(V, "ANSWER_SEC", 0.3)]
+
+
+class EndTest(al22.Tool):
+    def as_with_no_tool(self, script, **kw):
+        got = []
+        for rec, job in ((TOOLREC, "c1"), (NOTOOL, "c2")):
+            ws, res = self.tool({"commands": [["true"]], "rounds": 1}, script, rec=rec, id=job,
+                                **kw)
+            v = dict(ws[0]["verify"])
+            got.append((ws[0]["state"], ws[0]["commit"], ws[0]["paths"], v.get("proof"),
+                        v.get("why"), v.get("rounds"),
+                        [l.split(": ", 1)[1] for l in self.log(job)]))
+        self.assertEqual(got[0], got[1], got)
+        return got[0]
+
+    def test_a_turn_ending_timeout_after_a_call_reads_as_with_no_tool(self):
+        def script(h, n, turn):
+            put(h.tree, "ok.txt")
+            if "tick" in h.k:
+                self.assertIn("exit 0", h.ask()["text"])
+        st = self.as_with_no_tool(script, state="timeout")
+        self.assertEqual(st[:3], ("timeout", "ok", ["ok.txt"]), st)
+
+    def test_a_stop_after_a_call_reads_as_with_no_tool_and_leaves_no_process(self):
+        tag = "sleep 35.%d" % os.getpid()
+
+        def script(h, n, turn):
+            put(h.tree, "ok.txt")
+            if "tick" in h.k:
+                self.assertIn("exit 0", h.ask([0])["text"])
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(0.3)
+        got = []
+        for rec, job in ((TOOLREC, "c1"), (NOTOOL, "c2")):
+            t0 = time.monotonic()
+            ws, res = self.tool({"commands": [["true"], sh(tag)], "rounds": 1}, script,
+                                rec=rec, id=job)
+            self.assertLess(time.monotonic() - t0, 20)
+            v = ws[0]["verify"]
+            got.append((ws[0]["commit"], ws[0]["paths"], v.get("why"),
+                        [l.split(": ", 1)[1] for l in self.log(job)]))
+        self.assertEqual(got[0], got[1], got)
+        self.assertEqual(got[0][2], "stopped", got)
+        self.assertEqual(al21b._sleepers(tag), [])
+
+
+class BoundTest(al22.Tool):
+    def test_twenty_calls_each_cut_by_the_whole_bound_then_the_21st_is_refused(self):
+        texts, secs = [], []
+
+        def script(h, n, turn):
+            if turn > 1:
+                return
+            put(h.tree, "ok.txt")
+            for _ in range(CT.CALLS + 1):
+                t0 = time.monotonic()
+                a = h.ask([0], wait=10)
+                secs.append(time.monotonic() - t0)
+                texts.append((a or {}).get("text", "no answer"))
+            put(self.root, "turn-over")       # the after-turn run passes at once
+        cmd = sh("test -f '%s' && exit 0; sleep 30" % os.path.join(self.root, "turn-over"))
+        with fast(2.2)[0], fast(2.2)[1], fast(2.2)[2]:
+            ws, res = self.tool({"commands": [cmd], "rounds": 1, "wall_sec": 8}, script)
+        self.assertEqual(len(texts), CT.CALLS + 1, texts)
+        for t in texts[:CT.CALLS]:
+            self.assertIn("cut because the call's time ran out", t)
+        self.assertEqual(texts[-1], "refused: bound: %d calls a turn" % CT.CALLS)
+        self.assertLess(max(secs[:CT.CALLS]), 2.2, secs)
+        self.assertEqual((ws[0]["verify"]["proof"], ws[0]["verify"]["tool_calls"]),
+                         ("verified", CT.CALLS + 1), ws[0]["verify"])
+
+
+class PlaceTest(al22.Tool):
+    def test_a_call_that_waits_most_of_its_bound_for_a_place_answers_inside_it(self):
+        held, over = os.path.join(self.root, "held"), os.path.join(self.root, "over")
+        got = {}
+
+        def script(h, n, turn):
+            if turn > 1:
+                return
+            put(h.tree, "ok.txt")
+            if n == 1:     # the turn lasts until the second call has its answer
+                got[1] = h.ask([0])
+                end = time.monotonic() + 20
+                while not os.path.exists(over) and time.monotonic() < end:
+                    time.sleep(0.02)
+                return
+            end = time.monotonic() + 20
+            while not os.path.exists(held) and time.monotonic() < end:
+                time.sleep(0.02)
+            t0 = time.monotonic()
+            got[2] = h.ask([1], wait=20)
+            got["sec"] = time.monotonic() - t0
+            put(self.root, "over")
+        hold = sh("test -f '%s' && exit 0; touch '%s'; sleep 2.5" % (held, held))
+        long_ = sh("test -f '%s' && exit 0; sleep 30" % over)
+        with mock.patch.object(CT, "BUSY_SEC", 10), fast(5)[0], fast(5)[1], fast(5)[2]:
+            self.tool({"commands": [hold, long_], "jobs": 1, "rounds": 1, "wall_sec": 8},
+                      script, shards=2)
+        self.assertIn("exit 0", got[1]["text"])
+        self.assertIn("cut because the call's time ran out", got[2]["text"])
+        self.assertGreater(got["sec"], 2.0, got)
+        self.assertLess(got["sec"], 5.0, got)
+
+
+class SocketTest(unittest.TestCase):
+    def test_a_socket_planted_as_a_request_is_refused_at_once_as_a_fifo_is(self):
+        run = tempfile.mkdtemp(prefix="tw12-")
+        self.addCleanup(shutil.rmtree, run, True)
+        ran = []
+        serve = CT.Serve(run_dir=run, shown=["a"], cap_sec=5, python=al22.PY,
+                         work=lambda idx, stop, n, *a: (ran.append(idx), ("ran", False))[1])
+        serve.turn()
+        self.addCleanup(serve.close)
+        folder = os.path.join(run, CT.FOLDER)
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(s.close)
+        s.bind(os.path.join(folder, "request-1.json"))
+        s.listen(1)
+        t0, got = time.monotonic(), None
+        while got is None and time.monotonic() - t0 < 5:
+            serve.tick()
+            got = al22.response(folder, 1)
+            time.sleep(0.02)
+        self.assertIsNotNone(got)
+        self.assertIn("refused: request", got["text"])
+        self.assertLess(time.monotonic() - t0, 2)
+        self.assertEqual(ran, [])
+        al22.request(folder, 2, [0])
+        t0, got = time.monotonic(), None
+        while got is None and time.monotonic() - t0 < 5:
+            serve.tick()
+            got = al22.response(folder, 2)
+            time.sleep(0.02)
+        # as after a link or a FIFO: the refused file takes no number, and nothing ran
+        self.assertEqual((got or {}).get("text"), "refused: number: the lane expects request 1")
+        self.assertEqual(ran, [])
+
+
 if __name__ == "__main__":
     unittest.main()
