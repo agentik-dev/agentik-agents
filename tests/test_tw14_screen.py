@@ -126,7 +126,10 @@ class BareTest(Screen):
 
 # -- review 1 F1: a git folder split across two branches of one base ----------------------------
 
-FSMONITOR = '[core]\n\tbare = false\n\tworktree = ..\n\tfsmonitor = "touch %s; false"\n'
+# n276: with no `repositoryformatversion` git refuses the folder (exit 128) and runs nothing,
+# so the "not run" assertion could not fail; the review's check script's text.
+FSMONITOR = ('[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = ..\n'
+             '\tfsmonitor = "touch %s; false"\n')
 
 
 class SplitTest(Screen):
