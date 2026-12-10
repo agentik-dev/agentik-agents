@@ -836,7 +836,8 @@ def detach_run(job, roots, stdout, err, as_json, child=None, started=None, notes
     (review 1 F4); the child, run with --yes, prints them to its log and marks the month's. It
     carries `start_path` too, the absolute path of the run's start.json (al19 S1, n64). Under
     --json a child that ends before its start.json is one error object, a plain job's as
-    `fanout resume`'s (n213, n245): `detach.lost`, else `detach.ended`."""
+    `fanout resume`'s (n213, n245): `detach.lost`, else `detach.ended`; one still starting at
+    120 s is `run.starting` (n336)."""
     from apilane import messages, proc, runs
     budget = _raised_usd(job)
     path, made = runs.make(roots, job.id)
@@ -903,6 +904,11 @@ def detach_run(job, roots, stdout, err, as_json, child=None, started=None, notes
                     "reserved.%s" % (job.id, rc, " It said: " + said if said else "")))
             return 2 if rc == 0 else (rc if rc > 0 else 128 - rc)
         if time.monotonic() >= deadline:
+            if as_json:     # n336: one error object, as an early end's
+                fanout_error(stdout, "run.starting", {"id": job.id, "exit": 124}, text=(
+                    "fan-out %s: still starting after %s s, no pid yet; its log: %s" % (
+                        job.id, runs.START_SEC, log)), fix="agentik agents fanout status")
+                return 124
             stdout.write(job.id + "\n")
             stdout.flush()
             return 124
@@ -1128,6 +1134,24 @@ def trial_line(row):
     return "trial merge: running"
 
 
+def _line_out(stdout, text):
+    """N267: `text` and its newline in one write, flushed; a ^C between the two is held and
+    raised once the line is out, so no reader gets half a line."""
+    held = []
+    try:
+        previous = signal.signal(signal.SIGINT, lambda signum, _frame: held.append(signum))
+    except ValueError:          # not the main thread: written as before
+        previous = held
+    try:
+        stdout.write(text + "\n")
+        stdout.flush()
+    finally:
+        if previous is not held:    # None: a handler set outside Python, read as the default
+            signal.signal(signal.SIGINT, signal.SIG_DFL if previous is None else previous)
+    if held:
+        signal.raise_signal(signal.SIGINT)
+
+
 def watch(roots, word, since, session, as_json, parts, stdout, err):
     """`fanout watch` (al24 R7): one line an event, flushed; `wait`'s exit codes at the end."""
     from apilane import messages, progress, runs
@@ -1135,9 +1159,8 @@ def watch(roots, word, since, session, as_json, parts, stdout, err):
         for kind, obj in runs.watch(roots, word, session=session, since=since,
                                     alive=parts.alive):
             if kind == "event":
-                stdout.write((json.dumps(obj, sort_keys=True) if as_json
-                              else progress.brief(obj)) + "\n")
-                stdout.flush()
+                _line_out(stdout, json.dumps(obj, sort_keys=True) if as_json
+                          else progress.brief(obj))
                 continue
             run, end_kind, row = obj["run"], obj["kind"], obj["row"]
             if end_kind == "ended":
