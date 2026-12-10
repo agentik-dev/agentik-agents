@@ -341,8 +341,9 @@ def _texts(fields):
               "pace_usd", "max_month_usd", "left_usd", "need_usd"):
         if k in fields:
             out[k + "_text"] = cents(fields[k])
-    need = fields.get("need_usd")    # n212: a need of 0 is not said
-    out["need_text"] = "" if isinstance(need, (int, float)) and need <= 0 else (
+    need = fields.get("need_usd")    # n212, n254: a need that reads as $0.00 is not said
+    out["need_text"] = "" if isinstance(need, (int, float)) and (
+        need <= 0 or cents(need) == "$0.00") else (
         ", under the %s the helpers to resume need" % cents(need))
     run, fid = fields.get("running"), fields.get("id")
     if isinstance(run, str) and isinstance(fid, str):   # n287 N3: a helper's job, else the job

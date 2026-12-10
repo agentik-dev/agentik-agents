@@ -95,21 +95,25 @@ def _types(names, phases=None):
     """`2 explore, 1 review`; al24 R5: a writing helper's phase after its type, `1 implement:
     check`, several joined by `/` in the order they run. n192: where writers share a phase,
     each phase is counted once (`8 implement: 5 turn/2 check/1 screen`), so the line is
-    bounded by the phases, not by the writers."""
+    bounded by the phases, not by the writers. n254: where a type's phases do not cover its
+    writers, or any type on the line is counted, every type's phases are counted."""
     counts = {}
     for n in names:
         counts[n] = counts.get(n, 0) + 1
     order = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
     phases = list(phases or []) + [None] * len(names)
+    got = {kind: {} for kind in counts}
+    for n, p in zip(names, phases):
+        if isinstance(p, str) and p:
+            got[n][p] = got[n].get(p, 0) + 1
+    counted = any(len(g) < sum(g.values()) or 0 < sum(g.values()) < counts[k]
+                  for k, g in got.items())
 
     def ph(kind):
-        got = {}
-        for n, p in zip(names, phases):
-            if n == kind and isinstance(p, str) and p:
-                got[p] = got.get(p, 0) + 1
-        if len(got) < sum(got.values()):
-            return ": " + "/".join("%d %s" % (c, p) for p, c in got.items())
-        return ": " + "/".join(got) if got else ""
+        g = got[kind]
+        if counted:
+            return ": " + "/".join("%d %s" % (c, p) for p, c in g.items()) if g else ""
+        return ": " + "/".join(g) if g else ""
     if len(names) == 1:
         return order[0][0] + ph(order[0][0])
     return ", ".join("%d %s%s" % (c, n, ph(n)) for n, c in order)
