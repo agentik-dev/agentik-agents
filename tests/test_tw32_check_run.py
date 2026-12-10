@@ -17,6 +17,7 @@ live state: every command runs in a temp home under this platform's real wall wh
 - n326: `shown_bytes` cuts at 200 bytes and never inside an escape.
 """
 import os
+import subprocess
 import stat
 import sys
 import tempfile
@@ -173,6 +174,20 @@ class KeptTest(al28.Bin, unittest.TestCase):
     @staticmethod
     def top_of(rec):
         return os.path.dirname(os.path.dirname(os.path.dirname(rec["log"])))
+
+    def test_an_acl_or_a_flag_a_command_set_is_a_changed_tree(self):     # review 1 F1
+        tree = [("100755", "scripts/check"), ("100644", "src/a.py")]
+        for mark in ("chmod +a 'everyone deny write' src/a.py", "chflags uchg src/a.py"):
+            with self.subTest(mark=mark):
+                C._drop_kept()
+                del self.built[:]
+                one = self.start(mark + " && exit 3", tree)
+                if one["exit"] != 3:
+                    self.skipTest("this volume takes no ACL or flag: %r" % (one,))
+                self.addCleanup(subprocess.run, ["chflags", "-R", "nouchg", self.top_of(one)],
+                                capture_output=True)
+                two = self.start("echo x >> src/a.py && exit 5; exit 6", tree)
+                self.assertEqual((two["exit"], len(self.built)), (5, 2))
 
     def test_a_second_start_of_the_same_tree_takes_the_kept_placeholders(self):
         tree = [("100755", "scripts/check"), ("100644", "src/a.py")]

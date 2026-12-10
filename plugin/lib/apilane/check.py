@@ -953,10 +953,10 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
             out.append(rec)
             if rec["cut"] or rec["exit"] != 0:
                 break
+        return out      # review 1 F2: inside the try, so a signal here keeps the records
     except BaseException as e:
         e.records = list(out)
         raise
-    return out
 
 
 # -- the start, at the plan (al28) ----------------------------------------------------------------
@@ -1054,8 +1054,10 @@ _KEPT_LOCK = threading.Lock()
 
 
 def _scan(worktree):
-    """N297: `(path, mode, size)` of each entry under `worktree`, sorted; None where one is not
-    read."""
+    """N297: `(path, mode, size, flags, ctime)` of each entry under `worktree`, sorted; None
+    where one is not read. The inode's change time moves on any ACL, flag, extended attribute,
+    mode or content change, so a command's `chmod +a` or `chflags` is a changed tree (review 1
+    F1), at no cost beyond the `lstat`."""
     out, faults = [], []
     for here, folders, files in os.walk(worktree, onerror=faults.append):
         for name in folders + files:
@@ -1063,7 +1065,8 @@ def _scan(worktree):
                 st = os.lstat(os.path.join(here, name))
             except OSError:
                 return None
-            out.append((os.path.join(here, name), st.st_mode, st.st_size))
+            out.append((os.path.join(here, name), st.st_mode, st.st_size,
+                        getattr(st, "st_flags", 0), st.st_ctime_ns))
     return None if faults else sorted(out)
 
 
