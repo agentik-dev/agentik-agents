@@ -173,6 +173,55 @@ class ResumeChainTest(Base):
         J.from_obj(n2)
 
 
+class ReviewOneTest(Base):
+    """Review 1 of tw16: F1, F2 and N2, each from the reviewer's probe."""
+    def test_f1_a_resume_of_a_resume_names_the_whole_chains_paths_and_rounds(self):
+        self.first()                        # c1: s2 wrote b.txt in its round, its check failed
+        new, _i = self.plan()
+        RUNS.make(self.roots, new["id"])
+        RUNS.write(self.roots, new["id"], "start.json", {
+            "schema": RUNS.START_SCHEMA, "id": new["id"], "pid": 1, "pid_started": "x",
+            "budget_usd": new["budget_usd"]})
+        self.fan(J.from_obj(new), writes=lambda t, n, k: put(t, "c.txt"))   # c1-r2: c.txt
+        n2, _info = self.plan("c1-r2")
+        p = n2["shards"][0]["prompt"]
+        self.assertEqual(p.count("The lane resumes this helper"), 1, p)
+        self.assertEqual(("b.txt" in p, "c.txt" in p), (True, True), p)
+        self.assertIn("after 2 rounds already made", p)
+
+    def test_f2_status_text_of_a_lost_job_never_prints_round_none(self):
+        self.lost_job_of()
+        parts = mock.Mock()
+        parts.alive = dead
+        out, errs = io.StringIO(), []
+        with mock.patch.object(CLI, "session_id", lambda *a: "sess-1"):
+            CLI.run_verbs(("status", ["c1"], False), self.roots, parts, out, errs.append)
+        text = out.getvalue()
+        self.assertIn("s1 (implement): ok", text)
+        self.assertNotIn("None", text)
+
+    def test_n2_a_kept_helpers_next_keeps_its_branch_where_another_is_resumed(self):
+        job = self.first()                  # s1 verified and kept, s2 failed its check
+        RUNS.write(self.roots, job.id, "fanout.json", {"id": job.id, "rc": 1, "shards": [
+            {"label": s.label, "type": s.type, "state": "ok", "write": w}
+            for s, w in zip(job.shards, self.writes_of(self.res))]})
+        got = {h["label"]: h for h in RUNS.helpers_of(self.roots, "c1", alive=dead)}
+        self.assertEqual(got["s2"]["next"], [RESUME])
+        nxt = got["s1"]["next"]
+        self.assertIn("merge --no-ff", nxt[0])
+        self.assertFalse(any("branch -D" in x for x in nxt), nxt)
+        for line in nxt:                    # the caller runs s1's lines, then the resume
+            self.git(*__import__("shlex").split(line)[3:])
+        tip = self.sha("c1-01")
+        new, _i = self.plan()
+        self.assertEqual(new["resume"]["kept"], ["c1-01"])
+        self.lost(new["id"], new)
+        n2, _ = self.plan("c1-r2", only="s1", prompt="p")
+        self.assertEqual(n2["shards"][0].get("from"), tip)
+
+    lost_job_of = LostTest.lost_job
+
+
 class BookedTest(Base):
     def test_life_b1_a_kill_in_a_later_rounds_check_counts_the_checkpoints_cost(self):
         self.first()
