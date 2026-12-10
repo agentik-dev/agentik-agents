@@ -6,8 +6,10 @@ is the lane's own body run by this interpreter's system twin, every folder a thr
 
 - n257: an object with an `id` and no `method` is answered -32600; a client's response object
   (`id` with `result` or `error`) gets no answer.
-- n180: a call's command logs keep the command's index in their name, `round-<k>-<n>.log`, as
-  `check.run` names a round's logs, and the shard's rounds count on from there.
+- n180: a call's command logs keep the command's place in the call in their name, and the
+  shard's rounds count on from there; n312: a call's log is `round-<k>-call-<n>.log`, n its place
+  in the call, so its name never reads as an after-turn run's `round-<k>-<n>.log`, n the job's
+  command index.
 """
 import os
 import select
@@ -74,8 +76,8 @@ class LogNameTest(al22.Tool):
         self.tool({"commands": cmds, "rounds": 1}, script)
         self.assertTrue(all(a and not a["error"] for a in answers[0]), answers)
         got = sorted(os.listdir(os.path.join(dirs[0], "log")))
-        self.assertEqual(got, ["round-1-1.log", "round-1-2.log", "round-1-3.log",
-                               "round-2-1.log",
+        self.assertEqual(got, ["round-1-call-1.log", "round-1-call-2.log", "round-1-call-3.log",
+                               "round-2-call-1.log",
                                "round-3-1.log", "round-3-2.log", "round-3-3.log"])
 
 
@@ -90,7 +92,7 @@ class LogRenameFailsTest(al22.Tool):
         real, failed = os.rename, []
 
         def rename(src, dst, *a, **k):
-            if dst.endswith("round-1-2.log") and not failed:
+            if dst.endswith("round-1-call-2.log") and not failed:
                 failed.append(dst)
                 raise OSError(5, "injected")
             return real(src, dst, *a, **k)
