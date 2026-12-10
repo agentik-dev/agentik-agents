@@ -881,10 +881,12 @@ def _control(rel):
 
 
 def shown(rel):
-    """A path or a key as a line or a record names it: each control character as `\\xNN`, so
-    none can start a line of its own, and each of HIDDEN as `\\uNNNN` (n323)."""
-    return "".join("\\x%02x" % ord(c) if ord(c) < 0x20 or ord(c) == 0x7f else
-                   "\\u%04x" % ord(c) if ord(c) in HIDDEN else c for c in rel)
+    """A path or a key as a line or a record names it: each control character, C1 among them,
+    as `\\xNN`, so none can start a line of its own, and a line or paragraph separator and each
+    of HIDDEN as `\\uNNNN` (n323), as `run.shown` escapes them (n341)."""
+    return "".join(("\\x%02x" if ord(c) < 0x100 else "\\u%04x") % ord(c)
+                   if unicodedata.category(c) in ("Cc", "Zl", "Zp") or ord(c) in HIDDEN else c
+                   for c in rel)
 
 
 def _shown_rec(rec):

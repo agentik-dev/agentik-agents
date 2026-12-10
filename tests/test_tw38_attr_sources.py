@@ -23,6 +23,8 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "plugin", "lib"))
 sys.path.insert(0, HERE)
 import test_tw14_screen as S  # noqa: E402  (its throwaway repo and worktree)
+from apilane import run as RUN  # noqa: E402
+from apilane import trial as T  # noqa: E402
 
 W = S.W
 
@@ -107,6 +109,34 @@ class DeletedAttributesTest(S.Screen):
         rec = self.settle()
         self.assertEqual((rec["commit"], rec["refused"]), ("ok", []), rec)
         self.assertEqual(rec["paths"], ["doc/.gitattributes", "doc/a.md"])
+
+
+# -- n341: `write.shown` escapes as `run.shown` ------------------------------------------------
+
+class ShownTest(unittest.TestCase):
+    def test_separators_and_c1_controls_are_escaped_as_run_shown_does(self):
+        text = "a\u2028b\u2029c\x85d\x9fe\u202ef\x1bg"
+        self.assertEqual(W.shown(text), "a\\u2028b\\u2029c\\x85d\\x9fe\\u202ef\\x1bg")
+        self.assertEqual(W.shown(text), RUN.shown(text))
+
+    def test_other_characters_stay(self):
+        for kept in ("a\u200cb", "a\u00e9b", "\U0001F3F4\U000E0067\U000E007F", "a\u00adb", "a\\x85"):
+            self.assertEqual(W.shown(kept), kept)
+
+
+# -- n342: `trial.overlap` keys a helper git cannot diff by raw names --------------------------
+
+class OverlapRawTest(S.Screen):
+    def test_a_hidden_character_path_is_counted_once(self):
+        name = "a\u200bb.txt"
+        self.put(name, "x\n")
+        rec = self.settle()
+        self.assertEqual((rec["commit"], rec["paths"]), ("ok", ["a\\u200bb.txt"]), rec)
+        got = T.overlap(self.repo, self.base, [
+            {"branch": "c1", "head": rec["head"], "paths": rec["paths"]},
+            {"branch": "c2", "head": "0" * 40, "paths": rec["paths"]}])
+        self.assertEqual([(f["path"], f["helpers"]) for f in got["files"]],
+                         [("a\\u200bb.txt", ["c1", "c2"])], got)
 
 
 if __name__ == "__main__":
