@@ -23,8 +23,11 @@ RAW = ("diff", "--raw", "-z", "--no-color", "--no-ext-diff", "--no-textconv", "-
 # design 3 F21 and N4: no rerere cache, no renormalising filter pass, no signing, no stat
 # n172: a submodule is never recursed into, so its own configuration routes no command
 NOREC = ("-c", "submodule.recurse=false")
+# tw15 N1: `-s ort`, so `pull.twohead` cannot pick `ours`; `_merge_one` empties the trial branch's
+# `mergeOptions`, whose `-s` and `-X` git adds to the command line's
 MERGE = NOREC + ("-c", "rerere.enabled=false", "-c", "merge.renormalize=false", "merge",
-                 "--no-ff", "--no-edit", "--no-gpg-sign", "--no-stat", "--no-verify-signatures")
+                 "-s", "ort", "--no-ff", "--no-edit", "--no-gpg-sign", "--no-stat",
+                 "--no-verify-signatures")
 HUNK = re.compile(rb"^@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@ ?(.*)\Z", re.S)
 # tw15 (adv-commit B3): `union`, a driver built into git, joins both sides of a conflict, and an
 # attributes file, a helper's or main's, can name it. A driver the configuration defines is found
@@ -418,6 +421,7 @@ def _merge_one(rec, tree, branch, lock):
     from apilane import write as _write
     with _held(lock):
         rc, _o, err = _write.git(tree, "-c", TEXT % shlex.quote(_write._git()),
+                                 "-c", "branch.%s.mergeOptions=" % rec["branch"],
                                  *(MERGE + (branch,)))
     if rc == 0:
         rec["merged"].append(branch)

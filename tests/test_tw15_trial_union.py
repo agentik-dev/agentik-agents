@@ -163,5 +163,29 @@ class Configured(Fixture):
         self.assertEqual(rec["head"], g(rec["worktree"], "rev-parse", "HEAD"))
         self.assertEqual(text, "x = 2\n")
 
+    def vector(self, key, value):
+        self.base({"m.py": "x = 1\n"})
+        self.helper("c1-01", {"m.py": "x = 2\n"})
+        self.helper("c1-02", {"m.py": "x = 3\n"})
+        g(self.repo, "config", key, value)
+        rec, text = self.trial(check=None)
+        self.assertEqual(rec["merged"], ["c1-01"])
+        self.assertEqual(rec["conflicts"], [{"branch": "c1-02", "paths": ["m.py"]}])
+        self.assertEqual(text, "x = 2\n")
+
+    def test_n1_pull_twohead_cannot_pick_the_strategy(self):
+        """p_vec.py twohead: `pull.twohead=ours`; before the fix merged 2 of 2, both changes lost."""
+        self.vector("pull.twohead", "ours")
+
+    def test_n1_the_trial_branchs_merge_options_cannot_pick_a_side(self):
+        """p_vec.py mergeopts: `branch.c1-trial.mergeOptions=-Xours`; before the fix merged 2 of 2,
+        c1-02's change lost."""
+        self.vector("branch.c1-trial.mergeOptions", "-Xours")
+
+    def test_n1_the_trial_branchs_merge_options_cannot_add_a_strategy(self):
+        """`-s` in mergeOptions is added to the command line's: `-s ours` must not join either."""
+        self.vector("branch.c1-trial.mergeOptions", "-s ours")
+
+
 if __name__ == "__main__":
     unittest.main(argv=sys.argv[:1] + sys.argv[1:], verbosity=1)
