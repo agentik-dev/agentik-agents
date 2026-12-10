@@ -21,12 +21,14 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "plugin", "lib"))
 sys.path.insert(0, HERE)
 import test_tw14_screen as S  # noqa: E402  (its throwaway repo and worktree)
+from apilane import progress as PROG  # noqa: E402
 from apilane import run as RUN  # noqa: E402
 from apilane import trial as T  # noqa: E402
 
@@ -170,6 +172,73 @@ class UnbornLostTest(unittest.TestCase):
         self.assertEqual((got["paths"], got["refused"]), ([".gitattributes", "a.txt", "b.md"],
                                                           False), got)
         self.assertFalse(os.path.exists(self.mark), "the clean filter ran")
+
+
+# -- n334: `progress.follow` never reads the whole file on a poll ------------------------------
+
+class FollowTest(unittest.TestCase):
+    def setUp(self):
+        self.d = os.path.realpath(tempfile.mkdtemp(prefix="tw38-"))
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.path = os.path.join(self.d, "events.jsonl")
+
+    def write(self, lines, mode="w"):
+        with open(self.path, mode) as fh:
+            fh.write("".join('{"n": %d, "event": "%s", "pad": "%s"}\n' % (n, e, "x" * 200)
+                             for n, e in lines))
+
+    def polled(self, offset, ident):
+        """follow's result and the bytes it read."""
+        seen = []
+        real = open
+
+        class Counted:
+            def __init__(self, fh):
+                self.fh = fh
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                self.fh.close()
+
+            def __getattr__(self, name):
+                got = getattr(self.fh, name)
+                if name not in ("read", "readline"):
+                    return got
+
+                def counted(*a):
+                    out = got(*a)
+                    seen.append(len(out))
+                    return out
+                return counted
+        with mock.patch.object(PROG, "open", lambda *a: Counted(real(*a)), create=True):
+            got = PROG.follow(self.path, offset, ident)
+        return got, sum(seen)
+
+    def test_an_idle_poll_reads_the_first_line_only(self):
+        self.write((n, "plan") for n in range(1, 2001))
+        got, offset, ident = PROG.follow(self.path)
+        self.assertEqual(len(got), 2000)
+        (more, again, ident2), read = self.polled(offset, ident)
+        self.assertEqual((more, again, ident2), ([], offset, ident))
+        self.assertLess(read, 1024)
+        self.write([(2001, "plan")], "a")
+        (more, _o, _i), read = self.polled(offset, ident)
+        self.assertEqual([o["n"] for o in more], [2001])
+        self.assertLess(read, 2048)
+
+    def test_a_cut_or_replaced_file_is_read_from_its_start(self):
+        self.write((n, "plan") for n in range(1, 4))
+        _g, offset, ident = PROG.follow(self.path)
+        self.write([(1, "done")])                    # cut below the offset, the same first bytes
+        self.assertEqual([o["event"] for o in PROG.follow(self.path, offset, ident)[0]], ["done"])
+        self.write((n, "plan") for n in range(1, 4))
+        _g, offset, ident = PROG.follow(self.path)
+        os.unlink(self.path)                         # replaced: another file, grown past it
+        self.write([(n, "done") for n in range(1, 6)])
+        got = PROG.follow(self.path, offset, ident)[0]
+        self.assertEqual([o["event"] for o in got], ["done"] * 5)
 
 
 if __name__ == "__main__":

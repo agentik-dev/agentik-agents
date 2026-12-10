@@ -110,19 +110,25 @@ def read(path, offset=0):
 
 def follow(path, offset=0, ident=None):
     """([event objects], next offset, (device, inode, digest)): as `read`, the identity and the
-    bytes from one open of the file; a file that is not `ident`, or whose bytes before `offset`
-    are not the ones read (cut in place, n247), is read from its start (n188, review 1 F1), so
-    no event is given twice or lost."""
+    bytes from one open of the file; a file that is not `ident`, shorter than `offset`, or whose
+    first line is not the one read (cut in place, n247), is read from its start (n188, review 1
+    F1), so no event is given twice or lost. A poll reads the first line and the bytes past
+    `offset`, never the whole file (n334)."""
     try:
         with open(path, "rb") as fh:
             st = os.fstat(fh.fileno())
+            start, first = offset, fh.readline(offset) if offset else b""
+            if ident is not None and (st.st_size < offset or ident != (
+                    st.st_dev, st.st_ino, _digest(first))):
+                start, first = 0, b""
+            fh.seek(start)
             data = fh.read()
     except OSError:
         return [], offset, ident
-    if ident is not None and ident != (st.st_dev, st.st_ino, _digest(data[:offset])):
-        offset = 0
-    got, offset = _lines(data[offset:], offset)
-    return got, offset, (st.st_dev, st.st_ino, _digest(data[:offset]))
+    got, end = _lines(data, start)
+    if not start and end:
+        first = data[:data.index(b"\n") + 1]
+    return got, end, (st.st_dev, st.st_ino, _digest(first))
 
 
 def _digest(data):
