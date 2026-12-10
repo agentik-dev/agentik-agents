@@ -1,0 +1,186 @@
+#!/usr/bin/python3
+"""Row tw22-stop-run: the run and stop rows of the lane's fan-out (`fanout.py`).
+
+n288: a stop caught before the run's handlers holds no helper's branch. n289: a stop caught
+while the reservation raises keeps its signal's name on the raise. n290: a stop that lands
+after the last stop check and before the turn's thread starts skips the turn at 0. n291: a
+helper that never starts its turn still closes its check tool. n292: SIGINT as the reservation
+returns, and a raise after the reservation, settle at 0 with the caller's handlers back.
+
+Run as `python3 tests/test_tw22_stop_run.py`. No test starts the real claude: every repo is a
+throwaway in a temp folder, every turn a stand-in, every run a record under a temp state root,
+every key made up. The signal tests that end the job run it in a child process. Stdlib, 3.9.
+"""
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, HERE)
+os.environ.update(GIT_AUTHOR_DATE="2026-01-01T00:00:00Z", GIT_COMMITTER_DATE="2026-01-01T00:00:00Z")
+import test_al20_writers_job as al20  # noqa: E402
+import test_al3_fanout as al3  # noqa: E402
+import test_tw17_stop_window as tw17  # noqa: E402
+from apilane import fanout as F  # noqa: E402
+from apilane import ledger as L  # noqa: E402
+
+
+def term_at_reserve(raises=None):
+    """`ledger.reserve` that sends the lane SIGTERM as it returns, or raises `raises` after."""
+    real = L.reserve
+
+    def reserve(*a, **k):
+        out = real(*a, **k) if raises is None else None
+        os.kill(os.getpid(), signal.SIGTERM)
+        if raises is not None:
+            raise raises
+        return out
+    return mock.patch.object(L, "reserve", reserve)
+
+
+class HoldTest(tw17._Caught, al20.Writers):
+    """n288: a stop caught at the reservation is replayed before the hold, which then holds
+    nothing."""
+
+    def test_a_stop_at_the_reservation_makes_no_branch(self):
+        before = self.branches()
+        with term_at_reserve():
+            res = self.fan(self.job(id="hb1", kinds=("implement", "implement")))
+        self.assertEqual(self.calls, ["probe"])
+        self.assertEqual([(s.state, s.reason) for s in res.shards],
+                         [("skipped", "stopped"), ("skipped", "stopped")])
+        self.assertEqual([w.get("branch_left") for w in self.writes_of(res)], [None, None])
+        self.assertEqual(self.branches(), before)
+        self.assertEqual(tw17.kinds(self.roots), ["reserve", "settle"])
+        self.assertEqual(self.stray, [])
+
+
+class ReserveRaisesTest(tw17._Caught, al3.Base):
+    """n289: the reservation refuses after a stop was caught; the raise names the signal."""
+
+    def test_the_raise_keeps_the_signals_name(self):
+        mine = signal.getsignal(signal.SIGTERM)
+        with term_at_reserve(raises=F.FanoutError("day.cap")):
+            with self.assertRaises(F.FanoutError) as cm:
+                al3.run_fanout(al3.make_job(), self.roots, al3.Harness(self.roots))
+        self.assertEqual(cm.exception.code, "day.cap")
+        self.assertEqual(getattr(cm.exception, "signame", None), "SIGTERM")
+        self.assertEqual(cm.exception.fields, {})
+        self.assertIs(signal.getsignal(signal.SIGTERM), mine)
+        self.assertEqual(self.stray, [])
+
+    def test_no_signal_no_name(self):
+        with mock.patch.object(L, "reserve", side_effect=F.FanoutError("day.cap")):
+            with self.assertRaises(F.FanoutError) as cm:
+                al3.run_fanout(al3.make_job(), self.roots, al3.Harness(self.roots))
+        self.assertIsNone(getattr(cm.exception, "signame", None))
+
+
+class StartWindowTest(tw17._Caught, al3.Base):
+    """n290: SIGTERM at the `shard.start` line, after the last stop check, before `t.start()`."""
+
+    def test_the_turn_is_skipped_and_books_nothing(self):
+        h = al3.Harness(self.roots)
+
+        def emit(event, **fields):
+            h.emit(event, **fields)
+            if event == "shard.start":
+                os.kill(os.getpid(), signal.SIGTERM)
+        r = al3.run_fanout(al3.make_job(budget=1.0), self.roots, h, emit=emit)
+        self.assertEqual(h.shard_kw, [])
+        self.assertEqual([(s.state, s.cost_usd, s.estimated, s.reason) for s in r.shards],
+                         [("skipped", 0.0, False, "stopped")])
+        self.assertEqual((r.spent_usd, r.rc), (0.0, 1))
+        self.assertEqual(tw17.kinds(self.roots), ["reserve", "settle"])
+        self.assertEqual(al3.log_lines(self.roots)[-1]["spent_usd"], 0.0)
+        self.assertEqual(L.day(self.roots)["held_usd"], 0.0)
+        self.assertEqual(self.stray, [])
+
+
+class FakeServe:
+    def __init__(self):
+        self.closed = 0
+
+    def close(self):
+        self.closed += 1
+
+
+def a_run(roots, job):
+    return F._Run(job, al3.make_lane(), roots, "sess-1", lambda *a, **k: None, None,
+                  lambda pid: "s", "s")
+
+
+class SkippedServeTest(al3.Base):
+    """n291: a helper that never starts its turn closes its check tool (a stand-in serve)."""
+
+    def test_each_queued_helper_closes_its_serve_once(self):
+        job = al3.make_job(shards=(("a", "review", "p"), ("b", "review", "q")))
+        state = a_run(self.roots, job)
+        slots = [F._Slot(n, s, "t1-%02d" % n, "m") for n, s in enumerate(job.shards, start=1)]
+        serves = [FakeServe(), FakeServe()]
+        for slot, serve in zip(slots, serves):
+            slot.serve = serve
+        state.stop.set()
+        state.go(slots, lambda *a, **k: self.fail("no turn starts"), {})
+        self.assertEqual([s.result.reason for s in slots], ["stopped", "stopped"])
+        self.assertEqual([s.closed for s in serves], [1, 1])
+
+    def test_a_helper_with_no_grant_closes_its_serve(self):
+        job = al3.make_job(budget=0.0001)
+        state = a_run(self.roots, job)
+        slot = F._Slot(1, job.shards[0], "t1-01", "m")
+        slot.serve = FakeServe()
+        state.go([slot], lambda *a, **k: self.fail("no turn starts"), {})
+        self.assertEqual(slot.result.state, "skipped")
+        self.assertEqual(slot.serve.closed, 1)
+
+
+CHILD = tw17.CHILD.replace("signal.getsignal(sig) is signal.SIG_DFL",
+                           "signal.getsignal(sig) in (signal.SIG_DFL, signal.default_int_handler)")
+
+
+class SigintTest(unittest.TestCase):
+    """n292: SIGINT as the reservation returns ends the job settled at 0, its handler back."""
+
+    def test_sigint_as_the_reservation_returns(self):
+        self.assertNotEqual(CHILD, tw17.CHILD)
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        p = subprocess.run([sys.executable, "-c", CHILD, HERE, td.name, "SIGINT", "reserve"],
+                           capture_output=True, text=True, timeout=tw17.CHILD_SEC)
+        self.assertEqual(p.returncode, 0, p.stderr[-400:])
+        self.assertEqual(p.stdout.split("\n")[0],
+                         "returned 1 0.0 0 ['skipped', 'skipped'] True")
+        roots = al3.make_roots(td.name)
+        self.assertEqual(tw17.kinds(roots), ["reserve", "settle"])
+        self.assertEqual(L.day(roots)["held_usd"], 0.0)
+
+
+class RaiseAfterReserveTest(tw17._Caught, al3.Base):
+    """n292: a raise after the reservation, before the run's handlers, with a stop caught."""
+
+    def test_it_goes_up_settled_at_0_with_the_handlers_back(self):
+        mine = signal.getsignal(signal.SIGTERM)
+        h = al3.Harness(self.roots)
+
+        def emit(event, **fields):
+            h.emit(event, **fields)
+            if event == "reserved":
+                raise RuntimeError("a caller's line")
+        with term_at_reserve():
+            with self.assertRaises(RuntimeError):
+                al3.run_fanout(al3.make_job(), self.roots, h, emit=emit)
+        self.assertEqual(h.shard_kw, [])
+        self.assertEqual(tw17.kinds(self.roots), ["reserve", "settle"])
+        self.assertEqual(al3.log_lines(self.roots)[-1]["spent_usd"], 0.0)
+        self.assertIs(signal.getsignal(signal.SIGTERM), mine)
+        self.assertEqual(self.stray, [])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=0)

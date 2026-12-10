@@ -496,6 +496,7 @@ class _Slot(object):
         self.turn = None        # (raw, error) of its turns so far
         self.check_t0 = None    # when its check began (al24 R5)
         self.billed = None      # tw4 n233: its turn's billed figure, read before any end
+        self.begun = False      # n290: its thread passed its stop check and runs its turn
         self.view = {"label": shard.label, "type": shard.type, "run": run, "phase": "queued",
                      "round": 0, "rounds": None, "check": None, "check_sec": None, "turns": 0,
                      "cost_usd": 0.0, "last": None, "branch": None, "head": None,
@@ -777,6 +778,8 @@ class _Run(object):
         self.emit("shard.end", run=slot.run, **result._asdict())
         if slot.thread is None:     # never started: its end is here (al24 R6)
             self.shard_end(slot)
+        if not slot.begun and getattr(slot, "serve", None) is not None:
+            slot.serve.close()      # n291: a helper that never began its turn closes its tool
 
     def finish(self, slot, raw, error):
         """A shard's own end, on its worker thread."""
@@ -838,7 +841,8 @@ class _Run(object):
         figure the CLI billed is booked, measured, since nothing runs after it; else the grant,
         since a turn ended mid-request may have spent what its stream does not show."""
         with self.cond:
-            running = [s for s in self.slots if s.state == "running" and not s.booked]
+            running = [s for s in self.slots if s.state == "running" and not s.booked
+                       and s.begun]     # n290: one not begun skips itself at 0
             for s in running:
                 s.booked = True
             spent = [self._billed(s) for s in running]     # read before any TERM of ours
@@ -1033,6 +1037,15 @@ class _Run(object):
 
     def _work_steps(self, slot, run_shard, kwargs):
         raw = error = None
+        with self.cond:     # n290: a stop that came before this thread starts no turn
+            skip = self.stop.is_set() and not slot.booked
+            slot.booked, slot.begun = slot.booked or skip, not skip
+        if skip:
+            self.pool.settle(slot.grant, 0.0)
+            slot.counted = True
+            self._end(slot, ShardResult(slot.shard.label, slot.shard.type, "skipped", 0.0,
+                                        False, None, "stopped", slot.model))
+            return
         def note(**f):
             if "billed" in f:   # tw4 n233: what a stop books, never a key of the view
                 slot.billed = f.pop("billed")
@@ -1251,8 +1264,13 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
                               max_day_usd=lane.max_day_usd, session=session, pid=os.getpid(),
                               pid_started=pid_started, now=now, soft=SOFT, warn=planned,
                               max_month_usd=getattr(lane, "max_month_usd", None))
-    except BaseException:
+    except BaseException as e:
         _restore_signals(previous)
+        if early:   # n289: a stop caught while the reservation raised keeps its name
+            try:
+                e.signame = signal.Signals(early[0]).name
+            except (AttributeError, ValueError):
+                pass
         raise
     # al20 review 1 B2: from here a raise, in a caller's line or the lane's own code, settles the
     # reservation with what was booked before it goes on up, so no day holds a job's whole budget;
@@ -1317,6 +1335,8 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
                         slot.shard.prompt, slot.cmds, ctx.rounds, tool=ctx.tool))
                     if ctx.tool:
                         slot.serve = _verify.serve_for(ctx, slot)
+                if state.stop.is_set():     # n288: a stop caught at the reservation holds none
+                    continue
                 why = _write.hold(w, lock)      # each branch held from the reservation (al20 R4)
                 slot.held, slot.hold_why = why is None, why
 
