@@ -1072,6 +1072,15 @@ def helpers(roots, end):
             s = dict(s)
             s.setdefault("run", "%s-%02d" % (end.get("id"), n))
             out.append(helper(roots, s))
+    return held(out)
+
+
+def held(out):
+    """`out`, where a helper's `next` names `fanout resume`, with each `branch -D` line left out
+    of the others': the resume keeps their branches by name (review 1 N2)."""
+    if any(x.startswith("agentik agents fanout resume ") for h in out for x in h.get("next") or []):
+        for h in out:
+            h["next"] = [x for x in h.get("next") or [] if " branch -D " not in x]
     return out
 
 
@@ -1119,7 +1128,7 @@ def helpers_of(roots, fid, alive=None):
         h["next"] = ["agentik agents fanout resume %s" % shlex.quote(fid)] if (
             h.get("worktree") or h.get("branch")) else []
         out.append(h)
-    return out
+    return held(out)
 
 
 ENDED_KEYS = ("state", "verify", "commit", "branch", "head", "from_sha", "paths", "rounds",
