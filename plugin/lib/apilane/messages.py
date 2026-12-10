@@ -342,7 +342,10 @@ def _texts(fields):
         if k in fields:
             out[k + "_text"] = cents(fields[k])
     need = fields.get("need_usd")    # n212, n254: a need that reads as $0.00 is not said
-    odd = isinstance(need, float) and need - need != 0   # n324: NaN, inf, -inf read as unknown
+    try:            # n324: NaN, inf, -inf read as unknown; n348: as a string too
+        odd = float(need) - float(need) != 0
+    except (TypeError, ValueError, OverflowError):
+        odd = False
     out["need_text"] = "" if isinstance(need, (int, float)) and not odd and (
         need <= 0 or cents(need) == "$0.00") else (
         ", under the %s the helpers to resume need" % ("$?" if odd else cents(need)))
@@ -545,8 +548,10 @@ KEYS_MAX = 120     # n280: the bytes a trial's line gives the keys it refused
 
 def keys_text(keys):
     """The keys joined, as many as fit KEYS_MAX bytes whole, then how many more; a key that does
-    not fit is passed over for a later one that does (n322)."""
-    keys = [str(k) for k in keys] if isinstance(keys, list) else [str(keys)]
+    not fit is passed over for a later one that does (n322); a lone surrogate is printed escaped
+    (n348)."""
+    keys = [str(k).encode("utf-8", "backslashreplace").decode("utf-8")
+            for k in (keys if isinstance(keys, list) else [keys])]
 
     def text(shown):
         more = len(keys) - len(shown)

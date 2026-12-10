@@ -5,6 +5,8 @@ lane's own body run by this interpreter's system twin, every folder a throwaway.
 
 - n346: `tw2.Server.hear` reads lines from its own buffer, so two lines in one write are both
   heard.
+- n348: `keys_text` prints a key holding a lone surrogate escaped and never raises; a string
+  need of "nan" or "inf" reads `$?`, as n324's numeric case does.
 """
 import os
 import shutil
@@ -18,6 +20,7 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 import test_al22_check_tool as al22  # noqa: E402  (its server body)
 import test_tw2_checktool as tw2  # noqa: E402  (the server spoken to over its pipes)
+from apilane import messages as M  # noqa: E402
 
 CT, PY = al22.CT, al22.PY
 
@@ -39,6 +42,35 @@ class HearTest(unittest.TestCase):
         self.assertTrue(self.srv.quiet(0.2))
         self.srv.say({"jsonrpc": "2.0", "id": 3, "method": "ping"})
         self.assertEqual(self.srv.hear(), {"jsonrpc": "2.0", "id": 3, "result": {}})
+
+
+# -- n348 --------------------------------------------------------------------------------------
+class KeysTextTest(unittest.TestCase):
+    def test_a_lone_surrogate_is_escaped(self):
+        self.assertEqual(M.keys_text(["a\ud800"]), "a\\ud800")
+        self.assertEqual(M.keys_text(["a\ud800", "b"]), "a\\ud800, b")
+        self.assertEqual(M.keys_text("\udcff" * 300), "1 key")
+
+    def test_others_as_before(self):
+        self.assertEqual(M.keys_text(["a", "b"]), "a, b")
+        self.assertEqual(M.keys_text(["\u00e9t\u00e9"]), "\u00e9t\u00e9")
+        self.assertEqual(M.keys_text(["x" * 200, "y"]), "y, and 1 more")
+
+
+class StringNeedTest(unittest.TestCase):
+    def need(self, v):
+        return M._texts({"need_usd": v})["need_text"]
+
+    def test_a_nan_or_inf_string_reads_unknown(self):
+        for v in ("nan", "inf", "-inf", "NaN", "Infinity"):
+            with self.subTest(v=v):
+                self.assertEqual(self.need(v), ", under the $? the helpers to resume need")
+
+    def test_others_as_before(self):
+        self.assertEqual(self.need("1.5"), ", under the $1.50 the helpers to resume need")
+        self.assertEqual(self.need("x"), ", under the $? the helpers to resume need")
+        self.assertEqual(self.need(None), ", under the $? the helpers to resume need")
+        self.assertEqual(self.need(0.0), "")
 
 
 if __name__ == "__main__":
