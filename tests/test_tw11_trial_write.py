@@ -5,7 +5,8 @@ folder; n172, the configuration the trial reads (a submodule's own filter, a pla
 `config.worktree`, a case-folded folder, `xfuncname`, a repo path with a newline, non-UTF-8
 names); n208, the second phase's `overlap` event with a shared heading and a stop during the
 trial; n176, a helper-written attributes file that routes its files to a configured filter at
-the lane's `add`; n189, `write.settle`'s call before its commit.
+the lane's `add`; n189, `write.settle`'s call before its commit and the job's `commit`
+phase it sets; n183, the screen's `git status` that takes no optional lock.
 
 Run as `python3 tests/test_tw11_trial_write.py [Class]`. al23's world: every repo a throwaway
 in a temp folder, every turn a stand-in, every key made up; the check's commands and the killed
@@ -18,6 +19,7 @@ import sys
 import time
 import types
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -292,6 +294,29 @@ class BeforeCommitTest(Direct):
         seen = []
         rec = W.settle(w, state="ok", label="x", run="r1", before_commit=seen.append)
         self.assertEqual((rec["state"], seen), ("empty", []), rec)
+
+
+# -- build 2: n189's caller, n183's status ------------------------------------------------------
+
+class WiredTest(Direct):
+    def test_n189_a_writer_with_no_check_shows_commit_before_the_commit_is_made(self):
+        from apilane import fanout as F
+        order, real_phase, real_cp = [], F._Run.phase, W.commit_paths
+
+        def phase(run_self, slot, **f):
+            if slot is not None and "phase" in f:
+                order.append(f["phase"])
+            return real_phase(run_self, slot, **f)
+
+        def cp(*a, **k):
+            order.append("(the commit)")
+            return real_cp(*a, **k)
+        with mock.patch.object(F._Run, "phase", phase), mock.patch.object(W, "commit_paths", cp):
+            res, _o = self.run_job({1: lambda t: al9b.put(os.path.join(t, "f.txt"), "x\n")},
+                                   shards=1, job=self.wjob(1))
+        self.assertEqual(res.write[0]["commit"], "ok", res.write[0])
+        at = order.index("(the commit)")
+        self.assertEqual(order[at - 1:], ["commit", "(the commit)", "commit", "done"], order)
 
 
 if __name__ == "__main__":
