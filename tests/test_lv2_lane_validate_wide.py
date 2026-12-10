@@ -946,6 +946,7 @@ class PageTest(unittest.TestCase):
         self.assertNotIn("\u2014", page)
         self.assertIn("is held by the budget", page)                     # review 1 note 7
         self.assertIn("is measured on a new `--out` folder", page)        # n232: a resume runs no preflight
+        self.assertIn("phase b's jobs are refused `probe.fail` after a1 to a4", page)     # n227
         for w in ("n/a: the lane has no mend type", "COPY_MIN", "stopped by its cap", "seen: refused"):
             self.assertIn(w if w != "COPY_MIN" else "20 characters", page)
 

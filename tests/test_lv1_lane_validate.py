@@ -234,7 +234,7 @@ if a[:1] == ["fanout"] and len(a) >= 2:
         if len(job["shards"]) > 1 and not SCEN.get("several"):
             refuse("write.shape", shards=2)
     HOMES = dict(home=os.environ["HOME"], account=os.environ["HOME"], path=os.environ["HOME"] + "/.config/x.yaml",
-                 line=3, why="a reason")
+                 line=3, why="a reason", check="writer", detail="the pass wrote nothing")
     for code in ends(job["id"], "refuse"):
         refuse(code, budget_usd=5.0, day_sum_usd=70.0, hard_usd=75.0, max_day_usd=50.0, config="/nowhere/config.yaml",
                **HOMES)
@@ -1157,6 +1157,26 @@ class RefusedRunTest(Bench):
         self.assertNotIn("a1", left)
         self.assertIn("b", left)
         self.assertIn("; the lane refused a job of a1, whose reason the failures name", line)
+
+    def test_a_failing_mend_pass_is_met_at_phase_b(self):
+        """n227: no user command proves `mend` first; its pass, made at b's first job, fails there after a1 to a4
+        spent, books nothing, leaves b, and a resume runs b alone."""
+        self.scenario({"refuse_run": {"-b%d-r1" % n: "probe.fail" for n in range(1, 9)}})
+        rc, out, err = self.run_lv("--budget-usd", "50", "--repeat", "1")
+        self.assertEqual(rc, 3, err)
+        self.assertTrue(all(self.phase(p)["whole"] for p in ("a1", "a2", "a3", "a4")))
+        b = self.phase("b")
+        self.assertFalse(b["whole"])
+        self.assertTrue(b["jobs"] and all(j["state"] == "refused" and j["refused"] == "probe.fail"
+                                          and not j.get("booked_usd") for j in b["jobs"]), b["jobs"])
+        self.assertIn("refused probe.fail: agentik agents: the probe's writer check failed", out)
+        before = len(self.starts())
+        self.scenario({})
+        rc, out, err = self.run_lv("--budget-usd", "50")
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(self.phase("b")["whole"])
+        self.assertFalse([j for j in self.starts()[before:] if re.search(r"-a[1-4](-|\Z)", j)])
+        self.assertTrue([j for j in self.starts()[before:] if re.search(r"-b1-r1(-t\d+)?\Z", j)])
 
     def test_a_refused_phase_is_left_and_run_again(self):
         self.scenario({"refuse": {"-a2": "budget.day", "-b3-r1": "budget.day"}})
