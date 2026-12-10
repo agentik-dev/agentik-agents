@@ -165,8 +165,12 @@ class SkippedServeTest(al3.Base):
         self.assertEqual(slot.serve.closed, 1)
 
 
-CHILD = tw17.CHILD.replace("signal.getsignal(sig) is signal.SIG_DFL",
-                           "signal.getsignal(sig) in (signal.SIG_DFL, signal.default_int_handler)")
+# the handler the child started with is the one it must have back: a pass started in the
+# background inherits SIGINT ignored (the gate's 3.9 floor pass), a terminal's child Python's own
+CHILD = tw17.CHILD.replace(
+    "sig, moment = getattr(signal, sys.argv[3]), sys.argv[4]\n",
+    "sig, moment = getattr(signal, sys.argv[3]), sys.argv[4]\nbefore = signal.getsignal(sig)\n"
+).replace("signal.getsignal(sig) is signal.SIG_DFL", "signal.getsignal(sig) is before")
 
 
 class SigintTest(unittest.TestCase):
