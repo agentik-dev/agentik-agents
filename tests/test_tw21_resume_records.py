@@ -96,5 +96,39 @@ class ChainedTest(unittest.TestCase):
         self.assertEqual(RES.chained(old, s), 1)
 
 
+class HeldTest(unittest.TestCase):
+    def test_n283_a_repo_path_holding_branch_d_keeps_the_helpers_other_lines(self):
+        repo = "'/tmp/a branch -D b'"
+        kept = {"next": ["git -C %s merge --no-ff c1-01" % repo,
+                         "git -C %s worktree remove /tmp/w" % repo,
+                         "git -C %s branch -D c1-01" % repo]}
+        out = RUNS.held([kept, {"next": [RESUME]}])
+        self.assertEqual(out[0]["next"], [
+            "git -C %s merge --no-ff c1-01" % repo, "git -C %s worktree remove /tmp/w" % repo])
+        self.assertEqual(out[1]["next"], [RESUME])
+
+    def test_n283_the_branch_line_is_still_held(self):
+        out = RUNS.held([{"next": ["git -C /r merge --no-ff c1-01", "git -C /r branch -D c1-01"]},
+                         {"next": [RESUME]}])
+        self.assertEqual(out[0]["next"], ["git -C /r merge --no-ff c1-01"])
+
+
+class LostQueuedTest(tw16.Base):
+    lost_job = tw16.LostTest.lost_job
+
+    def test_n287_n5_a_queued_writer_of_a_lost_job_is_given_the_resume(self):
+        self.lost_job()
+        live = os.path.join(self.roots.state, "live", "sess-1", "c1.json")
+        with open(live) as fh:
+            rec = json.load(fh)
+        for v in rec["shards"]:
+            if v.get("run") == "c1-02":     # as the lane writes a helper not started yet
+                v.update(phase="queued", branch=None, head=None, worktree=None)
+        with open(live, "w") as fh:
+            json.dump(rec, fh)
+        got = {h["label"]: h for h in RUNS.helpers_of(self.roots, "c1", alive=dead)}
+        self.assertEqual((got["s2"]["state"], got["s2"]["next"]), ("lost", [RESUME]))
+
+
 if __name__ == "__main__":
     unittest.main()
