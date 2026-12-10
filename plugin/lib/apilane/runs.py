@@ -855,7 +855,7 @@ def stop(roots, word, *, session, alive=None, kill=os.kill, killpg=os.killpg, wa
     if not start and state(run, alive) == "never":
         return {"kind": "never", "run": run, "row": row(roots, run, alive), "sent": None}
     if not start:
-        raise RunError("run.starting", id=fid)
+        raise RunError("run.starting", id=fid, exit=124)    # n355: `--detach`'s field set
     pid, at = start.get("pid"), start.get("pid_started")
     if isinstance(pid, int) and alive(pid, at):
         for sig in (signal.SIGTERM, signal.SIGCONT):

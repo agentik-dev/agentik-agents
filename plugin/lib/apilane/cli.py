@@ -1152,10 +1152,12 @@ def _line_out(stdout, text):
     """N267: `text` and its newline in one write, flushed; a ^C between the two is held and
     raised once the line is out, so no reader gets half a line."""
     held = []
-    try:
-        previous = signal.signal(signal.SIGINT, lambda signum, _frame: held.append(signum))
-    except ValueError:          # not the main thread: written as before
-        previous = held
+    previous = held     # not the main thread: written as before, with no signal call (n354)
+    if threading.current_thread() is threading.main_thread():
+        try:
+            previous = signal.signal(signal.SIGINT, lambda signum, _frame: held.append(signum))
+        except ValueError:
+            pass
     try:
         stdout.write(text + "\n")
         stdout.flush()
