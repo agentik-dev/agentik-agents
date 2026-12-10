@@ -154,6 +154,13 @@ def _rounds(v, cp):
     return max(_int(cp.get("round")) - (1 if cp.get("phase") in ("turn", "screen") else 0), 0)
 
 
+def made(rec, v):
+    """The rounds a helper made, from its end's `verify` and its `run.json`'s checkpoint: the
+    one reading `plan` and `earlier` both take (n330)."""
+    cp = rec.get("checkpoint") if isinstance(rec.get("checkpoint"), dict) else {}
+    return _rounds(v if isinstance(v, dict) else {}, cp)
+
+
 def left(roots, fid, alive, notes, labels):
     """n210: each check group the killed lane of `fid` left, named in the note of its helper
     (`labels` by run), else in the first note; none is signalled here."""
@@ -351,8 +358,7 @@ def plan(roots, fid, *, alive, budget_usd=None, only=None, prompt=None):
         cut = _cut(os.path.join(trees, names[i]), rec)
         turn = rec.get("state") == "running"
         v = w.get("verify") if isinstance(w.get("verify"), dict) else {}
-        cp = rec.get("checkpoint") if isinstance(rec.get("checkpoint"), dict) else {}
-        rounds = _rounds(v, cp)
+        rounds = made(rec, v)
         bad = failed_check(roots, evs, run_id, v)
         # review 1 F1: in a resume, the paths since the first job's base and the rounds of the
         # whole chain, so the one section says all that is on the branch
@@ -479,9 +485,10 @@ def earlier(roots, res, label, repo, base, prompt):
         ends_of = ends(run, events(run["folder"]), ["%s-%02d" % (src.id, x)
                                                      for x in range(1, len(src.shards) + 1)])
         v = (ends_of[n - 1].get("write") or {}).get("verify") or {}
+        rounds = made(_rec(roots, "%s-%02d" % (src.id, n)), v)    # n330: as `plan` reads them
         shard["prompt"] = (prompt if prompt is not None else brief(src, s)) + section(
             src.id, repo, first_since(roots, res.get("first") or src.id, label, base), tip, [],
-            _int(v.get("rounds")) + chained(src, s), None)     # n287 N7: the rounds it made
+            rounds + chained(src, s), None)     # n287 N7: the rounds it made
         if tip:
             shard["from"] = tip
         note = "from kept branch %s at %s" % (branch, tip[:12]) if tip else \

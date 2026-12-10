@@ -1,5 +1,6 @@
 #!/usr/bin/python3
-"""Row tw37-kill-resume: NICE n210 (a check's process after the lane's kill), as a test.
+"""Row tw37-kill-resume: NICE n210 (a check's process after the lane's kill) and n330
+(`resume.earlier` reads the rounds with the checkpoint fallback), each as a test.
 Run as `python3 tests/test_tw37_kill_resume.py [Class]`. No test starts the real claude: al25's
 world, every repo a throwaway in a temp folder, every turn a stand-in. Stdlib, 3.9.
 """
@@ -184,6 +185,28 @@ class LeftTest(tw16.Base):
         kid.wait(5)
         with self.assertRaises(ProcessLookupError):
             os.killpg(kid.pid, 0)
+
+
+class EarlierTest(tw16.Base):
+    def test_n330_earlier_reads_the_rounds_from_the_checkpoint_where_verify_has_none(self):
+        """c1's s1 kept, its end's `verify` without `rounds`, its checkpoint at round 2: the
+        `--only s1` resume of c1-r2 says the 2 rounds, as `plan` reads them (n309)."""
+        self.first()
+        new, _i = self.plan()
+        self.lost(new["id"], new)
+        path = os.path.join(RUNS.folder(self.roots, "c1"), PROG.NAME)
+        with open(path) as fh:
+            evs = [json.loads(x) for x in fh]
+        for e in evs:
+            if e.get("event") == "shard.end" and e.get("run") == "c1-01":
+                self.assertEqual(e["record"]["write"]["verify"].pop("rounds"), 1)
+        with open(path, "w") as fh:
+            fh.write("".join(json.dumps(e) + "\n" for e in evs))
+        rec = self.run_json("c1-01")
+        rec["checkpoint"] = dict(rec.get("checkpoint") or {}, round=2, phase="check")
+        RUN._write_json(os.path.join(self.roots.state, "runs", "c1-01", "run.json"), rec)
+        n2, _ = self.plan("c1-r2", only="s1", prompt="the next step for s1")
+        self.assertIn("after 2 rounds already made.", n2["shards"][0]["prompt"])
 
 
 if __name__ == "__main__":
