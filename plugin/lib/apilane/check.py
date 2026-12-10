@@ -928,6 +928,9 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
             e.fields.update(number=n, command=_shown(argv)[:200], ran=n - 1)
             e.records = list(out)
             raise
+        except BaseException as e:  # n259: any other raise carries the records of those that ran
+            e.records = list(out)
+            raise
         out.append(rec)
         if rec["cut"] or rec["exit"] != 0:
             break
