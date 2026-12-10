@@ -9,7 +9,8 @@ shard's named commands (none: all). It runs nothing: it writes `<tool dir>/reque
 one rename, `{n, nonce, commands}`, and waits for `response-<n>.json` holding its own `n` and
 `nonce`, whose `text` it returns. A response that lacks the nonce is passed over, so a helper's
 forged one never reaches the model; the lane's, written by one rename, replaces it. A request
-it does not know it answers with -32601 at once (the CLI's `server/discover`). On a
+it does not know it answers with -32601 at once (the CLI's `server/discover`), one with an `id`
+and no `method` with -32600, and a response of the client's not at all (n257). On a
 `notifications/cancelled` for its call it writes `cancel-<n>.json`, `{n, nonce}`, by one rename:
 the lane ends that call unanswered, or never runs a request it has not read (n179).
 
@@ -143,7 +144,11 @@ def one(m):
     method, rid = m.get("method"), m.get("id")
     if rid is None:
         return
-    if method == "initialize":
+    if "method" not in m:   # n257: a response of the client's is never answered
+        if "result" not in m and "error" not in m:
+            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32600,
+                                                         "message": "invalid request"}})
+    elif method == "initialize":
         v = (m.get("params") or {}).get("protocolVersion")
         send({"jsonrpc": "2.0", "id": rid, "result": {
             "protocolVersion": v if isinstance(v, str) else "2025-06-18",
