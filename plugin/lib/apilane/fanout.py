@@ -898,6 +898,13 @@ class _Run(object):
                     self._end(slot, ShardResult(slot.shard.label, slot.shard.type, "skipped",
                                                 0.0, False, None, "worktree", slot.model))
                     continue
+            if self.stop.is_set():
+                # tw17 B2: a stop during the worktree step starts no turn; skipped at 0
+                self.pool.settle(grant, 0.0)
+                slot.booked, slot.counted = True, True
+                self._end(slot, ShardResult(slot.shard.label, slot.shard.type, "skipped",
+                                            0.0, False, None, "stopped", slot.model))
+                break
             with self.cond:
                 slot.state = "running"
             self.phase(slot, phase="turn", round=1)
@@ -960,7 +967,7 @@ class _Run(object):
                 f = dict(f, turns=slot.turns_base + t)
             self.phase(slot, **f)
         slot.note = note
-        kwargs = dict(kwargs, note=slot.note)
+        kwargs = dict(kwargs, note=slot.note, stop=self.stop)  # tw17 B2: as a mend turn's
         if slot.w is not None:
             kwargs = dict(kwargs, write=slot.w)
             if slot.cmds and getattr(getattr(self, "ctx", None), "resume", False):
