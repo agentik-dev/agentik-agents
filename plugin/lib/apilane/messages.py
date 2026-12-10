@@ -347,8 +347,9 @@ def _texts(fields):
         ", under the %s the helpers to resume need" % cents(need))
     run, fid = fields.get("running"), fields.get("id")
     if isinstance(run, str) and isinstance(fid, str):   # n287 N3: a helper's job, else the job
-        out["stop_text"] = fid if run == fid or (run.startswith(fid + "-") and len(run) == len(
-            fid) + 3 and run[-2:].isdigit()) else run
+        rest = run[len(fid) + 1:]       # n310: the job's id, a dash, any count of digits
+        out["stop_text"] = fid if run == fid or (run.startswith(fid + "-") and rest.isascii()
+                                                 and rest.isdigit()) else run
     if "why" in fields:
         out["why_text"] = WALL_DIR.get(fields["why"], fields["why"])
     out["trial_text"] = (", then the trial merge's check of %s s" % fields["trial"]
