@@ -836,7 +836,8 @@ def _resume(step, wtype, tree, base):
     """(ok, detail): under the stub, a first turn with the run's private config folder and its
     session kept (no `--no-session-persistence`), then a second as `--resume <its session id>`
     in the same folder; it holds where the second's first request carries the first turn's
-    messages in order, then its answer, then the new prompt (al25 R8, probe 5). The empty
+    messages in order, then its answer, then the new prompt, and its result line names the
+    first turn's session id (al25 R8, probe 5; n215). The empty
     `system` message the CLI sends second in each request is left out of the comparison."""
     from apilane import argv as _argv
     run_dir = _private_dir(os.path.join(base, "resume-run"))
@@ -873,6 +874,9 @@ def _resume(step, wtype, tree, base):
                 or tag not in second[0][2] or said[1] not in second[k + 1][2]):
             return False, "the resumed request did not carry the first turn's %d messages " \
                 "in order before the new prompt" % k
+        if got[1]["session_id"] != got[0]["session_id"]:   # n215: probe 5 kept the same id
+            return False, "the resumed turn's result line named session id %s, not the first " \
+                "turn's" % got[1]["session_id"]
         return True, "the resumed request carried the first turn's %d messages in order, " \
             "then its answer and the new prompt" % k
     finally:
