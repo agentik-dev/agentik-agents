@@ -835,7 +835,9 @@ def unions(tree, changed):
 
 def _union_line(line):
     """n271: whether git reads `merge=union` in one attributes line. Git drops a whole line with
-    a name it refuses, so a trailing `# note` sets nothing; a quoted pattern is read as before."""
+    a name it refuses, so a trailing `# note` sets nothing; a quoted pattern is read as before.
+    Git reads the line as a C string, so it ends at a NUL byte (tw33 review 1 B1)."""
+    line = line.split(b"\0", 1)[0]
     words = BLANK_RE.split(line.strip(b" \t\r\n"))
     if not words[0] or words[0].startswith(b"#"):
         return False

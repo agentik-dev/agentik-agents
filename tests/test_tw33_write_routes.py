@@ -51,7 +51,7 @@ class UnionLineTest(S.Screen):
         return out.endswith(": merge: union")
 
     def check(self, text, probe, want):
-        self.put(".gitattributes", text)
+        self.put(".gitattributes", text, "wb" if isinstance(text, bytes) else "w")
         self.assertEqual(self.git_union(probe), want, ("git", text))
         self.assertEqual(W.unions(self.tree, [".gitattributes"]),
                          [".gitattributes"] if want else [], text)
@@ -77,6 +77,12 @@ class UnionLineTest(S.Screen):
         self.check("   # *.txt merge=union\n", "n.txt", False)
         self.check("*.txt merge=union#x\n", "n.txt", False)
         self.check("*.txt merge=unions\n", "n.txt", False)
+
+    def test_b1_a_nul_byte_ends_the_line_as_git_reads_it(self):
+        for text in (b"*.txt merge=union\0\n", b"*.txt merge=union\0x\n",
+                     b"*.txt merge=union\0# note\n"):
+            self.check(text, "n.txt", True)
+        self.check(b"*.txt\0 merge=union\n", "n.txt", False)
 
 
 # -- n272: the base's routes on a git with no `check-attr --source` -------------------------------
