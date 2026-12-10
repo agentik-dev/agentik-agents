@@ -375,6 +375,9 @@ class CheckTest(Bench):
         for said, line in (("owed", "probe check owed"), ("held", "probe check yes"), ("failed", "probe check no")):
             self.scenario(dict(CHECKED, plan_check=said))
             self.assertIn(line, self.lv("preflight", "--home-dir", self.fixture)[1], said)
+        not_ok = {"probe": {"ok": True, "cli_version": "2.1.0", "writer": {"ok": True}, "check": {"ok": False}}}
+        self.scenario(dict(CHECKED, status=not_ok))         # a lane whose plan has no probes: the dry run took it
+        self.assertIn("probe check owed", self.lv("preflight", "--home-dir", self.fixture)[1])
         self.assertTrue(LV.check_ready({"check_key": "yes", "probe_check": None}))    # the lane makes it at the job's start
         self.assertFalse(LV.check_ready({"check_key": "yes", "probe_check": False}))
         self.scenario({})
@@ -917,6 +920,7 @@ class PageTest(unittest.TestCase):
         self.assertFalse(held[0].startswith("|"))
         self.assertNotIn("\u2014", page)
         self.assertIn("is held by the budget", page)                     # review 1 note 7
+        self.assertIn("is measured on a new `--out` folder", page)        # n232: a resume runs no preflight
         for w in ("n/a: the lane has no mend type", "COPY_MIN", "stopped by its cap", "seen: refused"):
             self.assertIn(w if w != "COPY_MIN" else "20 characters", page)
 
