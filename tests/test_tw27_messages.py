@@ -127,6 +127,14 @@ class StopTest(unittest.TestCase):
             self.assertIn("agentik agents fanout stop %s ends it." % stop,
                           M.say("resume.live", id="c1", running=running), running)
 
+    def test_a_job_id_ending_in_a_dash_and_digits(self):
+        """n325: the job `c1-2`'s helpers name `c1-2`; `c1`'s helper `c1-2` is no helper of it."""
+        for fid, running, stop in (("c1-2", "c1-2-03", "c1-2"), ("c1-2", "c1-2", "c1-2"),
+                                   ("c1-2", "c1-20", "c1-20"), ("c1-2", "c1-2-x", "c1-2-x"),
+                                   ("c1", "c1-2-03", "c1-2-03"), ("c1-r2", "c1-r2-01", "c1-r2")):
+            self.assertIn("agentik agents fanout stop %s ends it." % stop,
+                          M.say("resume.live", id=fid, running=running), (fid, running))
+
 
 if __name__ == "__main__":
     unittest.main()

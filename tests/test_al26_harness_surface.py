@@ -648,18 +648,25 @@ def stray_lines(text):
     """n222: each line outside a fence that starts `agentik agents fanout`, in backticks or
     not: a command line moved out of its fence, which `skill_lines` would drop in silence.
     n250: also a `$ ` prompt line, and any line with a backticked span that starts it and takes
-    more than `--help` (a list item, a sentence); the front matter is no step and is skipped."""
+    more than `--help` (a list item, a sentence). n318: a list item's or a quote's marks are read
+    past, and in the front matter, otherwise no step, a bare command line is flagged too."""
     import re
+    verb = "agentik agents fanout"
+
+    def lead(bare):     # a list item's, a quote's and a prompt's marks, read past
+        return re.sub(r"^(?:(?:[-*+>]|\d+[.)]|\$)\s+)+", "", bare)
     got, fenced, lines = [], False, text.splitlines()
     if lines[:1] == ["---"] and "---" in lines[1:]:
-        lines = lines[lines.index("---", 1) + 1:]
+        end = lines.index("---", 1)
+        got = [ln.strip() for ln in lines[1:end] if lead(ln.strip()).startswith(verb)]
+        lines = lines[end + 1:]
     for line in lines:
         bare = line.strip()
         if bare.startswith("```"):
             fenced = not fenced
         elif fenced:
             continue
-        elif bare.lstrip("$ ").strip("`").startswith("agentik agents fanout") or [
+        elif lead(bare).startswith(verb) or bare.lstrip("$ ").strip("`").startswith(verb) or [
                 s for s in re.findall(r"`(agentik agents fanout[^`]*)`", bare)
                 if s.split()[3:] != ["--help"]]:
             got.append(bare)
@@ -732,6 +739,18 @@ class SkillTest(unittest.TestCase):
             self.assertEqual(len(stray_lines("```\n```\n" + form + "\n")), 1, form)
         self.assertEqual(stray_lines("---\ndescription: `agentik agents fanout plan`\n---\n"
                                      "see `agentik agents fanout --help`\n"), [])
+        # n318: a bare line in the front matter, and a list item or a quote without backticks
+        self.assertEqual(stray_lines("---\nname: x\nagentik agents fanout plan JOB --json\n---\n"),
+                         ["agentik agents fanout plan JOB --json"])
+        for form in ("1. agentik agents fanout resume ID --yes --json",
+                     "> agentik agents fanout resume ID --yes --json",
+                     "- agentik agents fanout status --json", "> - agentik agents fanout diff ID"):
+            self.assertEqual(stray_lines("```\n```\n" + form + "\n"), [form], form)
+        # tw36 review 1 F1: a list item's or a quote's backticked `--help` stays allowed (n250)
+        for form in ("- `agentik agents fanout --help`", "1. `agentik agents fanout --help`",
+                     "> `agentik agents fanout --help`",
+                     "- `agentik agents fanout --help` gives its form"):
+            self.assertEqual(stray_lines("```\n```\n" + form + "\n"), [], form)
 
     def test_allowed_tools_name_only_the_verbs_that_start_nothing(self):
         """Build 4 (the gate's red): doclint asks every skill for `allowed-tools`; each Bash

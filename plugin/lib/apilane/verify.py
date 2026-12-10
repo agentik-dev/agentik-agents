@@ -823,7 +823,7 @@ def _tool_cmds(ctx, slot, serve, cmds, w, run_dir, deadline, stop, results, call
                                     started=started)
         finally:
             ctx.progress(slot, check=None)
-        if j > 1 and naming:
+        if naming:
             naming = _log_as(slot, got, k, j)
         told(got)
         results += got
@@ -838,13 +838,14 @@ def _tool_cmds(ctx, slot, serve, cmds, w, run_dir, deadline, stop, results, call
 
 
 def _log_as(slot, got, k, n):
-    """n180: the call's command `n` has its log as `round-<k>-<n>.log`, k the call's round, as
-    `check.run` names a round's logs; it ran as the round after k, which the next run takes.
-    False where a rename failed: that log keeps its name, the shard its round, and the call renames
-    no later log, so no later run reuses that round's name (review 1 B1)."""
+    """n180: the call's command `n` has its log as `round-<k>-call-<n>.log`, k the call's round
+    and n its place in the call (n312: `-call-` tells it from a run's `round-<k>-<n>.log`, whose
+    n is the job's command index); a command after the first ran as the round after k, which the
+    next run takes. False where a rename failed: that log keeps its name, the shard its round, and
+    the call renames no later log, so no later run reuses that round's name (review 1 B1)."""
     for r in got:
         if r.get("log"):
-            new = os.path.join(os.path.dirname(r["log"]), "round-%d-%d.log" % (k, n))
+            new = os.path.join(os.path.dirname(r["log"]), "round-%d-call-%d.log" % (k, n))
             try:
                 os.rename(r["log"], new)
             except OSError:

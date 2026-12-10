@@ -37,6 +37,7 @@ class Server(object):
         s = conf["mcpServers"]["lane"]
         self.proc = subprocess.Popen([s["command"]] + s["args"], stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, env={})
+        self.buf = b""      # n346: the bytes read past the last line heard
         test.addCleanup(self.stop)
 
     def stop(self):
@@ -54,10 +55,21 @@ class Server(object):
         self.raw((json.dumps(obj) + "\n").encode())
 
     def hear(self, sec=10):
-        r, _w, _x = select.select([self.proc.stdout], [], [], sec)
-        if not r:
-            raise AssertionError("the server said nothing in %s s" % sec)
-        return json.loads(self.proc.stdout.readline())
+        """n346: the next line, from this reader's own buffer, filled by `os.read` past Python's
+        buffer, so the second of two lines in one write is heard too."""
+        end = time.monotonic() + sec
+        while b"\n" not in self.buf:
+            r, _w, _x = select.select([self.proc.stdout], [], [], max(0, end - time.monotonic()))
+            got = os.read(self.proc.stdout.fileno(), 65536) if r else None
+            if not got:
+                raise AssertionError("the server said nothing in %s s" % sec)
+            self.buf += got
+        line, self.buf = self.buf.split(b"\n", 1)
+        return json.loads(line)
+
+    def quiet(self, sec=0.5):
+        """No line held and none arrives in `sec` seconds."""
+        return not self.buf and not select.select([self.proc.stdout], [], [], sec)[0]
 
 
 def wait_for(cond, sec=10):
