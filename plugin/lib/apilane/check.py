@@ -958,8 +958,15 @@ SHOWN_BYTES = 200
 
 def shown_bytes(argv, limit=SHOWN_BYTES):
     """`_shown(argv)` cut at `limit` bytes of UTF-8 on a character boundary (al28 review 1 N4);
-    a lone surrogate is shown as its escape (n296)."""
-    return _shown(argv).encode("utf-8", "backslashreplace")[:limit].decode("utf-8", "ignore")
+    a lone surrogate is shown as its escape (n296), whole or not at all (n326)."""
+    out, size = [], 0
+    for ch in _shown(argv):
+        piece = ch.encode("utf-8", "backslashreplace")
+        size += len(piece)
+        if size > limit:
+            break
+        out.append(piece.decode("utf-8"))
+    return "".join(out)
 
 
 def _placeholders(worktree, tree):
