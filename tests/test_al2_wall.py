@@ -68,13 +68,18 @@ def wall_starts():
 def own_temp():
     """n199: the account's own temp folder, whatever `TMPDIR` says. The macOS wall refuses
     `/private/tmp` whole, so a `TMPDIR` under it moves what a test of the temp folder proves.
-    Elsewhere, the interpreter's."""
+    Elsewhere, the interpreter's. N251: a folder this process cannot write is refused by name."""
+    folder = None
     if sys.platform == "darwin":
         got = subprocess.run(["/usr/bin/getconf", "DARWIN_USER_TEMP_DIR"],
                              capture_output=True, text=True)
         if got.returncode == 0 and got.stdout.strip():
-            return os.path.realpath(got.stdout.strip())
-    return os.path.realpath(tempfile.gettempdir())
+            folder = os.path.realpath(got.stdout.strip())
+    folder = folder or os.path.realpath(tempfile.gettempdir())
+    if not os.access(folder, os.W_OK):
+        raise OSError("own_temp: the account's temp folder %s is not writable by this process"
+                      % folder)
+    return folder
 
 
 class Home:
