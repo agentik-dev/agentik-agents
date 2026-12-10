@@ -898,6 +898,13 @@ class _Run(object):
                     self._end(slot, ShardResult(slot.shard.label, slot.shard.type, "skipped",
                                                 0.0, False, None, "worktree", slot.model))
                     continue
+            if self.stop.is_set():
+                # tw17 B2: a stop during the worktree step starts no turn; skipped at 0
+                self.pool.settle(grant, 0.0)
+                slot.booked, slot.counted = True, True
+                self._end(slot, ShardResult(slot.shard.label, slot.shard.type, "skipped",
+                                            0.0, False, None, "stopped", slot.model))
+                break
             with self.cond:
                 slot.state = "running"
             self.phase(slot, phase="turn", round=1)
@@ -960,7 +967,7 @@ class _Run(object):
                 f = dict(f, turns=slot.turns_base + t)
             self.phase(slot, **f)
         slot.note = note
-        kwargs = dict(kwargs, note=slot.note)
+        kwargs = dict(kwargs, note=slot.note, stop=self.stop)  # tw17 B2: as a mend turn's
         if slot.w is not None:
             kwargs = dict(kwargs, write=slot.w)
             if slot.cmds and getattr(getattr(self, "ctx", None), "resume", False):
@@ -1032,6 +1039,22 @@ def _hold_signals():
             except (OSError, ValueError):
                 pass
     return held
+
+
+def _catch_signals(handler):
+    """{signal: the caller's handler} after each stop signal is set to `handler`; none off the
+    main thread (tw17 B3)."""
+    previous = {}
+    if threading.current_thread() is threading.main_thread():
+        for name in STOP_SIGNALS:
+            sig = getattr(signal, name)
+            previous[sig] = signal.signal(sig, handler)
+    return previous
+
+
+def _restore_signals(previous):
+    for sig, handler in previous.items():
+        signal.signal(sig, handler)
 
 
 def _write_end(slot, settle_one):
@@ -1136,10 +1159,18 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
     from apilane.config import SOFT
     planned = [w["code"] for w in p.get("warn") or []]
     asked = asked_usd(job, p.get("raised"))
-    held = ledger.reserve(roots, fanout=job.id, budget_usd=job.budget_usd, asked_usd=asked,
-                          max_day_usd=lane.max_day_usd, session=session, pid=os.getpid(),
-                          pid_started=pid_started, now=now, soft=SOFT, warn=planned,
-                          max_month_usd=getattr(lane, "max_month_usd", None))
+    # tw17 B3: a stop signal from the reservation on is caught, kept until the run's own
+    # handler is set, and the caller's handlers are back at every way out
+    early = []
+    previous = _catch_signals(lambda signum, _frame: early.append(signum))
+    try:
+        held = ledger.reserve(roots, fanout=job.id, budget_usd=job.budget_usd, asked_usd=asked,
+                              max_day_usd=lane.max_day_usd, session=session, pid=os.getpid(),
+                              pid_started=pid_started, now=now, soft=SOFT, warn=planned,
+                              max_month_usd=getattr(lane, "max_month_usd", None))
+    except BaseException:
+        _restore_signals(previous)
+        raise
     # al20 review 1 B2: from here a raise, in a caller's line or the lane's own code, settles the
     # reservation with what was booked before it goes on up, so no day holds a job's whole budget;
     # review 2 B1: first it stops the shards still running and counts each one's grant (`halt`)
@@ -1161,6 +1192,10 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
                             p.get("dirs") or getattr(job, "dirs", None))
         state = _Run(job, lane, roots, session, emit, now, started, pid_started, cwd=cwd)
         state.events = events
+        for sig in previous:
+            signal.signal(sig, state.on_signal)
+        if early:   # a stop at the reservation: no shard starts, the job settles what it spent
+            state.on_signal(early[0], None)
         if p.get("check") is not None:
             state.bound_sec = _runs.BOUND_SEC if bound_sec is None else bound_sec
         booked[0], halt[0] = state.floor, state.halt
@@ -1265,11 +1300,6 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
                 state.emit("write.end", run=slot.run, write=slot.wrec)
 
             state.prepare, state.settle_one = prepare, settle_one
-        previous = {}
-        if threading.current_thread() is threading.main_thread():
-            for name in STOP_SIGNALS:
-                sig = getattr(signal, name)
-                previous[sig] = signal.signal(sig, state.on_signal)
         try:
             state.go(slots, run_shard, kwargs)
             if ws is not None:
@@ -1295,8 +1325,7 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
                           max_month_usd=getattr(lane, "max_month_usd", None))
             state.close_live()
         finally:
-            for sig, handler in previous.items():
-                signal.signal(sig, handler)
+            _restore_signals(previous)
     except BaseException:
         if booked[0] is not None:
             # review 3 B2: a second Ctrl-C or stop ends neither the stop nor the settle; the
@@ -1316,6 +1345,7 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
             finally:
                 for sig, handler in held_sigs.items():
                     signal.signal(sig, handler)
+        _restore_signals(previous)      # tw17 B3: a raise before the run's own try, too
         raise
     shards = [s.result for s in slots]
     ok = sum(1 for r in shards if r.state == "ok")
