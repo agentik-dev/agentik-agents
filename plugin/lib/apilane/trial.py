@@ -124,7 +124,8 @@ def _span(start, count):
 
 
 def files_of(repo, from_sha, head, paths=None):
-    """{path: (spans, headings, paired)} of one helper's change from the base; `spans` None where
+    """({path: (spans, headings, paired)}, unread) of one helper's change from the base, `unread`
+    the count of patch sections whose header could not be read (n173); `spans` None where
     the file has no hunk (a binary, a mode change), which reads as changed whole. Each patch
     section is paired to its raw entry by its own header (B1); a raw entry no section names
     reads changed whole with `paired` False. Where git cannot say, each of the record's `paths`
@@ -133,8 +134,8 @@ def files_of(repo, from_sha, head, paths=None):
     rc1, raw, _e = _write.git(repo, *(RAW + (from_sha, head, "--")))
     rc2, patch, _e = _write.git(repo, *(DIFF + (from_sha, head, "--")))
     if rc1 != 0 or rc2 != 0:
-        return {p: (None, set(), False) for p in paths or ()}
-    hunks, _bad = _hunks(patch)
+        return {p: (None, set(), False) for p in paths or ()}, 0
+    hunks, bad = _hunks(patch)
     out = {}
     for raw_name in _raw_names(raw):
         name = os.fsdecode(raw_name)
@@ -146,7 +147,7 @@ def files_of(repo, from_sha, head, paths=None):
             out[name] = (None, set(), True)
         else:
             out[name] = ([_span(s, c) for s, c, _h in got], {h for _s, _c, h in got if h}, True)
-    return out
+    return out, bad
 
 
 def _meet(a, b):
@@ -157,11 +158,12 @@ def _meet(a, b):
 
 def overlap(repo, from_sha, helpers):
     """The record's `overlap` (ruling 2): `helpers`, each `{branch, head, paths}`, in shard
-    order. A file is `flagged` where two helpers' base ranges meet or they share a heading."""
+    order. A file is `flagged` where two helpers' base ranges meet or they share a heading;
+    `unread`, only where there are some, counts by helper the sections it could not read."""
     from apilane import write as _write
     read = [(h["branch"], files_of(repo, from_sha, h["head"], h.get("paths"))) for h in helpers]
-    by_path = {}
-    for branch, files in read:
+    by_path, unread = {}, {b: n for b, (_f, n) in read if n}
+    for branch, (files, _n) in read:
         for path, got in files.items():
             by_path.setdefault(path, []).append((branch, got[0], got[1], got[2]))
     out = []
@@ -179,7 +181,8 @@ def overlap(repo, from_sha, helpers):
                     "meet": meet, "whole": [g[0] for g in got if g[1] is None],
                     "unpaired": [g[0] for g in got if not g[3]],
                     "headings": headings, "flagged": meet or bool(headings)})
-    return {"helpers": [h["branch"] for h in helpers], "files": out}
+    rec = {"helpers": [h["branch"] for h in helpers], "files": out}
+    return dict(rec, unread=unread) if unread else rec
 
 
 # -- the trial merge -----------------------------------------------------------------------------
@@ -338,7 +341,7 @@ def _run(rec, tried, *, job, repo, from_sha, helpers, lock, home, key, ctx, chec
         rc, _o, err = _write.git(repo, "worktree", "add", "--no-checkout", "-b", name, tree,
                                  from_sha)
     if rc != 0:
-        return skip("taken", taken=_write._fatal(err) or "git exit %d" % rc)
+        return skip("worktree", error=_write._fatal(err) or "git exit %d" % rc)   # n175
     rec["head"] = from_sha
     try:
         mode = os.lstat(os.path.join(tree, ".git")).st_mode

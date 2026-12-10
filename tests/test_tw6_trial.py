@@ -129,8 +129,10 @@ class AddTest(World):
         self.assertIn("Permission denied", t["error"])
         self.assertNotIn("taken", t)
         lines = M.trial_lines(obj)
-        self.assertEqual(lines[0], "trial: skipped (worktree): fatal: could not create "
-                                   "directory: Permission denied", lines)
+        # as the lane's other `worktree` skips print: the git's refusal as the trial's error
+        self.assertTrue(lines[1].startswith("trial: ended on an error:"), lines)
+        self.assertTrue(lines[1].endswith("Permission denied"), lines)
+        self.assertNotIn("taken", " ".join(lines))
         self.assertTrue(lines[-1].endswith("branch -D c1-trial"), lines)
 
 
