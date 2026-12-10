@@ -1,0 +1,169 @@
+#!/usr/bin/python3
+"""Packet tw16-resume-next: `next` and `fanout resume` after a failed, lost or resumed job
+(adv-cli review B1 to B7, adv-life review B1), each finding's probe as a test.
+
+Run as `python3 tests/test_tw16_resume_next.py [Class]`. No test starts the real claude: al25's
+world, every repo a throwaway in a temp folder, every turn a stand-in. Stdlib, 3.9.
+"""
+import os
+import shutil
+import sys
+import unittest
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, HERE)
+import test_al25_checkpoint_resume as al25  # noqa: E402
+from apilane import job as J  # noqa: E402
+from apilane import resume as RES  # noqa: E402
+from apilane import runs as RUNS  # noqa: E402
+
+sh, put, obj, dead = al25.sh, al25.put, al25.obj, al25.dead
+RESUME = "agentik agents fanout resume c1"
+
+
+class Base(al25.Resume):
+    def helper(self, run):
+        return RUNS.helper(self.roots, {"run": run, "state": "ok", "write": self.run_json(run)})
+
+    def started(self, job):
+        RUNS.make(self.roots, job.id)
+        RUNS.write(self.roots, job.id, "start.json", {"schema": RUNS.START_SCHEMA, "id": job.id,
+                                                      "pid": 1, "pid_started": "x",
+                                                      "session": "sess-1", "budget_usd": 3.0})
+
+    def no_check(self):
+        """c1 of two helpers, no check, each `ok` and committed."""
+        job = J.from_obj(obj(None, shards=2, repo=self.repo))
+        self.started(job)
+        self.fan(job, writes=lambda t, n, k: put(t, "f%d.txt" % n))
+        return job
+
+
+class NextTest(Base):
+    def test_b1_a_helper_not_kept_gets_the_resume_alone(self):
+        self.first()
+        nxt = self.helper("c1-02")["next"]
+        self.assertEqual(nxt, [RESUME])
+        self.assertFalse(any("merge" in x or "branch -D" in x for x in nxt), nxt)
+
+    def test_b1_a_kept_helper_gets_the_merge_and_no_resume(self):
+        self.first()
+        nxt = self.helper("c1-01")["next"]
+        self.assertIn("merge --no-ff", nxt[0])
+        self.assertNotIn(RESUME, nxt)
+
+    def test_b6_a_no_check_helper_ok_and_committed_gets_no_resume(self):
+        self.no_check()
+        for run in ("c1-01", "c1-02"):
+            nxt = self.helper(run)["next"]
+            self.assertIn("merge --no-ff", nxt[0])
+            self.assertNotIn(RESUME, nxt)
+        with self.assertRaises(RES.ResumeError) as cm:
+            self.plan()
+        self.assertEqual(cm.exception.code, "resume.done")
+
+
+class LostTest(Base):
+    def test_b5_a_lost_jobs_helper_with_no_end_reads_lost_and_next_resumes(self):
+        job = J.from_obj(obj({"commands": [sh("test -f fixed.txt")], "rounds": 1}, shards=2,
+                             repo=self.repo))
+        self.started(job)
+        live = os.path.join(self.roots.state, "live", "sess-1", "c1.json")
+        snap = live + ".snap"
+
+        def writes(t, n, k):
+            put(t, "fixed.txt" if n == 1 else "b.txt")
+            if n == 2 and os.path.exists(live):
+                shutil.copy(live, snap)
+        self.fan(job, writes=writes)
+        self.assertTrue(os.path.exists(snap), "no live record seen mid-run")
+        shutil.copy(snap, live)     # the kill: the live record stays as it was mid-run
+        self.cut("c1-02")           # and s2 has no end
+        self.assertEqual(RUNS.state(RUNS.read(self.roots, "c1"), dead), "lost")
+        got = {h["label"]: h for h in RUNS.helpers_of(self.roots, "c1", alive=dead)}
+        self.assertEqual(got["s2"]["state"], "lost")
+        self.assertEqual(got["s2"]["next"], [RESUME])
+        self.assertNotIn("agentik agents fanout wait c1", got["s1"]["next"])
+
+
+class ResumeChainTest(Base):
+    def test_b2_a_resume_of_a_resume_keeps_the_checkpoint_and_one_section(self):
+        self.first()
+        tip = self.sha("c1-02")
+        new, _i = self.plan()
+        RUNS.make(self.roots, new["id"])
+        RUNS.write(self.roots, new["id"], "start.json", {
+            "schema": RUNS.START_SCHEMA, "id": new["id"], "pid": 1, "pid_started": "x",
+            "budget_usd": new["budget_usd"]})
+        self.fan(J.from_obj(new), writes=None, state="timeout")
+        self.assertEqual(self.sha("c1-r2"), tip)
+        new2, info = self.plan("c1-r2")
+        s = new2["shards"][0]
+        self.assertEqual(s.get("from"), tip, info["notes"])
+        self.assertEqual(s["prompt"].count("The lane resumes this helper"), 1, s["prompt"])
+        self.assertIn("from job c1-r2.", s["prompt"])
+        self.assertTrue(s["prompt"].startswith("do it\n\n---\n"), s["prompt"])
+
+    def test_b3_a_no_check_shard_beside_a_checked_one_is_kept(self):
+        o = obj(None, shards=2, repo=self.repo)
+        o["shards"][1]["check"] = {"commands": [sh("test -f fixed.txt")]}
+        job = J.from_obj(o)
+        self.started(job)
+        res = self.fan(job, writes=lambda t, n, k: put(t, "a.txt" if n == 1 else "fixed.txt"))
+        RUNS.write(self.roots, job.id, "fanout.json", {"id": job.id, "rc": 0, "shards": [
+            {"label": s.label, "type": s.type, "state": "ok", "write": w}
+            for s, w in zip(job.shards, self.writes_of(res))]})
+        with self.assertRaises(RES.ResumeError) as cm:
+            self.plan()
+        self.assertEqual(cm.exception.code, "resume.done")
+        self.assertNotIn(RESUME, self.helper("c1-01")["next"])
+
+    def test_b4_a_lost_job_with_a_helper_still_running_is_refused_live(self):
+        self.first()
+        self.cut(run="c1-02")
+        path = os.path.join(self.roots.state, "runs", "c1-02", "run.json")
+        rec = self.run_json("c1-02")
+        rec.update(fanout="c1", pid=4242, pid_started="z", state="running")
+        al25.al21b.RUN._write_json(path, rec)
+
+        def alive(pid, at=None):
+            return pid == 4242 and at == "z"
+        self.assertEqual(RUNS.state(RUNS.read(self.roots, "c1"), alive), "lost")
+        with self.assertRaises(RES.ResumeError) as cm:
+            RES.plan(self.roots, "c1", alive=alive)
+        self.assertEqual((cm.exception.code, cm.exception.fields.get("running")),
+                         ("resume.live", "c1-02"))
+
+    def test_b7_only_names_a_helper_an_earlier_job_kept(self):
+        self.first()
+        new, _i = self.plan()
+        self.lost(new["id"], new)
+        n2, _ = self.plan("c1-r2", only="s1", prompt="the next step for s1")
+        self.assertEqual([s["label"] for s in n2["shards"]], ["s1"])
+        s = n2["shards"][0]
+        self.assertEqual(s["from"], self.sha("c1-01"))
+        self.assertTrue(s["prompt"].startswith("the next step for s1"), s["prompt"])
+        self.assertNotIn("c1-01", n2["resume"]["kept"])
+        self.assertEqual(n2["resume"]["order"], ["s1", "s2"])
+        J.from_obj(n2)
+
+
+class BookedTest(Base):
+    def test_life_b1_a_kill_in_a_later_rounds_check_counts_the_checkpoints_cost(self):
+        self.first()
+        path = os.path.join(self.roots.state, "runs", "c1-02", "run.json")
+        rec = self.run_json("c1-02")
+        rec.update(state="ok", cost_usd=1.0,
+                   checkpoint=dict(rec.get("checkpoint") or {}, cost_usd=2.0))
+        al25.al21b.RUN._write_json(path, rec)
+        self.events_edit(lambda e: None if (e["event"], e.get("run")) == ("shard.end", "c1-02")
+                         else e)
+        _new, info = self.plan(budget_usd=5.0)
+        self.assertAlmostEqual(info["spent_usd"], 2.01)
+        self.assertEqual(RES.booked({"state": "ok", "cost_usd": 3.0,
+                                     "checkpoint": {"cost_usd": 2.0}}), 3.0)
+
+
+if __name__ == "__main__":
+    unittest.main()
