@@ -166,7 +166,8 @@ SHOWN_RE = re.compile(r"\\(?:x([0-9a-f]{2})|u([0-9a-f]{4}))")
 
 def _raw(name):
     """n342: a record's shown name read back as its raw name, each escape `write.shown` writes
-    the character it stands for, so the helpers' files are keyed alike."""
+    (a lone surrogate's among them, n373) the character it stands for, and no other text, so
+    `write.shown` gives the record's name back."""
     from apilane import write as _write
 
     def back(m):
@@ -190,7 +191,9 @@ def overlap(repo, from_sha, helpers):
     by_path, unread = {}, {b: n for b, (_f, n) in read if n}
     for branch, (files, _n) in read:
         for path, got in files.items():
-            by_path.setdefault(path, []).append((branch, got[0], got[1], got[2]))
+            # n373: keyed by the shown name, as the record names it, since a name read back
+            # from a record cannot tell an escape from the same text in the raw name
+            by_path.setdefault(_write.shown(path), []).append((branch, got[0], got[1], got[2]))
     out = []
     for path in sorted(by_path):
         got = by_path[path]
