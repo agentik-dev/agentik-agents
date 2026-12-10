@@ -20,8 +20,10 @@ DIFF = ("diff", "-U0", "--no-color", "--no-ext-diff", "--no-textconv", "--no-ren
         "--inter-hunk-context=0", "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/")
 RAW = ("diff", "--raw", "-z", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames")
 # design 3 F21 and N4: no rerere cache, no renormalising filter pass, no signing, no stat
-MERGE = ("-c", "rerere.enabled=false", "-c", "merge.renormalize=false", "merge", "--no-ff",
-         "--no-edit", "--no-gpg-sign", "--no-stat", "--no-verify-signatures")
+# n172: a submodule is never recursed into, so its own configuration routes no command
+NOREC = ("-c", "submodule.recurse=false")
+MERGE = NOREC + ("-c", "rerere.enabled=false", "-c", "merge.renormalize=false", "merge",
+                 "--no-ff", "--no-edit", "--no-gpg-sign", "--no-stat", "--no-verify-signatures")
 HUNK = re.compile(rb"^@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@ ?(.*)\Z", re.S)
 # N4: a configured command a merge or a checkout can reach through an attributes file
 ROUTED = re.compile(r"^(merge\..+\.driver|filter\..+\.(clean|smudge|process))\Z", re.S | re.I)
@@ -191,6 +193,12 @@ def routed(path):
     """The keys of any scope of the configuration git reads at `path` (system, global, local,
     worktree, includes) that name a merge driver or a filter's command (N4); `["unreadable"]`
     where git cannot list it."""
+    return _config_routes(path)
+
+
+def _config_routes(path):
+    """`routed`'s reading, which `write._routing` calls in a helper's settle, so that a patch of
+    `routed` reaches the trial alone."""
     from apilane import write as _write
     rc, out, _e = _write.git(path, "config", "--includes", "--list", "-z")
     if rc != 0:
@@ -265,11 +273,16 @@ def _verify(why, rounds=0, commands=()):
 
 
 def _registered(repo, tree):
-    """True where git holds a worktree registered at `tree`, its folder there or not (B3)."""
+    """True where git holds a worktree registered at `tree`, its folder there or not (B3). Read
+    with `-z` (n172: a repo path may hold a newline); a git before 2.36 reads it by lines."""
     from apilane import write as _write
-    rc, out, _e = _write.git(repo, "worktree", "list", "--porcelain")
+    rc, out, _e = _write.git(repo, "worktree", "list", "--porcelain", "-z")
+    sep = "\0"
+    if rc != 0:
+        rc, out, _e = _write.git(repo, "worktree", "list", "--porcelain")
+        sep = "\n"
     want = {_write._fold(tree), _write._fold(os.path.realpath(tree))}
-    for line in out.decode("utf-8", "surrogateescape").split("\n") if rc == 0 else ():
+    for line in out.decode("utf-8", "surrogateescape").split(sep) if rc == 0 else ():
         if line.startswith("worktree ") and _write._fold(line[len("worktree "):]) in want:
             return True
     return False
@@ -363,7 +376,7 @@ def _run(rec, tried, *, job, repo, from_sha, helpers, lock, home, key, ctx, chec
         return skip("config", keys=keys)
     _write._exclude(repo, os.path.relpath(tree, repo))
     with _held(lock):
-        rc, _o, err = _write.git(tree, "reset", "--hard", "-q", from_sha)
+        rc, _o, err = _write.git(tree, *(NOREC + ("reset", "--hard", "-q", from_sha)))
     if rc != 0:
         return skip("worktree", error=_write._fatal(err) or "git exit %d" % rc)
     for h in helpers:
@@ -401,7 +414,7 @@ def _merge_one(rec, tree, branch, lock):
         return
     paths = _unmerged(tree)
     with _held(lock):
-        _write.git(tree, "merge", "--abort")
+        _write.git(tree, *(NOREC + ("merge", "--abort")))
     c = {"branch": branch, "paths": paths}
     if not paths:
         c["error"] = _write._fatal(err) or "git exit %d" % rc

@@ -58,7 +58,9 @@ agentik agents fanout example TYPE --json
 
 4. Read the result. Each helper holds `state`, `verify`, `branch`, `paths`, `turns` (its
    stream turns summed over its rounds), `cost_usd`, `result` and `next`, the same keys
-   while it runs (unknown ones `null`).
+   while it runs (unknown ones `null`). `next` gives a kept helper the merge and the
+   cleanup (its branch kept while another helper is to be resumed), and a writer not kept
+   `fanout resume ID` alone: run that, not a merge.
 
    ```
    agentik agents fanout status ID --json
