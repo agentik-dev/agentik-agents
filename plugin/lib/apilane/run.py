@@ -403,10 +403,18 @@ def _take(fd, path):
 
 def shown(text):
     """`text` with each control character as `\\xNN`, and a line or paragraph separator as
-    `\\uNNNN` (n194), cut to LAST_MAX bytes on a character's bound (al24 R5)."""
-    out = "".join(("\\x%02x" if ord(c) < 0x100 else "\\u%04x") % ord(c)
-                  if unicodedata.category(c) in ("Cc", "Zl", "Zp") else c for c in str(text))
-    return out.encode("utf-8")[:LAST_MAX].decode("utf-8", "ignore")
+    `\\uNNNN` (n194), a format character (Cf) as either (n255), cut to LAST_MAX bytes on a
+    character's or an escape's bound (al24 R5)."""
+    out, size = [], 0
+    for c in str(text):
+        o = ord(c)
+        if unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp"):
+            c = ("\\x%02x" if o < 0x100 else "\\u%04x" if o < 0x10000 else "\\U%08x") % o
+        size += len(c.encode("utf-8"))
+        if size > LAST_MAX:
+            break
+        out.append(c)
+    return "".join(out)
 
 
 def last_of(block, tree=None):
