@@ -901,14 +901,8 @@ def watch(roots, word, *, session, since=0, alive=None, clock=time.monotonic, sl
     while True:
         run = read(roots, fid) or run
         st = state(run, alive)
-        try:    # n188: an events file made again, or cut, is read from its start
-            f = os.stat(path)
-            if ident is not None and ((f.st_dev, f.st_ino) != ident or f.st_size < offset):
-                offset = 0
-            ident = (f.st_dev, f.st_ino)
-        except OSError:
-            pass
-        got, offset = _progress.read(path, offset)
+        # n188: an events file made again, or cut, is read from its start
+        got, offset, ident = _progress.follow(path, offset, ident)
         for obj in got:
             n = obj.get("n")
             if isinstance(n, int) and not isinstance(n, bool) and n > since:

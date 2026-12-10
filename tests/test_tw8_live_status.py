@@ -83,6 +83,39 @@ class WatchReplacedTest(Base):
         self.assertEqual(events, ["plan", "plan", "plan", "done"], got)
 
 
+    def test_review_1_f1_a_file_made_again_as_the_watch_reads_gives_each_event_once(self):
+        self.start()
+        path = os.path.join(RUNS.folder(self.roots, "c1"), PROG.NAME)
+        ev = PROG.Events(path)
+        for _ in range(3):
+            ev.add("plan", plan={})
+        ev.close()
+        seam = "follow" if hasattr(PROG, "follow") else "read"
+        orig, calls = getattr(PROG, seam), []
+
+        def replaced(*a, **k):
+            calls.append(1)
+            if len(calls) == 2:     # the file made again just before this read opens it
+                os.unlink(path)
+                again = PROG.Events(path)
+                for _ in range(6):
+                    again.add("done", ok=1)
+                again.close()
+            return orig(*a, **k)
+        sleeps = []
+
+        def sleep(_s):
+            sleeps.append(1)
+            if len(sleeps) == 2:
+                RUNS.write(self.roots, "c1", "fanout.json", {"id": "c1", "rc": 0, "shards": []})
+        with mock.patch.object(PROG, seam, replaced):
+            got = list(RUNS.watch(self.roots, "c1", session="sess-1",
+                                  alive=lambda pid, started: True, sleep=sleep))
+        events = [(o["n"], o["event"]) for kind, o in got if kind == "event"]
+        self.assertEqual(events, [(1, "plan"), (2, "plan"), (3, "plan")]
+                         + [(n, "done") for n in range(1, 7)], events)
+
+
 class CommitPhaseTest(Base):
     def test_n189_a_writer_with_no_check_shows_commit_with_its_head(self):
         caps, _res = self.captured(call=self.fan, job=self.cjob(None, shards=1),
@@ -199,6 +232,26 @@ class LiveFaultTest(unittest.TestCase):
         self.assertEqual(got, ["ok"])
         with self.assertRaises(OSError):    # the lane's own thread keeps today's raise
             state.write_live()
+
+
+class RewriteLinkTest(unittest.TestCase):
+    def test_review_1_note_1_a_link_at_the_temp_name_is_not_written_through(self):
+        root = tempfile.mkdtemp(prefix="tw8-")
+        run_dir = os.path.join(root, "runs", "c1-01")
+        os.makedirs(run_dir)
+        path = os.path.join(run_dir, "run.json")
+        RUN._write_json(path, {"id": "c1-01"})
+        outside = os.path.join(root, "outside.json")
+        with open(outside, "w") as fh:
+            fh.write("OUTSIDE")
+        os.link(outside, "%s.lane.%d.%d" % (path, os.getpid(), threading.get_ident()))
+        state = F._Run.__new__(F._Run)
+        state.roots = al1.pytypes.SimpleNamespace(state=root)
+        state._rewrite_run("c1-01", lambda rec: rec.update(turns_sum=5))
+        with open(outside) as fh:
+            self.assertEqual(fh.read(), "OUTSIDE")
+        self.assertEqual(os.stat(path).st_nlink, 1)
+        self.assertEqual(RUNS._read_own(path), {"id": "c1-01", "turns_sum": 5})
 
 
 class RunningHelperTest(Base):
