@@ -215,6 +215,15 @@ class TreeTest(PlanTest):
             code, _f = code_of(self.plan, self.cjob({"commands": [[self.shim]]}))
         self.assertEqual(code, "check.start")
 
+    def test_the_shown_command_is_cut_at_200_bytes_on_a_character_boundary(self):
+        arg = "\u00e9" * 150
+        code, fields = code_of(self.plan, self.cjob({"commands": [[self.shim, arg]]}))
+        self.assertEqual(code, "check.start")
+        raw = fields["command"].encode("utf-8")
+        self.assertLessEqual(len(raw), 200)
+        self.assertGreaterEqual(len(raw), 199)
+        self.assertTrue((self.shim + " " + arg).startswith(fields["command"]))
+
     test_a_shim_and_a_missing_interpreter_are_refused = None
     test_an_ordinary_and_a_slow_command_pass = None
     test_a_command_named_by_two_shards_starts_once = None

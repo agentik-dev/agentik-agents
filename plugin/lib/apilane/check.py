@@ -782,6 +782,13 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
 START_SEC = 2
 # Al28 build 2: past this many paths tracked at the job's base the start is skipped.
 START_PATHS = 20000
+# The bytes of a command as `check.start` shows it.
+SHOWN_BYTES = 200
+
+
+def shown_bytes(argv, limit=SHOWN_BYTES):
+    """`_shown(argv)` cut at `limit` bytes of UTF-8 on a character boundary (al28 review 1 N4)."""
+    return _shown(argv).encode("utf-8", "surrogatepass")[:limit].decode("utf-8", "ignore")
 
 
 def _placeholders(worktree, tree):

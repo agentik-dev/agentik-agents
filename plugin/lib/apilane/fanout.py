@@ -312,7 +312,7 @@ def check_starts(job, roots, ck, *, refusals=None, start=None):
                         env=c.get("env") or {}, memory_mb=ck.get("memory_mb") or 4096,
                         home=roots.home, tree=trees[base])
             if isinstance(rec, dict) and not rec.get("cut") and rec.get("exit") in (126, 127):
-                _refuse(refusals, FanoutError("check.start", command=_check._shown(argv)[:200],
+                _refuse(refusals, FanoutError("check.start", command=_check.shown_bytes(argv),
                                               exit=rec["exit"]))
 
 
