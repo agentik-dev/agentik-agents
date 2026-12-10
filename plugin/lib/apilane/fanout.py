@@ -1434,7 +1434,8 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
                         tried = _trial_of(job, ws[0], done, ctx, lock, roots, value, state,
                                           p.get("check") is not None)
                     except Exception as e:  # noqa: BLE001 -- n244: as a raise in it (n202)
-                        tried = _trial_error(job, ws[0], base or ws[0]["from_sha"], [
+                        tried = _trial_error(job, ws[0], base or ws[0]["from_sha"], [  # n304
+                            {"branch": b} for _l, b in _kept(job)] + [
                             {"branch": r["branch"]} for _s, r in done], e)
                     finally:
                         state.trial_phase(None)
