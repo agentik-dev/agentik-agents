@@ -556,8 +556,8 @@ def _read_turn(child, prompt, secret, timeout_sec, fd, *, tree=None, tick=None,
                     part += data if len(part) < PIECE else b""
                     continue
                 line, part = (part + data if part else data), b""
-                if len(line) > PIECE * 2:
-                    box["bad"] += 1
+                if len(line) > PIECE * 2:   # n198: too long to parse; bad where its ends say so
+                    box["bad"] += line.strip()[:1] != b"{" or line.strip()[-1:] != b"}"
                 elif line.strip() and read_line(line.strip(), box, tree) and note is not None:
                     try:
                         note(turns=box["turns"], last=box["last"])
