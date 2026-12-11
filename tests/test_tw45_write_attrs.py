@@ -2,9 +2,10 @@
 """Fill row tw45-write-attrs: the commit screen's attributes reads after tw41.
 
 n383, a changed attributes file that is a FIFO, a socket or a device is refused by its kind
-before `unions()` and `_routing` read, and `unions()` reads none; as at main, a tracked one, or
-an untracked one beside a tracked file the listing's `git status` must hash, still stalls that
-`git status` first, and with a configured filter or merge driver `tracked_routes` first.
+before `unions()` and `_routing` read, and `unions()` reads none; as at main, a tracked one
+still stalls the listing's `git status` first where it must hash a tracked file in or below its
+folder, and with a configured filter or merge driver `tracked_routes` first (an untracked one
+there is refused before both, n402 and n404, `test_tw50_write_fifo.py`).
 n382, the order: `unions()` and `_routing` come before `kinds`, so a link in place of an
 attributes file is read as gone there and refused by its kind after. n384, `_less_index` takes
 the empty index by a failed `rev-parse`'s own code, never by the copy's error. n385, a cone-mode
@@ -178,6 +179,20 @@ class SparseIndexEntryTest(SparseIndexTest):
         self.put(".gitattributes", "")
         want = [] if git_version() >= (2, 43) else [".gitattributes"]
         self.assertEqual(W.unions(self.tree, [".gitattributes"], self.base), want)
+
+    def test_a_changed_file_inside_the_sparse_entry(self):
+        """n406 (tw45 review 1, probe E): the helper writes `out/.gitattributes` into the
+        left-out folder and empties the top file, so `out/x.txt` newly reads `merge=union`."""
+        before = self.index_sum()
+        self.put("out/.gitattributes", "*.txt -diff\n")
+        self.put(".gitattributes", "")
+        both = [".gitattributes", "out/.gitattributes"]
+        self.assertEqual(sorted(W.listing(self.tree)[0]), both)
+        self.assertEqual(W.unions(self.tree, both, self.base), both)
+        rec = self.settle()
+        self.assertEqual((rec["commit"], rec["refused"]), ("refused:gated", both), rec)
+        self.assertEqual(self.index_sum(), before)
+        self.assertEqual(self.branch_head(), self.base)
 
 
 if __name__ == "__main__":
