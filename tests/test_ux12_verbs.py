@@ -31,6 +31,12 @@ VERBS_LIST = "local status rig route doctor describe install-cli fanout api help
 OLD = ("claude-local", "claude-agents", "localrig", "agentroute")
 
 
+def sigint_default():
+    """n411: the watch child takes SIGINT at its default, so a run under `trap '' INT` still
+    ends it by the SIGINT the test sends."""
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+
+
 class Home(unittest.TestCase):
     def setUp(self):
         self.home = os.path.realpath(tempfile.mkdtemp(prefix="ux12-"))
@@ -360,6 +366,7 @@ class Ux15SurfaceTests(Home):
         proc = subprocess.Popen(
             [PY, claude_agents, "status", "--watch", "1"],
             stdin=slave, stdout=slave, stderr=slave, env=env, cwd=self.home, close_fds=True,
+            preexec_fn=sigint_default,
         )
         os.close(slave)
         chunks = []
@@ -410,6 +417,7 @@ class Ux15SurfaceTests(Home):
                 p2 = subprocess.Popen(
                     [PY, claude_agents, "status", "--watch", "1"] + extra_args,
                     stdin=slave, stdout=slave, stderr=slave, env=e2, cwd=self.home, close_fds=True,
+                    preexec_fn=sigint_default,
                 )
                 os.close(slave)
                 time.sleep(0.8)
