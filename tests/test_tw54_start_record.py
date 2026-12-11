@@ -97,5 +97,49 @@ class Tw42EndGroupTest(unittest.TestCase):
         self.assertEqual(self.ends(None), 0)
 
 
+# n422: one check through `check.run` with the wall a list's copy taken for macOS's own (so the
+# run tags its command), and `secrets.token_hex` fixed so the test knows the tag's path
+TAGGED = r"""import json, os, secrets, sys
+sys.path.insert(0, sys.argv[1])
+from apilane import check as C, wall
+wall.wrap = lambda a, **_k: list(a)
+secrets.token_hex = lambda n=None: "a" * 32
+wt, run_dir, home = sys.argv[2:5]
+rec = C.run([["/bin/sh", "-c", "exit 0"]], worktree=wt, run_dir=run_dir, dirs=[], wall_sec=30,
+            memory_mb=1024, round_no=1, home=home, path="/usr/bin:/bin", grace_sec=1,
+            wrap=wall.wrap, python=sys.executable)[0]
+print(json.dumps([rec["exit"], rec.get("swept")]))
+"""
+
+
+@unittest.skipUnless(sys.platform == "darwin", "the run tags a command only under macOS's wall")
+class FifoTagTest(unittest.TestCase):
+    """n422: a FIFO at the run folder's `check-tag/other` or at a command's tag is refused at
+    once (`_new_file` opens with O_NONBLOCK), so the check runs, untagged, and never waits."""
+
+    def go(self, leaf):
+        top = os.path.realpath(tempfile.mkdtemp(prefix="tw54-"))
+        self.addCleanup(shutil.rmtree, top, True)
+        wt, run_dir, home = (os.path.join(top, n) for n in ("wt", "run", "home"))
+        for d in (wt, run_dir, home):
+            os.mkdir(d, 0o700)
+        os.mkdir(os.path.join(run_dir, C.TAG), 0o700)
+        os.mkfifo(os.path.join(run_dir, C.TAG, leaf), 0o600)
+        try:
+            p = subprocess.run([sys.executable, "-I", "-c", TAGGED, tw42.LIB, wt, run_dir, home],
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                               timeout=20)
+        except subprocess.TimeoutExpired:
+            self.fail("the check waited on the FIFO at check-tag/%s" % leaf)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(json.loads(p.stdout.splitlines()[-1]), [0, None])
+
+    def test_a_fifo_at_other(self):
+        self.go(C.OTHER)
+
+    def test_a_fifo_at_the_commands_tag(self):
+        self.go("a" * 32)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
