@@ -954,13 +954,19 @@ def _sweep(roots, alive, now):
         for n in names if kind == "runs" else ():
             # n377: a check's group record beside a run folder goes once that folder is gone and
             # the record is a week old; a live run writes and removes it while its check runs.
-            # n409: its temporary names (`_write_log`'s, `_unmark`'s) go once `ps` names no
-            # process at their writer's pid, whatever their age; nothing is signalled
-            m = re.match(r"\.(.+)\.%s(?:\.(?:tmp|unmark)\.(\d+)\.\d+)?\Z" % re.escape(_check.GROUP),
-                         n)
+            # n409: its temporary names (`_write_log`'s, `_unmark`'s), regular files only, go once
+            # `ps` names no process at their writer's pid, whatever their age; a read that fails
+            # is never "dead": `ps` must then name this process (review 1 F1); nothing is signalled
+            m = re.match(r"\.(.+)\.%s(?:\.(?:tmp|unmark)\.([0-9]+)\.[0-9]+)?\Z"
+                         % re.escape(_check.GROUP), n)
             path = os.path.join(base, n)
             if m and m.group(2):
-                if proc.started(m.group(2)) is None:
+                try:
+                    reg = stat.S_ISREG(os.lstat(path).st_mode)
+                except OSError:
+                    reg = False
+                if (reg and int(m.group(2)) != os.getpid() and proc.started(m.group(2)) is None
+                        and proc.started(os.getpid()) is not None):
                     _unlink(path)
                 continue
             try:

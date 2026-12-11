@@ -150,6 +150,54 @@ class SweepTest(unittest.TestCase):
         self.assertEqual(asked, ["77"])
         self.assertEqual((kill.call_count, killpg.call_count), (0, 0))
 
+    def test_f1_a_failed_liveness_read_keeps_every_temporary_name(self):
+        """Review 1 F1: `ps` missing, or timed out, is never "dead": the sweep's own file and a
+        gone writer's are each kept."""
+        names = [".c9-01.%s.tmp.%d.1" % (GROUP, os.getpid()),
+                 ".c9-01.%s.unmark.%d.1" % (GROUP, dead_pid())]
+        for name in names:
+            self.file(name)
+        with mock.patch.object(PROC, "_PS", "/nonexistent/ps"):
+            self.sweep()
+        self.assertEqual(sorted(os.listdir(self.runs)), sorted(names))
+        with mock.patch.object(PROC.subprocess, "run",
+                               side_effect=subprocess.TimeoutExpired("ps", 10)):
+            self.sweep()
+        self.assertEqual(sorted(os.listdir(self.runs)), sorted(names))
+
+    def test_f1_a_live_writer_is_writing_while_ps_times_out(self):
+        group = beside(os.path.join(self.runs, "c9-01"))
+        real = os.replace
+
+        def replace(a, b):
+            if b == group:
+                with mock.patch.object(PROC.subprocess, "run",
+                                       side_effect=subprocess.TimeoutExpired("ps", 10)):
+                    self.sweep()
+            return real(a, b)
+        with mock.patch.object(C.os, "replace", replace):
+            self.assertTrue(C._mark(group, MINE), "the live writer's record was not written")
+        self.assertEqual(got(group), MINE)
+
+    def test_f2_only_a_regular_file_goes(self):
+        target = os.path.join(self.td, "keep")
+        put(target, MINE)
+        link = ".c9-01.%s.tmp.%d.1" % (GROUP, dead_pid())
+        os.symlink(target, os.path.join(self.runs, link))
+        fifo = ".c9-02.%s.unmark.%d.1" % (GROUP, dead_pid())
+        os.mkfifo(os.path.join(self.runs, fifo))
+        self.sweep()
+        self.assertEqual(sorted(os.listdir(self.runs)), sorted([link, fifo]))
+        self.assertEqual(got(target), MINE)
+
+    def test_f3_only_ascii_digits_are_a_pid(self):
+        names = [".c9-01.%s.tmp.٩٩٩٩٩٩.1" % GROUP,
+                 ".c9-02.%s.unmark.%d.١" % (GROUP, dead_pid())]
+        for name in names:
+            self.file(name)
+        self.sweep()
+        self.assertEqual(sorted(os.listdir(self.runs)), sorted(names))
+
     def test_n409_a_record_a_live_writer_is_writing_is_kept(self):
         """The sweep runs inside `_write_log`'s window, between its new name and its rename."""
         group = beside(os.path.join(self.runs, "c9-01"))
