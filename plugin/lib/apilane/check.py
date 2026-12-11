@@ -715,8 +715,9 @@ def sweep(tag, *, says=None, pids=None, kill=os.kill):
 
 
 def _new_file(path):
-    os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
-                     0o600))
+    # tw51 review 1 F1: O_NONBLOCK, so a FIFO at `path` refuses (ENXIO) rather than waits
+    os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+                     | getattr(os, "O_CLOEXEC", 0), 0o600))
 
 
 def group_at(run_dir):

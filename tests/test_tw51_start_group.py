@@ -181,5 +181,24 @@ class DocTest(unittest.TestCase):
                           if len(x) > 100], [])
 
 
+class FifoRecordTest(unittest.TestCase):
+    """The coordinator's (review 1 F1): n400's empty record never waits on a FIFO at its path."""
+
+    def test_a_fifo_at_the_record_path_does_not_block_the_create(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        fifo = os.path.join(tmp, "group.json")
+        os.mkfifo(fifo)
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); from apilane import check as C\n"
+                "try:\n    C._new_file(sys.argv[2])\nexcept OSError:\n    pass\n")
+        t0 = time.monotonic()
+        try:
+            subprocess.run([sys.executable, "-I", "-c", code, tw42.LIB, fifo],
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+        except subprocess.TimeoutExpired:
+            self.fail("the create waited on the FIFO")
+        self.assertLess(time.monotonic() - t0, 5)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
