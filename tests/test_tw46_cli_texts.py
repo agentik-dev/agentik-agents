@@ -59,7 +59,7 @@ class StartingFixTest(unittest.TestCase):
 
 class MoneyTest(unittest.TestCase):
     def test_n376_a_value_too_large_for_a_float_reads_as_not_a_figure(self):
-        for v in (10 ** 400, -10 ** 400, float("inf"), float("-inf"), "1e999"):
+        for v in (10 ** 400, -10 ** 400, float("inf"), float("-inf"), "1e999", float("nan")):
             self.assertEqual(MSG.money(v), "$?", v)
 
     def test_n376_figures_read_as_before(self):
@@ -82,6 +82,10 @@ class GoneWordsTest(tw40.Base):
         self.assertIn("process group 7 running without its leader: not signalled.",
                       self.say("leaderless"))
         self.assertIn("process group 7: ended.", self.say("ended"))
+        self.assertIn("process group 7 running: a resume that is not a dry run ends it.",
+                      self.say("running"))
+        self.assertIn("process group 7 running: not ended, the resume's end of it failed.",
+                      self.say("unended"))
 
     def test_n380_a_leader_out_of_its_group_and_an_unread_at_are_gone_too(self):
         # the two cases the words now hold, beside a start time that differs
