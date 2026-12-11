@@ -134,8 +134,8 @@ class LifeTest(Base):
 
 
 class WordsTest(Base):
-    def test_n363_only_a_live_leader_with_another_start_reads_start_time_changed(self):
-        self.assertIn("with its start time changed: not signalled", MSG.say(
+    def test_n363_a_gone_group_reads_not_proved_the_checks(self):    # tw46 n380: its words
+        self.assertIn(" not signalled: its leader is not proved to be the check's process", MSG.say(
             "resume.done", id="c9", kept="s1",
             checks_left=[{"run": "c9-01", "pid": 7, "state": "gone"}]))
         text = MSG.say("resume.done", id="c9", kept="s1",
@@ -301,7 +301,8 @@ class DoneTest(Base):
         with mock.patch.object(RES._runs, "left_checks", fault):
             rc, _lines, err = self.main(job.id)
         self.assertEqual(rc, 0, err)
-        self.assertIn("process group %d with its start time changed: not signalled" % kid.pid, err)
+        self.assertIn("process group %d not signalled: its leader is not proved to be the check's "
+                      "process" % kid.pid, err)    # tw46 n380: its words
         self.assertNotIn("the resume's end of it failed", err)
         self.assertIsNone(kid.poll())
 

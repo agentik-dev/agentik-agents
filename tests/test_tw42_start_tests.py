@@ -4,19 +4,21 @@
 
 n352: a process ended by SIGKILL, or by a default SIGTERM, while a start runs leaves its
 `apilane-start-` folder; the next start, in any process, removes each such folder whose owner pid
-is gone, so after it none is left. n359: tw31's `quiet` is `Server.quiet`, so a line `hear`
-holds, whole or partial, is not quiet. n360: `stray_lines` flags a quote with no space after its
+is gone and whose recorded group has ended (n387), so after it none is left. n359: tw31's
+`quiet` is `Server.quiet`, so a line `hear` holds, whole or partial, is not quiet. n360: `stray_lines` flags a quote with no space after its
 `>` and a backticked bare line in the front matter.
 
 Run as `python3 tests/test_tw42_start_tests.py [Class]`. No test starts the real claude: the
 starts run `/bin/sh` under a list's copy for a wall, in a temp folder of their own. Stdlib, 3.9.
 """
+import json
 import os
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 sys.dont_write_bytecode = True
@@ -24,7 +26,7 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 import test_al26_harness_surface as al26  # noqa: E402  (its `stray_lines`)
 import test_tw31_checktool_calls as tw31  # noqa: E402  (its server's world)
-from apilane import fanout as F  # noqa: E402
+from apilane import check as C, fanout as F  # noqa: E402
 
 LIB = os.path.dirname(os.path.dirname(os.path.realpath(F.__file__)))
 
@@ -46,7 +48,8 @@ F.check_starts(job, roots, {"shards": [cmds]}, start=start)
 
 
 class KilledStartTest(unittest.TestCase):
-    """n352: a start ended in flight leaves its folder until the next start, which removes it."""
+    """n352: a start ended in flight leaves its folder until the next start, which removes it;
+    n387: once the group its command left running, here `sleep 5`, is ended, so none is left."""
 
     def child(self, tmp, *sig):
         env = dict(os.environ, TMPDIR=tmp)
@@ -57,6 +60,21 @@ class KilledStartTest(unittest.TestCase):
     def left(self, tmp):
         return sorted(n for n in os.listdir(tmp) if n.startswith("apilane-start-"))
 
+    def end_group(self, tmp, name):
+        """n387: the group the killed start recorded ended, and waited for until it is gone."""
+        with open(C.group_at(os.path.join(tmp, name, "run")), "rb") as f:
+            pg = json.loads(f.read())["pid"]
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            try:
+                os.killpg(pg, signal.SIGKILL)
+            except ProcessLookupError:
+                return
+            except OSError:
+                pass
+            time.sleep(0.02)
+        self.fail("group %d still runs" % pg)
+
     def test_kill_and_term_in_flight_leave_none_after_the_next_start(self):
         for sig in ("KILL", "TERM"):
             tmp = os.path.realpath(tempfile.mkdtemp(prefix="tw42-"))
@@ -64,6 +82,7 @@ class KilledStartTest(unittest.TestCase):
             p = self.child(tmp, sig)
             self.assertEqual(p.returncode, -getattr(signal, "SIG" + sig), p.stderr)
             self.assertEqual(len(self.left(tmp)), 1, "the start in flight left its folder")
+            self.end_group(tmp, self.left(tmp)[0])
             p = self.child(tmp)
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertEqual(self.left(tmp), [], sig)

@@ -723,29 +723,50 @@ def group_at(run_dir):
     return os.path.join(os.path.dirname(run_dir), ".%s.%s" % (os.path.basename(run_dir), GROUP))
 
 
-def _mark(path, pg, wall_sec, at, by):
-    """n210: the command's group (its pid; `at` and `by`, the clock read before its start and
-    after it, n369) at `path`, where a start after the lane's kill reads it
-    (`runs.left_checks`); the bytes written, else None. No process is started for it."""
-    data = json.dumps({"pid": pg, "at": round(at, 3), "by": round(by, 3),
+def _record(pg, wall_sec, at, by):
+    """n210: the record of the command's group: its pid; `at` and `by`, the clock read before its
+    start and after it (n369)."""
+    return json.dumps({"pid": pg, "at": round(at, 3), "by": round(by, 3),
                        "wall_sec": wall_sec}).encode()
+
+
+def _mark(path, data):
+    """n210: the record `data` at `path`, where a start after the lane's kill reads it
+    (`runs.left_checks`); True where written. No process is started for it."""
     try:
         _write_log(path, data)
     except OSError:
-        return None
-    return data
+        return False
+    return True
 
 
-def _unmark(path, data):
-    """n365: remove the record at `path` only where it is still the one this check wrote."""
+def _same(path, data):
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
-            same = os.read(fd, len(data) + 1) == data
+            return os.read(fd, len(data) + 1) == data
         finally:
             os.close(fd)
-        if same:
-            os.unlink(path)
+    except OSError:
+        return False
+
+
+def _unmark(path, data):
+    """n365: remove the record at `path` only where it is still the one this check wrote. n379:
+    it is taken to a private name by one rename and read again there, so a record another writer
+    renames in after the first read is never removed: one not this check's goes back."""
+    if not _same(path, data):
+        return
+    aside = "%s.unmark.%d.%d" % (path, os.getpid(), threading.get_ident())
+    try:
+        os.rename(path, aside)
+    except OSError:
+        return
+    try:
+        if _same(aside, data):
+            os.unlink(aside)
+        else:
+            os.rename(aside, path)
     except OSError:
         pass
 
@@ -754,6 +775,11 @@ def _one(argv, *, cmd, worktree, log_path, wall_sec, memory_mb, key, stop, grace
          popen_env, tag=None, group=None):
     from apilane import classify
     t0, at = time.monotonic(), time.time()
+    # n378: what needs no process is made before its start, so no raise falls between the
+    # start and the `try` that ends its group
+    sink, quit_, done, over = _Sink(key), threading.Event(), threading.Event(), threading.Event()
+    reader = sampler = cut = None
+    deadline = t0 + float(wall_sec)
     try:
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, cwd=worktree, env=popen_env,
@@ -766,15 +792,14 @@ def _one(argv, *, cmd, worktree, log_path, wall_sec, memory_mb, key, stop, grace
         raise CheckError("check.command", command=_shown(argv)[:200],
                          why="it could not be started: %s" % (getattr(e, "strerror", None) or e))
     pg, marked = proc.pid, None
-    sink, quit_, done, over = _Sink(key), threading.Event(), threading.Event(), threading.Event()
-    reader = threading.Thread(target=_drain, args=(proc.stdout.fileno(), sink, quit_), daemon=True)
-    sampler = threading.Thread(target=_sample, args=(proc, pg, int(memory_mb) * 1024, over, done,
-                                                     sample_sec), daemon=True)
-    cut = None
-    deadline = t0 + float(wall_sec)
     try:
         if group is not None:   # n364: inside the `try`, so every end below removes it
-            marked = _mark(group, pg, wall_sec, at, time.time())
+            marked = _record(pg, wall_sec, at, time.time())    # n378: held before it is written
+            marked = marked if _mark(group, marked) else None
+        reader = threading.Thread(target=_drain, args=(proc.stdout.fileno(), sink, quit_),
+                                  daemon=True)
+        sampler = threading.Thread(target=_sample, args=(proc, pg, int(memory_mb) * 1024, over,
+                                                         done, sample_sec), daemon=True)
         reader.start()
         sampler.start()
         while True:
@@ -797,11 +822,11 @@ def _one(argv, *, cmd, worktree, log_path, wall_sec, memory_mb, key, stop, grace
         if marked:
             _unmark(group, marked)
         done.set()
-        if reader.ident is not None:    # n364: a thread that never started is not joined
+        if getattr(reader, "ident", None) is not None:   # n364: one never started is not joined
             reader.join(grace)
         quit_.set()
         for t in (reader, sampler):
-            if t.ident is not None:
+            if getattr(t, "ident", None) is not None:
                 t.join()
         proc.stdout.close()
     # mc2: a process that left the group, found by its sandbox's tag
@@ -1062,7 +1087,7 @@ def start(argv, *, dirs, env=(), memory_mb, home=None, path=None, wrap=None, wal
     were made, they are kept for the next start of the same `tree` object, which takes them in
     place of a second build (at the cap a build and its removal take over 2 s). N352: the folder
     is `apilane-start-<pid>-*`, so a start ended by a signal it cannot catch leaves one the next
-    start removes (`_sweep_starts`)."""
+    start removes (`_sweep_starts`) once the command group it recorded has ended (n387)."""
     kept = _take(tree) if tree else None
     if kept:
         top, scan = kept
@@ -1098,7 +1123,9 @@ def start(argv, *, dirs, env=(), memory_mb, home=None, path=None, wrap=None, wal
 def _sweep_starts():
     """N352: each `apilane-start-<pid>-*` folder of this account in the temp folder whose pid is
     gone removed: a start ended by SIGKILL or a default SIGTERM ran no `finally`. A folder of a
-    live pid, of another account, or of another name stays; nothing is raised."""
+    live pid, of another account, or of another name stays, and so does one whose recorded group
+    still runs (n387, `_group_runs`); nothing is raised, and a folder not removed is not written
+    of, since this start does not own it (n386)."""
     tmp = tempfile.gettempdir()
     try:
         names = os.listdir(tmp)
@@ -1116,9 +1143,30 @@ def _sweep_starts():
             os.kill(int(pid), 0)
             continue        # its owner is alive (or the pid is taken again): it stays
         except ProcessLookupError:
-            _remove(path)
+            if not _group_runs(path):
+                _remove(path, say=False)
         except (OSError, OverflowError, ValueError):
             continue
+
+
+def _group_runs(top):
+    """N387: whether the command group a start recorded in `top` (`group_at`) still has a
+    process, an orphan that may run in the folder; a record not read is no group."""
+    try:
+        fd = os.open(group_at(os.path.join(top, "run")),
+                     os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            pg = json.loads(os.read(fd, 4096))["pid"]
+        finally:
+            os.close(fd)
+        if type(pg) is not int or pg <= 1:
+            return False
+        os.killpg(pg, 0)
+    except PermissionError:
+        return True
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
+        return False
+    return True
 
 
 # n297: `[tree, top, scan]` of the placeholders the last start left, for the next start of `tree`
@@ -1174,10 +1222,10 @@ def _drop_kept():
 atexit.register(_drop_kept)
 
 
-def _remove(top):
+def _remove(top, say=True):
     """n295: `top` removed; where that fails, each folder left under it is made readable and
     writable again, since a check may have run `chmod 000` on one, and removed once more; a
-    failure then is written to stderr, never raised."""
+    failure then is written to stderr where `say`, never raised."""
     try:
         shutil.rmtree(top)
         return
@@ -1195,5 +1243,6 @@ def _remove(top):
     try:
         shutil.rmtree(top)
     except OSError as e:
-        sys.stderr.write("apilane: the start's temporary folder %s was not removed: %s\n"
-                         % (top, e))
+        if say:
+            sys.stderr.write("apilane: the start's temporary folder %s was not removed: %s\n"
+                             % (top, e))

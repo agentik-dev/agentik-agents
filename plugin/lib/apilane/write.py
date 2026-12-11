@@ -826,13 +826,20 @@ def unions(tree, changed, base=None):
     as is one that is no regular file (n371). tw33 review 1 B3, tw38 (n337, n339): every other
     changed one, deleted or emptied among them, is refused where `check-attr`, reading the
     worktree's files and its index less the changed attributes files (n350), reads
-    `merge=union` on a changed path that `base` does not, so a macro from any source counts."""
-    bad, odd, under = [], [], []
+    `merge=union` on a changed path that `base` does not, so a macro from any source counts.
+    Where one is a FIFO, a socket or a device, `check-attr` would open it and stall: none is
+    read, and the settle's screen refuses it by its kind first (n383). Not screened, each a
+    stall to the timeout as at main: one that a configured filter or merge driver makes
+    `tracked_routes`' `check-attr` open first (`refused:gated`), one beside a tracked file the
+    listing's `git status` must hash or tracked itself (`refused:git`), and, under `split`, one
+    in a folder `git status` lists as ignored whole that holds a changed path."""
+    bad, odd, under, stall = [], [], [], False
     for rel in changed:
         parts = _parts(rel)
         if not parts or _key(parts[-1]) != ".gitattributes":
             continue
         lines = _attr_lines(os.path.join(tree, rel))
+        stall = stall or lines is None and _strange(os.path.join(tree, rel))
         if any(b"merge=union" in w for _p, w in lines or ()):
             bad.append(rel)
         elif lines is not None:
@@ -841,7 +848,7 @@ def unions(tree, changed, base=None):
                 rc, out, _e = git(tree, "ls-tree", "-r", "-z", "--name-only", base, "--",
                                   os.path.dirname(rel) or ".")
                 under += [os.fsdecode(p) for p in out.split(b"\0") if p] if rc == 0 else []
-    if bad or not odd:
+    if bad or not odd or stall:
         return bad
     seen = set(changed)
     asked = list(changed) + [p for p in under if p not in seen]
@@ -855,21 +862,36 @@ def unions(tree, changed, base=None):
 def _less_index(tree, changed, d):
     """n350: an index file in the folder `d` holding the worktree's index less each of `changed`
     that is an attributes file, so `check-attr` reads one deleted as gone and one a sparse
-    checkout leaves out as the base's; an empty one where git cannot make it (n339), and None,
-    the worktree's own, where none of `changed` is an attributes file."""
+    checkout leaves out as the base's; an empty one where git cannot make it, a failed
+    `rev-parse` among it (n384), and None, the worktree's own, where none of `changed` is an
+    attributes file. The limit: before git 2.43 `check-attr` reads no attributes file from the
+    index outside a cone-mode checkout's cone, sparse index or not, so a path there reads as the
+    empty index reads it (n339)."""
     rels = [r for r in changed if _parts(r) and _key(_parts(r)[-1]) == ".gitattributes"]
     if not rels:
         return None
     index, none = os.path.join(d, "index"), os.path.join(d, "none")
     rc, out, _e = git(tree, "rev-parse", "--git-path", "index")
+    if rc:
+        return none
     try:
         shutil.copyfile(os.path.join(tree, os.fsdecode(out.rstrip(b"\n"))), index)
     except OSError:
         return none
     gone = b"".join(b"0 " + b"0" * 40 + b"\t" + os.fsencode(r) + b"\0" for r in rels)
-    rc = rc or git(tree, "-c", "core.splitIndex=false", "update-index", "-z", "--index-info",
+    rc = git(tree, "-c", "core.splitIndex=false", "update-index", "-z", "--index-info",
                    inp=gone, index=index)[0]
     return none if rc else index
+
+
+def _strange(path):
+    """n383: True where `path` is no file, folder or link (a FIFO, a socket, a device), which
+    git would open as an attributes file and may stall on."""
+    try:
+        mode = os.lstat(path).st_mode
+    except OSError:
+        return False
+    return not (stat.S_ISREG(mode) or stat.S_ISDIR(mode) or stat.S_ISLNK(mode))
 
 
 def _attr_lines(path, big=None):
@@ -1244,7 +1266,12 @@ def _settle(w, *, state, label, run, key, home, commit_step, shard_type="impleme
             return rec
     else:           # review 2 note 1: a job with no check reads the list as the pin did
         mine = _gate_lines(os.path.join(tree, ".claude", "edit-gates"), follow=False)
+    bad = sorted(r for r in strange if _parts(r) and _key(_parts(r)[-1]) == ".gitattributes")
+    if bad:         # n383: a FIFO's `check-attr` would stall to the timeout
+        rec.update(commit="refused:kind", refused=bad)
+        return rec
     base = expect or w.get("from_sha")
+    # n382: `kinds` follows; a link or folder attributes file opens no `check-attr` (n371)
     bad = gated(tree, w["repo"], home, changed, mine=mine) or unions(tree, changed, base) \
         or _routing(tree, changed, base)
     if bad:

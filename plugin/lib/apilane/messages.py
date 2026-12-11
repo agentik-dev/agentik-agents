@@ -12,9 +12,10 @@ def money(v):
     """$25 for a whole number of dollars, else $0.41."""
     try:
         v = float(v)
-    except (TypeError, ValueError):
+        whole = v == int(v)
+    except (TypeError, ValueError, OverflowError):  # n376: too large for a float, inf or NaN
         return "$?"
-    return "$%d" % v if v == int(v) and v >= 1 else "$%.2f" % v
+    return "$%d" % v if whole and v >= 1 else "$%.2f" % v
 
 
 def cents(v):
@@ -351,7 +352,7 @@ def _texts(fields):
         ", under the %s the helpers to resume need" % ("$?" if odd else cents(need)))
     out["checks_left_text"] = "".join(   # review 1 F1: a group `resume.done` names, as notes do
         "; %s's check left process group %s%s" % (g.get("run"), g.get("pid"), LEFT.get(
-            g.get("state"), " with its start time changed: not signalled"))
+            g.get("state"), GONE))
         for g in (fields.get("checks_left") if isinstance(fields.get("checks_left"), list)
                   else []) if isinstance(g, dict))
     run, fid = fields.get("running"), fields.get("id")
@@ -374,6 +375,9 @@ def _texts(fields):
 LEFT = {"running": " running: a resume that is not a dry run ends it", "ended": ": ended",
         "leaderless": " running without its leader: not signalled",     # n363
         "unended": " running: not ended, the resume's end of it failed"}    # n367
+# n380: `gone` is a live leader with another start time, one that no longer leads its own group,
+# or a record whose `at` does not read; these words hold for each.
+GONE = " not signalled: its leader is not proved to be the check's process"
 
 # A field a sentence names only where a refusal gives it: missing, it reads as nothing (al20 R3).
 OPTIONAL = ("writers",)
