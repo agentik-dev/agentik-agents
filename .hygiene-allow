@@ -15,6 +15,11 @@ history/NICE-2026-11-01.md: sibling
 # This tool's ledger, and its edit-gates list, name the ledger tool that writes them.
 DECISIONS.md: sibling
 .claude/edit-gates: sibling
+# The ADRs under decisions/ (format 2), their log and archive, and the log's merge rule in
+# .gitattributes, name the same ledger tool (hq design/56 stage A's import).
+decisions/*: sibling
+decisions/archive/*: sibling
+.gitattributes: sibling
 # The Makefile's alias install lines: the eight tools keep their names until 2026-12-31;
 # its readme lines find the renderer plugin that renders the README (a-s8).
 Makefile: renamed,sibling
