@@ -280,7 +280,7 @@ class DoneTest(Base):
             return real(*a, **k)
         real = RES._runs.left_checks
         with mock.patch.object(RES._runs, "left_checks", fault):
-            rc, _lines, err = self.main(job.id)
+            rc, _lines, err = self.main(job.id, "--yes")    # tw55 n368: else it asks first
         self.assertEqual(rc, 0, err)
         self.assertNotIn("a resume that is not a dry run ends it", err)
         self.assertNotIn(": ended", err)

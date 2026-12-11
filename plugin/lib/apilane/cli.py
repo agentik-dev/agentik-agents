@@ -62,6 +62,12 @@ def error_obj(code, fields=None, text=None, fix=None):
             "fix": fix or FIXES.get(code, "agentik agents fanout --help")}
 
 
+def say_fix(err, code):
+    """n391: a refusal's last line in text mode, the `fix` its `--json` object carries."""
+    from apilane import messages
+    err(messages.say("fix.line", fix=error_obj(code)["fix"]))
+
+
 def fanout_error(stdout, code, fields=None, text=None, fix=None):
     """al24 R9: a fan-out verb's refusal under `--json`, one object on stdout."""
     try:
@@ -540,6 +546,19 @@ def fanout_resume(args, roots, lane, parts, stdin, stdout, err, child, dry, yes,
     except _resume.ResumeError as e:
         if e.code != "resume.done":
             raise
+        if not (dry or yes) and any(isinstance(g, dict) and g.get("state") == "running"
+                                    for g in e.fields.get("checks_left") or ()):
+            # n368: a group to signal is asked for first, as a run is (no terminal: refused)
+            if as_json:
+                return _yes_refusal(stdout, err, args, detach, e.fields["id"])
+            err(messages.say(e.code, **e.fields))
+            if not (hasattr(stdin, "isatty") and stdin.isatty()):
+                err(messages.say("yes.need"))
+                return 2
+            err(messages.say("ask.end").rstrip("\n"))
+            if stdin.readline().strip().lower() not in ("y", "yes"):
+                err(messages.say("no.end", id=e.fields["id"]))
+                return 1
         if e.fields.get("checks_left") and not dry:     # review 1 F1: no lane starts to end it
             from apilane import runs as _runs
             try:
@@ -602,25 +621,7 @@ def _run_job(job, roots, lane, parts, stdin, stdout, err, child, dry, yes, as_js
         rounds, sec = runs.check_bound(job, lane)
         ends = _ends(job, lane, plan, rounds, sec)
     if as_json and not (dry or yes):
-        # al26 R7 (n214): under --json the verb never asks; the refusal is its one object
-        # the caller's words where they join to at most 200 bytes, else JOB (a long prompt)
-        # review 1 note 7: `--detach` kept where the caller gave it; a job on stdin is JOB
-        # review 2 B2: a resume's line is the caller's own resume words, over 200 bytes its id
-        # and OPTIONS; note 7: only a job argument `-` alone is JOB, a prompt word `-` stays
-        words = list(words or ())
-        said = "JOB" if words == ["-"] and not resumed else " ".join(
-            shlex.quote(a) for a in words)
-        short = said and len(said.encode("utf-8")) <= 200
-        tail = " --detach --json" if detach else " --json"
-        seen = (("agentik agents fanout resume %s --dry-run" % (
-                    said if short else shlex.quote(resumed["from"]) + " OPTIONS"))
-                if resumed else "agentik agents fanout plan %s" % (
-                    said if short else "JOB")) + tail
-        text = messages.say("yes.need.json", plan=seen)
-        fanout_error(stdout, "yes.need", text=text,
-                     fix="add --yes to run the job; %s shows what it would run" % seen)
-        err(text)
-        return 2
+        return _yes_refusal(stdout, err, words, detach, resumed["from"] if resumed else None)
     if as_json:
         if dry or not yes:
             stdout.write(json.dumps({"schema": "agentik.fanout/1", "plan": plan}) + "\n")
@@ -670,6 +671,30 @@ def _run_job(job, roots, lane, parts, stdin, stdout, err, child, dry, yes, as_js
     finally:
         if made is not None:
             runs.drop(roots, job.id, made)
+
+
+def _yes_refusal(stdout, err, words, detach, resumed=None):
+    """al26 R7 (n214): under --json the verb never asks; the refusal is its one object. `resumed`
+    is the id of a resume's old job, else None."""
+    from apilane import messages
+    # the caller's words where they join to at most 200 bytes, else JOB (a long prompt)
+    # review 1 note 7: `--detach` kept where the caller gave it; a job on stdin is JOB
+    # review 2 B2: a resume's line is the caller's own resume words, over 200 bytes its id
+    # and OPTIONS; note 7: only a job argument `-` alone is JOB, a prompt word `-` stays
+    words = list(words or ())
+    said = "JOB" if words == ["-"] and resumed is None else " ".join(
+        shlex.quote(a) for a in words)
+    short = said and len(said.encode("utf-8")) <= 200
+    tail = " --detach --json" if detach else " --json"
+    seen = (("agentik agents fanout resume %s --dry-run" % (
+                said if short else shlex.quote(resumed) + " OPTIONS"))
+            if resumed is not None else "agentik agents fanout plan %s" % (
+                said if short else "JOB")) + tail
+    text = messages.say("yes.need.json", plan=seen)
+    fanout_error(stdout, "yes.need", text=text,
+                 fix="add --yes to run the job; %s shows what it would run" % seen)
+    err(text)
+    return 2
 
 
 def _prompt_file(path):
@@ -908,6 +933,8 @@ def detach_run(job, roots, stdout, err, as_json, child=None, started=None, notes
                     err(text)
                 if as_json:
                     fanout_error(stdout, "detach.lost", {"id": job.id, "budget_usd": budget})
+                else:
+                    say_fix(err, "detach.lost")
                 return 1
             if text:
                 err(text)
@@ -920,6 +947,8 @@ def detach_run(job, roots, stdout, err, as_json, child=None, started=None, notes
                 fanout_error(stdout, "detach.ended", {"id": job.id, "exit": rc}, text=(
                     "fan-out %s: its process ended (exit %s) before its start record; nothing is "
                     "reserved.%s" % (job.id, rc, " It said: " + said if said else "")))
+            else:
+                say_fix(err, "detach.ended")
             return 2 if rc == 0 else (rc if rc > 0 else 128 - rc)
         if time.monotonic() >= deadline:
             if as_json:     # n336: one error object, as an early end's
@@ -929,6 +958,7 @@ def detach_run(job, roots, stdout, err, as_json, child=None, started=None, notes
                 return 124
             stdout.write(job.id + "\n")
             stdout.flush()
+            say_fix(err, "run.starting")
             return 124
         time.sleep(0.05)
 
@@ -1126,6 +1156,8 @@ def run_verbs(picked, roots, parts, stdout, err):
             fanout_error(stdout, e.code, e.fields, text)
         if not (verb == "status" and as_json):
             err(text)
+        if verb == "stop" and not as_json:
+            say_fix(err, e.code)
         return 124 if e.code == "run.starting" else 2
     return show(verb, res, as_json, timeout, stdout, err, roots=roots)
 

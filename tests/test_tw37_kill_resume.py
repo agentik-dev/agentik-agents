@@ -252,7 +252,7 @@ class DoneTest(tw16.Base):
         self.assertIn("running: a resume that is not a dry run ends it.", got["text"])
         time.sleep(0.3)
         self.assertIsNone(kid.poll(), "a dry run signals nothing")
-        rc, lines, err = self.main(job.id)
+        rc, lines, err = self.main(job.id, "--yes")     # tw55 n368: else it asks first
         self.assertEqual(rc, 0, err)
         self.assertIn("; %s-trial's check left process group %d: ended." % (job.id, kid.pid), err)
         self.assertIsNotNone(kid.wait(5))
