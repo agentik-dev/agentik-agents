@@ -123,9 +123,11 @@ class NoFileTest(S.Screen):
     """A link, a folder or a FIFO in place of a changed attributes file opens no `check-attr`
     of its own: git never follows the worktree's link, and each is refused as `refused:kind`, so
     the screen never commits one and its text is never read from a tree. A FIFO among other
-    changed attributes files opens none either (n383, `test_tw45_write_attrs.py`), but a tracked
-    one, or an untracked one beside a tracked file the listing's `git status` must hash, stalls
-    that `git status` first: `refused:git` at the timeout."""
+    changed attributes files opens none either (n383, `test_tw45_write_attrs.py`), and an
+    untracked one in or above the folder of a tracked file is refused before the listing (n404,
+    `test_tw50_write_fifo.py`); a tracked one, where the listing's `git status` must hash a
+    tracked file in or below its folder, stalls that `git status` first: `refused:git` at the
+    timeout."""
     base_files = {"m.py": "x = 1\n", ".gitattributes": "[attr]u merge=union\n*.txt merge=union\n",
                   "sub/.gitattributes": "*.txt -merge\n", "sub/x.txt": "x\n"}
 

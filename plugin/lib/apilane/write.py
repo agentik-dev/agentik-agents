@@ -828,11 +828,13 @@ def unions(tree, changed, base=None):
     worktree's files and its index less the changed attributes files (n350), reads
     `merge=union` on a changed path that `base` does not, so a macro from any source counts.
     Where one is a FIFO, a socket or a device, `check-attr` would open it and stall: none is
-    read, and the settle's screen refuses it by its kind first (n383). Not screened, each a
-    stall to the timeout as at main: one that a configured filter or merge driver makes
-    `tracked_routes`' `check-attr` open first (`refused:gated`), one beside a tracked file the
-    listing's `git status` must hash or tracked itself (`refused:git`), and, under `split`, one
-    in a folder `git status` lists as ignored whole that holds a changed path."""
+    read, and the settle's screens refuse it by its kind first (n383), an untracked one in or
+    above the folder of a tracked path before `tracked_routes` and the listing (n402, n404), and
+    the one of each folder of a changed path before this read (n403). Not screened, a stall to
+    the timeout as at main: a tracked one, which a configured filter or merge driver makes
+    `tracked_routes`' `check-attr` open (`refused:gated`), or the listing's `git status` where
+    it must hash a tracked file in or below its folder (`refused:git`); one swapped in after
+    the screens is `_routing`'s limit (n405)."""
     bad, odd, under, stall = [], [], [], False
     for rel in changed:
         parts = _parts(rel)
@@ -1144,7 +1146,10 @@ def _routing(tree, changed, base, which=("filter", "merge"), less=True):
     the trial reads it, N4), where the attributes at `base` do not route them so; a git before
     2.40 (no `check-attr --source`) reads `base` from a temporary index (n272), and a route is
     new only where `base` cannot be read at all. `which`, the attributes read (`_now_was`);
-    `less`, read with the index `unions()` reads (n370), so a deleted attributes file is gone."""
+    `less`, read with the index `unions()` reads (n370), so a deleted attributes file is gone.
+    The limit (n405): a FIFO swapped in for an attributes file after the settle's screens
+    stalls this read and `_less_index`'s to the timeout; only a process outliving the helper's
+    turn could swap one, which is outside the lane's threat."""
     adds = sorted(r for r in changed if os.path.lexists(os.path.join(tree, r)))
     from apilane import trial as _trial
     keys = _trial._config_routes(tree) if adds else []

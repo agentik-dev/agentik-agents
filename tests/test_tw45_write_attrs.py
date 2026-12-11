@@ -2,9 +2,10 @@
 """Fill row tw45-write-attrs: the commit screen's attributes reads after tw41.
 
 n383, a changed attributes file that is a FIFO, a socket or a device is refused by its kind
-before `unions()` and `_routing` read, and `unions()` reads none; as at main, a tracked one, or
-an untracked one beside a tracked file the listing's `git status` must hash, still stalls that
-`git status` first, and with a configured filter or merge driver `tracked_routes` first.
+before `unions()` and `_routing` read, and `unions()` reads none; as at main, a tracked one
+still stalls the listing's `git status` first where it must hash a tracked file in or below its
+folder, and with a configured filter or merge driver `tracked_routes` first (an untracked one
+there is refused before both, n402 and n404, `test_tw50_write_fifo.py`).
 n382, the order: `unions()` and `_routing` come before `kinds`, so a link in place of an
 attributes file is read as gone there and refused by its kind after. n384, `_less_index` takes
 the empty index by a failed `rev-parse`'s own code, never by the copy's error. n385, a cone-mode
