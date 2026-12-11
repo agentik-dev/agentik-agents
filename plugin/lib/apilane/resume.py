@@ -167,9 +167,8 @@ def left(roots, fid, alive, notes, labels):
     (`labels` by run), else in the first note; none is signalled here."""
     for g in _runs.left_checks(roots, fid, alive, end=False):
         at = next((i for i, n in enumerate(notes) if n["label"] == labels.get(g["run"])), 0)
-        notes[at]["note"] += "; %s's check left process group %d%s" % (g["run"], g["pid"], {
-            "running": " running: the resumed lane ends it",
-            "leaderless": " running without its leader: not signalled"}.get(   # n363
+        notes[at]["note"] += "; %s's check left process group %d%s" % (g["run"], g["pid"], dict(
+            _messages.LEFT, running=" running: the resumed lane ends it").get(   # n363, n393
                 g["state"], _messages.GONE))    # n380: the coordinator's
 
 
