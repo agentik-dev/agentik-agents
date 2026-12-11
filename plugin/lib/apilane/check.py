@@ -754,7 +754,8 @@ def _same(path, data):
 def _unmark(path, data):
     """n365: remove the record at `path` only where it is still the one this check wrote. n379:
     it is taken to a private name by one rename and read again there, so a record another writer
-    renames in after the first read is never removed: one not this check's goes back."""
+    renames in after the first read is never removed: one not this check's goes back. n407: back
+    by a link, only where no record was written meanwhile; else it stays aside (n409 sweeps it)."""
     if not _same(path, data):
         return
     aside = "%s.unmark.%d.%d" % (path, os.getpid(), threading.get_ident())
@@ -763,10 +764,9 @@ def _unmark(path, data):
     except OSError:
         return
     try:
-        if _same(aside, data):
-            os.unlink(aside)
-        else:
-            os.rename(aside, path)
+        if not _same(aside, data):
+            os.link(aside, path, follow_symlinks=False)
+        os.unlink(aside)
     except OSError:
         pass
 
