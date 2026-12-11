@@ -147,6 +147,7 @@ TESTS_B := tests/test-plug.py tests/test-hygiene.py tests/test-descriptions.py t
   tests/test_tw38_attr_sources.py \
   tests/test_tw42_start_tests.py \
   tests/test_tw44_start_sweep.py \
+  tests/test_tw51_start_group.py \
   tests/test_tw36_test_rows.py \
   tests/test_tw37_kill_resume.py \
   tests/test_tw41_attr_routes.py \
@@ -187,6 +188,7 @@ FLOOR_TESTS := tests/test-route.py tests/test-plug.py tests/test_al1_run.py test
   tests/test_tw38_attr_sources.py \
   tests/test_tw42_start_tests.py \
   tests/test_tw44_start_sweep.py \
+  tests/test_tw51_start_group.py \
   tests/test_tw36_test_rows.py \
   tests/test_tw37_kill_resume.py \
   tests/test_tw41_attr_routes.py \
