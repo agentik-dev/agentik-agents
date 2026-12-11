@@ -179,6 +179,20 @@ class SparseIndexEntryTest(SparseIndexTest):
         want = [] if git_version() >= (2, 43) else [".gitattributes"]
         self.assertEqual(W.unions(self.tree, [".gitattributes"], self.base), want)
 
+    def test_a_changed_file_inside_the_sparse_entry(self):
+        """n406 (tw45 review 1, probe E): the helper writes `out/.gitattributes` into the
+        left-out folder and empties the top file, so `out/x.txt` newly reads `merge=union`."""
+        before = self.index_sum()
+        self.put("out/.gitattributes", "*.txt -diff\n")
+        self.put(".gitattributes", "")
+        both = [".gitattributes", "out/.gitattributes"]
+        self.assertEqual(sorted(W.listing(self.tree)[0]), both)
+        self.assertEqual(W.unions(self.tree, both, self.base), both)
+        rec = self.settle()
+        self.assertEqual((rec["commit"], rec["refused"]), ("refused:gated", both), rec)
+        self.assertEqual(self.index_sum(), before)
+        self.assertEqual(self.branch_head(), self.base)
+
 
 if __name__ == "__main__":
     unittest.main()
