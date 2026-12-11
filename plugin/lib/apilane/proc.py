@@ -6,8 +6,22 @@ the machine is in (packet al7, R6). The time is to the second.
 """
 import os
 import subprocess
+import time
 
 _PS = next((p for p in ("/bin/ps", "/usr/bin/ps") if os.access(p, os.X_OK)), "ps")
+
+
+def _ps(pid):
+    """(exit code, text) of `ps -o lstart= -p <pid>`, its text's spaces made single, or None where
+    `ps` did not run or timed out."""
+    try:
+        out = subprocess.run([_PS, "-o", "lstart=", "-p", str(pid)],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             env={"PATH": "/bin:/usr/bin", "LC_ALL": "C", "TZ": "UTC"},
+                             universal_newlines=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.returncode, " ".join(out.stdout.split())
 
 
 def started(pid):
@@ -18,17 +32,32 @@ def started(pid):
         return None
     if pid <= 0:
         return None
+    got = _ps(pid)
+    if got is None or got[0] != 0 or not got[1]:
+        return None
+    return got[1]
+
+
+def presence(pid):
+    """n418: "absent" where `ps` ran and named no process at `pid` (exit 1, nothing printed; or a
+    pid no process can have), "present" where it printed a start time that parses, else "failed"
+    (`ps` did not run, timed out, or answered in any other way)."""
     try:
-        out = subprocess.run([_PS, "-o", "lstart=", "-p", str(pid)],
-                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                             env={"PATH": "/bin:/usr/bin", "LC_ALL": "C", "TZ": "UTC"},
-                             universal_newlines=True, timeout=10)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    text = " ".join(out.stdout.split())
-    if out.returncode != 0 or not text:
-        return None
-    return text
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return "absent"
+    if pid <= 0:
+        return "absent"
+    got = _ps(pid)
+    if got == (1, ""):
+        return "absent"
+    try:
+        if got[0] == 0:
+            time.strptime(got[1], "%a %b %d %H:%M:%S %Y")
+            return "present"
+    except (TypeError, ValueError):
+        pass
+    return "failed"
 
 
 def alive(pid, started_at):

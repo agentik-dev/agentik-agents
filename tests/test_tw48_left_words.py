@@ -46,8 +46,9 @@ class NoteWordsTest(unittest.TestCase):
         self.assertEqual(note("running"), KEPT + " running: the resumed lane ends it")
         self.assertEqual(note("leaderless"), KEPT + " running without its leader: not "
                          "signalled")
-        self.assertEqual(note("gone"), KEPT + MSG.GONE)
-        self.assertEqual(note("other"), KEPT + MSG.GONE)
+        gone = KEPT + " not signalled: its leader is not proved to be the check's process"
+        self.assertEqual(note("gone"), gone)     # n413: the words, so a changed GONE is red
+        self.assertEqual(note("other"), gone)
 
 
 class DocstringTest(unittest.TestCase):
