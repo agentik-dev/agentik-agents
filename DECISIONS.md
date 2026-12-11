@@ -12,4 +12,6 @@ This file holds the decisions that bind agentik-agents and no other repo. A deci
 
 ## Proposed
 
+8. **The API lane's sign-off bar.** Sign off now (proposed 2026-12-10; OPEN-QUESTIONS.md)
+
 ## Superseded
