@@ -62,6 +62,12 @@ def error_obj(code, fields=None, text=None, fix=None):
             "fix": fix or FIXES.get(code, "agentik agents fanout --help")}
 
 
+def say_fix(err, code):
+    """n391: a refusal's last line in text mode, the `fix` its `--json` object carries."""
+    from apilane import messages
+    err(messages.say("fix.line", fix=error_obj(code)["fix"]))
+
+
 def fanout_error(stdout, code, fields=None, text=None, fix=None):
     """al24 R9: a fan-out verb's refusal under `--json`, one object on stdout."""
     try:
@@ -927,6 +933,8 @@ def detach_run(job, roots, stdout, err, as_json, child=None, started=None, notes
                     err(text)
                 if as_json:
                     fanout_error(stdout, "detach.lost", {"id": job.id, "budget_usd": budget})
+                else:
+                    say_fix(err, "detach.lost")
                 return 1
             if text:
                 err(text)
@@ -939,6 +947,8 @@ def detach_run(job, roots, stdout, err, as_json, child=None, started=None, notes
                 fanout_error(stdout, "detach.ended", {"id": job.id, "exit": rc}, text=(
                     "fan-out %s: its process ended (exit %s) before its start record; nothing is "
                     "reserved.%s" % (job.id, rc, " It said: " + said if said else "")))
+            else:
+                say_fix(err, "detach.ended")
             return 2 if rc == 0 else (rc if rc > 0 else 128 - rc)
         if time.monotonic() >= deadline:
             if as_json:     # n336: one error object, as an early end's
@@ -948,6 +958,7 @@ def detach_run(job, roots, stdout, err, as_json, child=None, started=None, notes
                 return 124
             stdout.write(job.id + "\n")
             stdout.flush()
+            say_fix(err, "run.starting")
             return 124
         time.sleep(0.05)
 
@@ -1145,6 +1156,8 @@ def run_verbs(picked, roots, parts, stdout, err):
             fanout_error(stdout, e.code, e.fields, text)
         if not (verb == "status" and as_json):
             err(text)
+        if verb == "stop" and not as_json:
+            say_fix(err, e.code)
         return 124 if e.code == "run.starting" else 2
     return show(verb, res, as_json, timeout, stdout, err, roots=roots)
 

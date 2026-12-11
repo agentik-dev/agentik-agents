@@ -190,6 +190,7 @@ TEXTS = {
     "yes.need.json": "%s fanout: under --json the verb never asks, so nothing ran and nothing was "
                      "spent; add --yes to run it, or read its plan first: {plan}." % DOOR,
     "no.answer": "%s fanout: not run; nothing was spent." % DOOR,
+    "fix.line": "fix: {fix}",     # n391: a refusal's `fix` in text mode
     # n368: a `resume.done` that would signal a check's group asks first
     "ask.end": "End each check group named running? [y/N] ",
     "no.end": "%s fanout resume: not ended; each check group of job {id} named running runs on."

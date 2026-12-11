@@ -16,12 +16,15 @@ import json
 import os
 import sys
 import time
+import types
 import unittest
 from unittest import mock
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
+import test_tw30_run_followups as tw30  # noqa: E402  (a plain job's detach)
+import test_tw35_fanout_cli as tw35  # noqa: E402  (the detach's timeout)
 import test_tw40_check_group as tw40  # noqa: E402  (a check group's record)
 from test_tw16_resume_next import RUNS  # noqa: E402
 from apilane import cli as CLI  # noqa: E402
@@ -105,6 +108,95 @@ class AskTest(tw40.Base):
         self.no_check()
         rc, _lines, err = self.main("c1", stdin=_Tty(""))
         self.assertEqual((rc, err.strip()), (0, MSG.say("resume.done", id="c1", kept="s1, s2")))
+
+
+class FixLineTest(unittest.TestCase):
+    """n391: the text mode's last line is the `--json` object's `fix`."""
+
+    def stop(self, as_json):
+        run = {"id": "p1", "end": None, "start": None}
+        out, err = io.StringIO(), []
+        parts = types.SimpleNamespace(alive=lambda pid, started: True)
+        with mock.patch.object(RUNS, "resolve", lambda *a: run), \
+                mock.patch.object(RUNS, "state", lambda *a, **k: "starting"):
+            rc = CLI.run_verbs(("stop", ["p1"], as_json), None, parts, out, err.append)
+        return rc, out.getvalue(), err
+
+    def test_n391_stop_says_the_fix_its_object_carries(self):
+        _rc, out, _err = self.stop(True)
+        fix = json.loads(out)["fix"]
+        rc, out, err = self.stop(False)
+        self.assertEqual((rc, out, err[-1]), (124, "", "fix: " + fix))
+        self.assertEqual(len(err), 2, err)
+
+    def test_n391_a_stop_with_no_run_says_its_fix_too(self):
+        out, err = io.StringIO(), []
+        parts = types.SimpleNamespace(alive=lambda pid, started: True)
+        rc = CLI.run_verbs(("stop", ["p9"], False), _roots(self), parts, out, err.append)
+        self.assertEqual(rc, 2)
+        self.assertEqual(err[-1], "fix: " + CLI.FIXES["run.unknown"], err)
+
+    def test_n391_wait_and_status_print_no_fix_line(self):
+        out, err = io.StringIO(), []
+        parts = types.SimpleNamespace(alive=lambda pid, started: True)
+        rc = CLI.run_verbs(("wait", ["p9"], False), _roots(self), parts, out, err.append)
+        self.assertEqual(rc, 2)
+        self.assertFalse(any(e.startswith("fix: ") for e in err), err)
+
+    def test_n391_the_detach_timeout_says_the_status_fix(self):
+        case = tw35.DetachTimeoutTest("test_plain_prints_the_id_as_before")
+        case.setUp()
+        try:
+            rc, out, err = case.slow()
+        finally:
+            case.doCleanups()
+        self.assertEqual((rc, out), (124, "p1\n"))
+        self.assertTrue(err.endswith("\nfix: agentik agents fanout status\n"), err)
+
+    def detach(self, child):
+        case = tw30.PlainDetachTest("test_without_json_a_child_that_ends_first_prints_nothing")
+        case.setUp()
+        try:
+            got = [case.main(*flags, child=child) for flags in ((), ("--json",))]
+        finally:
+            case.doCleanups()
+        return got
+
+    def test_n391_a_detach_ended_says_its_fix(self):
+        (rc, out, err), (_rc, jout, _e) = self.detach(
+            ["/bin/sh", "-c", "cat >/dev/null; echo the child said no; exit 3"])
+        self.assertEqual((rc, out), (3, ""))
+        self.assertTrue(err.endswith("the child said no\nfix: %s\n" % json.loads(jout)["fix"]),
+                        err)
+
+    def lost(self, *flags):
+        case = tw30.PlainDetachTest("test_without_json_a_child_that_ends_first_prints_nothing")
+        case.setUp()
+        try:
+            line = '{"fanout": "p1", "kind": "reserve", "pid": %s}'
+            child = ["/bin/sh", "-c", "cat >/dev/null; printf '%s\\n' \"$(printf '" + line
+                     + "' $$)\" >> \"$1\"; echo the child reserved", "child",
+                     os.path.join(case.roots.state, "usage.jsonl")]
+            return case.main(*flags, child=child)
+        finally:
+            case.doCleanups()
+
+    def test_n391_a_detach_lost_says_its_fix(self):
+        rc, out, err = self.lost()
+        jrc, jout, _e = self.lost("--json")
+        self.assertEqual((rc, out, jrc), (1, "", 1))
+        self.assertTrue(err.endswith("the child reserved\nfix: %s\n" % json.loads(jout)["fix"]),
+                        err)
+
+
+def _roots(test):
+    """A home of no runs, under a temporary folder the test removes."""
+    import shutil
+    import tempfile
+    from apilane import paths
+    tmp = tempfile.mkdtemp()
+    test.addCleanup(shutil.rmtree, tmp, True)
+    return paths.Roots(*(os.path.join(tmp, n) for n in paths.Roots._fields))
 
 
 if __name__ == "__main__":
