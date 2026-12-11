@@ -744,9 +744,12 @@ def _mark(path, data):
 
 
 def _same(path, data):
+    # n421: an empty `data` matches only an empty regular file, never an empty FIFO
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
+            if not data and not stat.S_ISREG(os.fstat(fd).st_mode):
+                return False
             return os.read(fd, len(data) + 1) == data
         finally:
             os.close(fd)
@@ -1166,20 +1169,25 @@ def _sweep_starts():
 def _group_runs(top):
     """N387: whether the command group a start recorded in `top` (`group_at`) still has a
     process, an orphan that may run in the folder; a record not read is no group. N397, n400,
-    n401: a group not known, another account's (EPERM), the empty file of a start killed before
-    its group's record (`_one`) or a record over `RECORD_MAX` bytes, runs while the record is younger
-    than `START_KEEP_SEC`; nothing is signalled."""
+    n401: a group not known, another account's (EPERM), or the empty file of a start killed before
+    its group's record (`_one`), runs while the record is younger than `START_KEEP_SEC`, aged from
+    the later of its mtime and ctime, a time past now not read (n420); a record over `RECORD_MAX`
+    bytes is a group that runs, with no bound (n420); nothing is signalled."""
     young = True
     try:
         fd = os.open(group_at(os.path.join(top, "run")),
                      os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
             st = os.fstat(fd)
-            young = time.time() - st.st_mtime < START_KEEP_SEC
+            now = time.time()       # n420: a future mtime, which `utime` sets, ages from ctime
+            born = max([t for t in (st.st_mtime, st.st_ctime) if t <= now] or [now])
+            young = now - born < START_KEEP_SEC
             data = os.read(fd, RECORD_MAX + 1)
         finally:
             os.close(fd)
-        if len(data) > RECORD_MAX or not data and stat.S_ISREG(st.st_mode):
+        if len(data) > RECORD_MAX:
+            return True
+        if not data and stat.S_ISREG(st.st_mode):
             return young
         pg = json.loads(data)["pid"]
         if type(pg) is not int or pg <= 1:
