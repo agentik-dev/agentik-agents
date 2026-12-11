@@ -540,6 +540,19 @@ def fanout_resume(args, roots, lane, parts, stdin, stdout, err, child, dry, yes,
     except _resume.ResumeError as e:
         if e.code != "resume.done":
             raise
+        if not (dry or yes) and any(isinstance(g, dict) and g.get("state") == "running"
+                                    for g in e.fields.get("checks_left") or ()):
+            # n368: a group to signal is asked for first, as a run is (no terminal: refused)
+            if as_json:
+                return _yes_refusal(stdout, err, args, detach, e.fields["id"])
+            err(messages.say(e.code, **e.fields))
+            if not (hasattr(stdin, "isatty") and stdin.isatty()):
+                err(messages.say("yes.need"))
+                return 2
+            err(messages.say("ask.end").rstrip("\n"))
+            if stdin.readline().strip().lower() not in ("y", "yes"):
+                err(messages.say("no.end", id=e.fields["id"]))
+                return 1
         if e.fields.get("checks_left") and not dry:     # review 1 F1: no lane starts to end it
             from apilane import runs as _runs
             try:
@@ -602,25 +615,7 @@ def _run_job(job, roots, lane, parts, stdin, stdout, err, child, dry, yes, as_js
         rounds, sec = runs.check_bound(job, lane)
         ends = _ends(job, lane, plan, rounds, sec)
     if as_json and not (dry or yes):
-        # al26 R7 (n214): under --json the verb never asks; the refusal is its one object
-        # the caller's words where they join to at most 200 bytes, else JOB (a long prompt)
-        # review 1 note 7: `--detach` kept where the caller gave it; a job on stdin is JOB
-        # review 2 B2: a resume's line is the caller's own resume words, over 200 bytes its id
-        # and OPTIONS; note 7: only a job argument `-` alone is JOB, a prompt word `-` stays
-        words = list(words or ())
-        said = "JOB" if words == ["-"] and not resumed else " ".join(
-            shlex.quote(a) for a in words)
-        short = said and len(said.encode("utf-8")) <= 200
-        tail = " --detach --json" if detach else " --json"
-        seen = (("agentik agents fanout resume %s --dry-run" % (
-                    said if short else shlex.quote(resumed["from"]) + " OPTIONS"))
-                if resumed else "agentik agents fanout plan %s" % (
-                    said if short else "JOB")) + tail
-        text = messages.say("yes.need.json", plan=seen)
-        fanout_error(stdout, "yes.need", text=text,
-                     fix="add --yes to run the job; %s shows what it would run" % seen)
-        err(text)
-        return 2
+        return _yes_refusal(stdout, err, words, detach, resumed["from"] if resumed else None)
     if as_json:
         if dry or not yes:
             stdout.write(json.dumps({"schema": "agentik.fanout/1", "plan": plan}) + "\n")
@@ -670,6 +665,30 @@ def _run_job(job, roots, lane, parts, stdin, stdout, err, child, dry, yes, as_js
     finally:
         if made is not None:
             runs.drop(roots, job.id, made)
+
+
+def _yes_refusal(stdout, err, words, detach, resumed=None):
+    """al26 R7 (n214): under --json the verb never asks; the refusal is its one object. `resumed`
+    is the id of a resume's old job, else None."""
+    from apilane import messages
+    # the caller's words where they join to at most 200 bytes, else JOB (a long prompt)
+    # review 1 note 7: `--detach` kept where the caller gave it; a job on stdin is JOB
+    # review 2 B2: a resume's line is the caller's own resume words, over 200 bytes its id
+    # and OPTIONS; note 7: only a job argument `-` alone is JOB, a prompt word `-` stays
+    words = list(words or ())
+    said = "JOB" if words == ["-"] and resumed is None else " ".join(
+        shlex.quote(a) for a in words)
+    short = said and len(said.encode("utf-8")) <= 200
+    tail = " --detach --json" if detach else " --json"
+    seen = (("agentik agents fanout resume %s --dry-run" % (
+                said if short else shlex.quote(resumed) + " OPTIONS"))
+            if resumed is not None else "agentik agents fanout plan %s" % (
+                said if short else "JOB")) + tail
+    text = messages.say("yes.need.json", plan=seen)
+    fanout_error(stdout, "yes.need", text=text,
+                 fix="add --yes to run the job; %s shows what it would run" % seen)
+    err(text)
+    return 2
 
 
 def _prompt_file(path):

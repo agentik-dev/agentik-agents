@@ -153,6 +153,7 @@ TESTS_B := tests/test-plug.py tests/test-hygiene.py tests/test-descriptions.py t
   tests/test_tw41_attr_routes.py \
   tests/test_tw40_check_group.py \
   tests/test_tw46_cli_texts.py \
+  tests/test_tw55_cli_prompts.py \
   tests/test_tw45_write_attrs.py \
   tests/test_tw43_check_records.py \
   tests/test_tw48_left_words.py \
@@ -194,6 +195,7 @@ FLOOR_TESTS := tests/test-route.py tests/test-plug.py tests/test_al1_run.py test
   tests/test_tw41_attr_routes.py \
   tests/test_tw40_check_group.py \
   tests/test_tw46_cli_texts.py \
+  tests/test_tw55_cli_prompts.py \
   tests/test_tw45_write_attrs.py \
   tests/test_tw43_check_records.py \
   tests/test_tw48_left_words.py \
