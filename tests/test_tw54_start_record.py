@@ -141,5 +141,43 @@ class FifoTagTest(unittest.TestCase):
         self.go("a" * 32)
 
 
+class AgeTest(unittest.TestCase):
+    """n420: what `_group_runs` reads of a planted record's age, the clock moved on by `later`."""
+
+    def setUp(self):
+        self.top = os.path.realpath(tempfile.mkdtemp(prefix="tw54-"))
+        self.addCleanup(shutil.rmtree, self.top, True)
+        os.mkdir(os.path.join(self.top, "run"))
+        self.path = C.group_at(os.path.join(self.top, "run"))
+
+    def plant(self, data, mtime=None):
+        with open(self.path, "wb") as f:
+            f.write(data)
+        if mtime is not None:
+            os.utime(self.path, (mtime, mtime))
+
+    def runs(self, later=0):
+        now = time.time() + later
+        with mock.patch.object(C.time, "time", lambda: now):
+            return C._group_runs(self.top)
+
+    def test_a_future_mtime_ages_from_its_ctime(self):
+        for data in (b"", C._record(4242, 60, time.time(), time.time())):
+            self.plant(data, time.time() + 10 * C.START_KEEP_SEC)
+            with mock.patch.object(C.os, "killpg", side_effect=PermissionError):
+                self.assertTrue(self.runs())
+                self.assertFalse(self.runs(C.START_KEEP_SEC + 60), data)
+
+    def test_a_past_mtime_ages_from_its_later_ctime(self):
+        self.plant(b"", time.time() - 10 * C.START_KEEP_SEC)
+        self.assertTrue(self.runs())
+        self.assertFalse(self.runs(C.START_KEEP_SEC + 60))
+
+    def test_a_record_over_the_cap_runs_with_no_bound(self):
+        self.plant(b" " * (C.RECORD_MAX + 1))
+        self.assertTrue(self.runs())
+        self.assertTrue(self.runs(10 * C.START_KEEP_SEC))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
