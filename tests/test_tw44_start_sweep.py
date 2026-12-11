@@ -29,7 +29,7 @@ sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 import test_tw42_start_tests as tw42  # noqa: E402  (its child that starts, or is killed in one)
-from apilane import check as C  # noqa: E402
+from apilane import check as C, proc  # noqa: E402
 
 PROBE = os.path.join(tw42.LIB, "apilane", "probe.py")
 
@@ -50,10 +50,13 @@ def recorded_group(tmp, name):
         return json.loads(f.read())["pid"]
 
 
-def end_group(pg, within=10.0):
+def end_group(pg, born, within=10.0):
     """The group `pg` killed, then waited for until no process of it is left; n399: killed once,
-    then waited for by signal 0, so a pgid taken again while it waits is not killed."""
-    deadline, sig = time.monotonic() + within, signal.SIGKILL
+    then waited for by signal 0, so a pgid taken again while it waits is not killed. n419: the
+    one SIGKILL only where `ps` still reads `born` for the leader, the start time the test read
+    when it learnt `pg`; else none, and the group is waited for."""
+    same = born is not None and proc.started(pg) == born
+    deadline, sig = time.monotonic() + within, signal.SIGKILL if same else 0
     while time.monotonic() < deadline:
         try:
             os.killpg(pg, sig)
@@ -116,12 +119,13 @@ class OrphanTest(unittest.TestCase):
         self.assertEqual(p.returncode, -signal.SIGKILL, p.stderr)
         (name,) = left(tmp)
         pg = recorded_group(tmp, name)
-        self.addCleanup(end_group, pg)
+        born = proc.started(pg)
+        self.addCleanup(end_group, pg, born)
         os.killpg(pg, 0)        # its `sleep 5` still runs in the folder
         p = child(tmp)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(left(tmp), [name], "the folder of a running group was removed")
-        self.assertTrue(end_group(pg))
+        self.assertTrue(end_group(pg, born))
         p = child(tmp)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(left(tmp), [])

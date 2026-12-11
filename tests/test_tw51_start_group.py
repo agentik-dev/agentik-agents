@@ -132,7 +132,7 @@ class KilledBeforeRecordTest(unittest.TestCase):
         p = run_child(KILLED, tmp, pidf)
         self.assertEqual(p.returncode, -signal.SIGKILL, p.stderr)
         pg = read_pid(pidf)
-        self.addCleanup(tw44.end_group, pg)
+        self.addCleanup(tw44.end_group, pg, tw44.proc.started(pg))
         os.killpg(pg, 0)        # its `sleep 5` still runs in the folder
         (name,) = tw44.left(tmp)
         p = run_child(PLAIN, tmp)
@@ -154,18 +154,23 @@ class EndGroupTest(unittest.TestCase):
 
     def test_tw44_end_group_kills_once(self):
         sent, killpg = self.fake()
-        with mock.patch.object(tw44.os, "killpg", killpg):
-            self.assertTrue(tw44.end_group(4242))
+        born = "Thu Dec 10 10:00:00 2026"     # n419: the leader `ps` reads is the one learnt
+        with mock.patch.object(tw44.os, "killpg", killpg), \
+                mock.patch.object(tw44.proc, "started", lambda pid: born):
+            self.assertTrue(tw44.end_group(4242, born))
         self.assertEqual(sent.count(signal.SIGKILL), 1, sent)
 
     def test_tw42_end_group_kills_once(self):
         tmp = os.path.realpath(tempfile.mkdtemp(prefix="tw51-"))
         self.addCleanup(shutil.rmtree, tmp, True)
         os.makedirs(os.path.join(tmp, "apilane-start-1-x", "run"))
+        t = time.time()
         with open(C.group_at(os.path.join(tmp, "apilane-start-1-x", "run")), "wb") as f:
-            f.write(C._record(4242, 60, time.time(), time.time()))
+            f.write(C._record(4242, 60, t, t))
         sent, killpg = self.fake()
-        with mock.patch.object(tw42.os, "killpg", killpg):
+        born = time.strftime("%a %b %d %H:%M:%S %Y", time.gmtime(t))   # n419: within the record
+        with mock.patch.object(tw42.os, "killpg", killpg), \
+                mock.patch.object(tw42.proc, "started", lambda pid: born):
             tw42.KilledStartTest("test_a_live_owners_folder_and_another_name_stay").end_group(
                 tmp, "apilane-start-1-x")
         self.assertEqual(sent.count(signal.SIGKILL), 1, sent)
