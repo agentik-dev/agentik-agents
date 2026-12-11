@@ -958,7 +958,8 @@ def _sweep(roots, alive, now):
             # the record is a week old; a live run writes and removes it while its check runs.
             # n409: its temporary names (`_write_log`'s, `_unmark`'s), regular files only, go once
             # `ps` names no process at their writer's pid, whatever their age; a read that fails
-            # is never "dead": `ps` must then name this process (review 1 F1); nothing is signalled
+            # is never "dead" (review 1 F1): `ps` must run and name no process (n418); nothing is
+            # signalled
             m = re.match(r"\.(.+)\.%s(?:\.(?:tmp|unmark)\.([0-9]+)\.[0-9]+)?\Z"
                          % re.escape(_check.GROUP), n)
             path = os.path.join(base, n)
@@ -967,8 +968,7 @@ def _sweep(roots, alive, now):
                     reg = stat.S_ISREG(os.lstat(path).st_mode)
                 except OSError:
                     reg = False
-                if (reg and int(m.group(2)) != os.getpid() and proc.started(m.group(2)) is None
-                        and proc.started(os.getpid()) is not None):
+                if reg and int(m.group(2)) != os.getpid() and proc.presence(m.group(2)) == "absent":
                     _unlink(path)
                 continue
             try:
