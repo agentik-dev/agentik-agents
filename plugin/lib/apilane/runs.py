@@ -940,7 +940,7 @@ def _swept(path, name, alive, now):
 
 
 def _sweep(roots, alive, now):
-    from apilane import check as _check, report
+    from apilane import check as _check, proc, report
     for kind, name in ((FOLDER, "start.json"), ("runs", "run.json")):
         base = os.path.join(roots.state, kind)
         try:
@@ -953,9 +953,16 @@ def _sweep(roots, alive, now):
                 shutil.rmtree(path, True)
         for n in names if kind == "runs" else ():
             # n377: a check's group record beside a run folder goes once that folder is gone and
-            # the record is a week old; a live run writes and removes it while its check runs
-            m = re.match(r"\.(.+)\.%s\Z" % re.escape(_check.GROUP), n)
+            # the record is a week old; a live run writes and removes it while its check runs.
+            # n409: its temporary names (`_write_log`'s, `_unmark`'s) go once `ps` names no
+            # process at their writer's pid, whatever their age; nothing is signalled
+            m = re.match(r"\.(.+)\.%s(?:\.(?:tmp|unmark)\.(\d+)\.\d+)?\Z" % re.escape(_check.GROUP),
+                         n)
             path = os.path.join(base, n)
+            if m and m.group(2):
+                if proc.started(m.group(2)) is None:
+                    _unlink(path)
+                continue
             try:
                 old = m and now - os.lstat(path).st_mtime > WEEK
             except OSError:
