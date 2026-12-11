@@ -915,6 +915,7 @@ def detach_run(job, roots, stdout, err, as_json, child=None, started=None, notes
             rc = kid.returncode
             if as_json:     # n213: the child's last line is what it said; n375: `exit` is the
                 # child's return code here, not the verb's, which is 2 for 0, else 128 - rc below 0
+                # (n392: above 0 the verb returns rc itself, so the two agree)
                 said = ([l for l in text.split("\n") if l.strip()] or [""])[-1]
                 fanout_error(stdout, "detach.ended", {"id": job.id, "exit": rc}, text=(
                     "fan-out %s: its process ended (exit %s) before its start record; nothing is "
