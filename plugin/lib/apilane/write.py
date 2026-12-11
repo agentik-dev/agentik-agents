@@ -1206,18 +1206,17 @@ def _tracked(tree):
 def _attr_strange(tree, paths):
     """n402, n403, n404: the attributes files git reads for `paths`, the `.gitattributes` of
     the top and of each folder on the way to one, that are a FIFO, a socket or a device by
-    `lstat` (`_strange`). n414: a folder on the way that is a link is skipped, since a file
-    under it is not the tree's. n415: on a folding volume each is named once, as its folder
-    lists it, so the name is the one `odd` and `ls-files` give."""
+    `lstat` (`_strange`). n414: one reached through a folder link is named by its path in the
+    tree, since git's `check-attr` reads it through the link too. n415: on a folding volume
+    each is named once, as its folder lists it, so the name is the one `odd` and `ls-files`
+    give."""
     dirs = {""}
     for rel in paths:
         parts = _parts(rel)
         dirs.update("/".join(parts[:i]) + "/" for i in range(1, len(parts)))
     fold, found = _folds(tree), {}
     for d in sorted(dirs):
-        parts = _parts(d)
-        if not _strange(os.path.join(tree, d, ".gitattributes")) or any(
-                os.path.islink(os.path.join(tree, *parts[:i])) for i in range(1, len(parts) + 1)):
+        if not _strange(os.path.join(tree, d, ".gitattributes")):
             continue
         name = ".gitattributes"
         if fold:

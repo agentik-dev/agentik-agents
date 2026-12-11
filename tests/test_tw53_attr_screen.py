@@ -1,8 +1,8 @@
 #!/usr/bin/python3
 """Fill row tw53-attr-screen: the write screen's attributes file cases after tw50.
 
-n414, `_attr_strange` skips a folder on the way that is a link, so `refused` never names a file
-outside the tree. n415, on a case-folding volume a FIFO attributes file is named once, as its
+n414, a FIFO attributes file reached through a folder link is refused by its kind before any
+`check-attr`, as at main, and `refused` names it by its path in the tree (review 1 F1). n415, on a case-folding volume a FIFO attributes file is named once, as its
 folder lists it, and the early screen's `known` filter compares case-folded, so a tracked
 `doc/.GitAttributes` turned FIFO stalls the listing as a tracked `.gitattributes` does. n416,
 under `split` the early screen leaves a path named in `skip`, as main's `ok`. n417, n406's test
@@ -37,27 +37,60 @@ class Timed(S.Screen):
         return rec, time.monotonic() - t
 
 
-# -- n414: a folder on the way that is a link ----------------------------------------------------
+# -- n414: a folder on the way that is a link ---------------------------------------------------
 
 class LinkedFolderTest(Timed):
+    """Review 1 F1: git's `check-attr` reads an attributes file through a folder link, so a FIFO
+    reached so is refused by its kind before `tracked_routes`, as at main, and named by its path
+    in the tree (the link's own path and the file's name), never by one outside it."""
+    base_files = {"m.py": "x = 1\n", "doc/t.md": "t\n", "a/b/c.txt": "c\n"}
+
     def setUp(self):
         super().setUp()
-        out = os.path.join(self.d, "out")
-        S.put(os.path.join(out, "t.md"), "t\n")
-        os.mkfifo(os.path.join(out, ".gitattributes"))
-        S.shutil.rmtree(os.path.join(self.tree, "doc"))
-        os.symlink(out, os.path.join(self.tree, "doc"))
+        self.git("config", "filter.mine.clean", "cat")
+        self.git("config", "merge.mine.driver", "true")
 
-    def test_attr_strange_reads_nothing_through_the_link(self):
-        self.assertEqual(W._attr_strange(self.tree, ["doc/t.md", "doc/sub/u.md"]), [])
+    def link(self, rel, out, fifo):
+        """`rel` in the tree made a link to `out`, which holds `rel`'s tracked files."""
+        for f in self.base_files:
+            if f.startswith(rel + "/"):
+                S.put(os.path.join(out, f[len(rel) + 1:]), "t\n")
+        if fifo:
+            os.mkfifo(os.path.join(out, fifo, ".gitattributes"))
+        S.shutil.rmtree(os.path.join(self.tree, rel))
+        os.symlink(os.path.relpath(out, self.tree) if out.startswith(self.tree) else out,
+                   os.path.join(self.tree, rel))
 
-    def test_the_link_is_refused_by_its_kind_as_at_main(self):
-        for split, want in ((True, ["doc", "doc/t.md"]), (False, ["doc"])):
+    def assert_kind(self, want):
+        self.assertEqual(W._attr_strange(self.tree, W._tracked(self.tree)), want)
+        for split in (True, False):
             with self.subTest(split=split):
                 rec, took = self.timed_settle(split)
                 self.assertEqual((rec["commit"], rec["refused"]), ("refused:kind", want), rec)
-                self.assertLess(took, 3)
+                self.assertLess(took, 2)
         self.assertEqual(self.branch_head(), self.base)
+
+    def test_a_fifo_outside_the_tree(self):
+        self.link("doc", os.path.join(self.d, "out"), ".")
+        self.assert_kind(["doc/.gitattributes"])
+
+    def test_a_fifo_in_the_tree(self):
+        self.link("doc", os.path.join(self.tree, "out"), ".")
+        self.assert_kind(["doc/.gitattributes"])
+
+    def test_a_fifo_deeper_under_the_link(self):
+        self.link("a", os.path.join(self.d, "out"), "b")
+        self.assert_kind(["a/b/.gitattributes"])
+
+    def test_no_fifo_behind_the_link_is_as_at_main(self):
+        self.git("config", "--unset", "filter.mine.clean")
+        self.git("config", "--unset", "merge.mine.driver")
+        self.link("doc", os.path.join(self.d, "out"), None)
+        self.assertEqual(W._attr_strange(self.tree, ["doc/t.md"]), [])
+        for split, want in ((True, ["doc", "doc/t.md"]), (False, ["doc"])):
+            with self.subTest(split=split):
+                rec, _took = self.timed_settle(split)
+                self.assertEqual((rec["commit"], rec["refused"]), ("refused:kind", want), rec)
 
 
 # -- n415: a case-folding volume ---------------------------------------------------------------
