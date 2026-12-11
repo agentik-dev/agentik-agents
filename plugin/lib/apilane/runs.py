@@ -794,8 +794,9 @@ def left_checks(roots, fid, alive, *, end=True, started=None, killpg=os.killpg,
     `check._one` keeps beside a helper's folder while the command runs (n361: never one in the
     folder, which the helper writes): [{run, pid, state}], `state` `ended` (alive with its start
     time and a group of its own: SIGTERM, then SIGKILL after `KILL_SEC`), `running` (the same
-    where `end` is False), `gone` (n394: alive with another start time, a leader out of its own
-    group, `getpgid` raising, or an `at` that does not read: named, never signalled) or
+    where `end` is False), `gone` (n394, n412: alive with another start time, a leader out of its
+    own group, `getpgid` raising, an `at` or `by` that does not read, the start-time read raising
+    OSError or a `ps` start text that does not parse: named, never signalled) or
     `leaderless` (n363: its leader exited, its members run: named, never signalled); a group
     with nothing left is not named. With `end` each record but a group's still running is
     removed (n362). [] while the job's lane lives."""
