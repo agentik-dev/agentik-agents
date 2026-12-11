@@ -744,9 +744,12 @@ def _mark(path, data):
 
 
 def _same(path, data):
+    # n421: an empty `data` matches only an empty regular file, never an empty FIFO
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
+            if not data and not stat.S_ISREG(os.fstat(fd).st_mode):
+                return False
             return os.read(fd, len(data) + 1) == data
         finally:
             os.close(fd)

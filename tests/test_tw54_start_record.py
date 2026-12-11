@@ -179,5 +179,33 @@ class AgeTest(unittest.TestCase):
         self.assertTrue(self.runs(10 * C.START_KEEP_SEC))
 
 
+class SameTest(unittest.TestCase):
+    """n421: `_same(path, b"")` matches only an empty regular file; `_unmark` keeps a FIFO."""
+
+    def setUp(self):
+        self.dir = os.path.realpath(tempfile.mkdtemp(prefix="tw54-"))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.path = os.path.join(self.dir, "group.json")
+
+    def test_an_empty_regular_file_matches_and_is_removed(self):
+        open(self.path, "wb").close()
+        self.assertTrue(C._same(self.path, b""))
+        C._unmark(self.path, b"")
+        self.assertFalse(os.path.lexists(self.path))
+
+    def test_an_empty_fifo_does_not_match_and_stays(self):
+        os.mkfifo(self.path, 0o600)
+        self.assertFalse(C._same(self.path, b""))
+        C._unmark(self.path, b"")
+        self.assertTrue(os.path.lexists(self.path), "the planted FIFO was removed")
+
+    def test_a_record_still_matches(self):
+        rec = C._record(4242, 60, time.time(), time.time())
+        with open(self.path, "wb") as f:
+            f.write(rec)
+        self.assertTrue(C._same(self.path, rec))
+        self.assertFalse(C._same(self.path, b""))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
