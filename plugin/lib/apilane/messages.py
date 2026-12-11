@@ -190,6 +190,11 @@ TEXTS = {
     "yes.need.json": "%s fanout: under --json the verb never asks, so nothing ran and nothing was "
                      "spent; add --yes to run it, or read its plan first: {plan}." % DOOR,
     "no.answer": "%s fanout: not run; nothing was spent." % DOOR,
+    "fix.line": "fix: {fix}",     # n391: a refusal's `fix` in text mode
+    # n368: a `resume.done` that would signal a check's group asks first
+    "ask.end": "End each check group named running? [y/N] ",
+    "no.end": "%s fanout resume: not ended; each check group of job {id} named running runs on."
+              % DOOR,
     "key.differ": "%s api key set: the two entries differ; nothing was written." % DOOR,
     "key.empty": "%s api key set: the entry is empty; nothing was written." % DOOR,
     "key.set": "%s api key set: the key is stored at {store}." % DOOR,
@@ -375,8 +380,10 @@ def _texts(fields):
 LEFT = {"running": " running: a resume that is not a dry run ends it", "ended": ": ended",
         "leaderless": " running without its leader: not signalled",     # n363
         "unended": " running: not ended, the resume's end of it failed"}    # n367
-# n380: `gone` is a live leader with another start time, one that no longer leads its own group,
-# or a record whose `at` does not read; these words hold for each.
+# n380, n412: `gone` is a live leader with another start time, one that no longer leads its own
+# group or whose `getpgid` raises, or a record whose `at` or `by` does not read, whose start
+# time's read raises or whose start text does not parse (no start time at all reads `leaderless`);
+# these words hold for each.
 GONE = " not signalled: its leader is not proved to be the check's process"
 
 # A field a sentence names only where a refusal gives it: missing, it reads as nothing (al20 R3).

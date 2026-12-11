@@ -27,7 +27,7 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 import test_al26_harness_surface as al26  # noqa: E402  (its `stray_lines`)
 import test_tw31_checktool_calls as tw31  # noqa: E402  (its server's world)
-from apilane import check as C, fanout as F  # noqa: E402
+from apilane import check as C, fanout as F, proc, runs as RUNS  # noqa: E402
 
 LIB = os.path.dirname(os.path.dirname(os.path.realpath(F.__file__)))
 
@@ -63,10 +63,13 @@ class KilledStartTest(unittest.TestCase):
 
     def end_group(self, tmp, name):
         """n387: the group the killed start recorded ended, and waited for until it is gone;
-        n399: killed once, then waited for by signal 0, so a pgid taken again is not killed."""
+        n399: killed once, then waited for by signal 0, so a pgid taken again is not killed;
+        n419: the one SIGKILL only where `ps` dates the leader within the record's `at` to `by`."""
         with open(C.group_at(os.path.join(tmp, name, "run")), "rb") as f:
-            pg = json.loads(f.read())["pid"]
-        deadline, sig = time.monotonic() + 10, signal.SIGKILL
+            rec = json.loads(f.read())
+        pg = rec["pid"]
+        same = RUNS._began(proc.started, pg, rec["at"], rec.get("by")) is True
+        deadline, sig = time.monotonic() + 10, signal.SIGKILL if same else 0
         while time.monotonic() < deadline:
             try:
                 os.killpg(pg, sig)

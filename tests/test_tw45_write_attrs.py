@@ -182,7 +182,10 @@ class SparseIndexEntryTest(SparseIndexTest):
 
     def test_a_changed_file_inside_the_sparse_entry(self):
         """n406 (tw45 review 1, probe E): the helper writes `out/.gitattributes` into the
-        left-out folder and empties the top file, so `out/x.txt` newly reads `merge=union`."""
+        left-out folder and empties the top file, so `out/x.txt` newly reads `merge=union`.
+        n417: run on git 2.43 and later, as its sibling reads that version; no older git ran it."""
+        if git_version() < (2, 43):
+            self.skipTest("git before 2.43 reads no sparse directory entry's attributes")
         before = self.index_sum()
         self.put("out/.gitattributes", "*.txt -diff\n")
         self.put(".gitattributes", "")

@@ -1206,13 +1206,27 @@ def _tracked(tree):
 def _attr_strange(tree, paths):
     """n402, n403, n404: the attributes files git reads for `paths`, the `.gitattributes` of
     the top and of each folder on the way to one, that are a FIFO, a socket or a device by
-    `lstat` (`_strange`)."""
+    `lstat` (`_strange`). n414: one reached through a folder link is named by its path in the
+    tree, since git's `check-attr` reads it through the link too. n415: on a folding volume
+    each is named once, as its folder lists it, so the name is the one `odd` and `ls-files`
+    give."""
     dirs = {""}
     for rel in paths:
         parts = _parts(rel)
         dirs.update("/".join(parts[:i]) + "/" for i in range(1, len(parts)))
-    return sorted(r for r in (d + ".gitattributes" for d in dirs)
-                  if _strange(os.path.join(tree, r)))
+    fold, found = _folds(tree), {}
+    for d in sorted(dirs):
+        if not _strange(os.path.join(tree, d, ".gitattributes")):
+            continue
+        name = ".gitattributes"
+        if fold:
+            try:
+                name = next((n for n in os.listdir(os.path.join(tree, d))
+                             if _key(n) == name), name)
+            except OSError:
+                pass
+        found.setdefault(_key(d) if fold else d, d + name)
+    return sorted(found.values())
 
 
 def tracked_routes(tree, base, tracked=None):
@@ -1255,8 +1269,9 @@ def _settle(w, *, state, label, run, key, home, commit_step, shard_type="impleme
     if state in ("wall", "leak"):
         return rec
     tracked = _tracked(tree)
-    known = set(tracked)
-    bad = [r for r in _attr_strange(tree, tracked) if r not in known]
+    name = _key if _folds(tree) else str        # n415: compared case-folded there
+    known = {name(r) for r in tracked + list((skip or ()) if split else ())}  # n416: main's `ok`
+    bad = [r for r in _attr_strange(tree, tracked) if name(r) not in known]
     if bad:         # n402, n404: `tracked_routes` and the listing would open it and stall
         rec.update(commit="refused:kind", refused=bad)
         return rec

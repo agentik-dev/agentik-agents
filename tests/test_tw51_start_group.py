@@ -7,8 +7,8 @@ is younger than `check.START_KEEP_SEC`; an older one is removed, and nothing is 
 start killed between its command's start and its record leaves the empty file `_one` makes
 first, so the next start's sweep keeps the folder while that group runs, within the same bound;
 an empty FIFO is still no group. n401: a record is read up to `check.RECORD_MAX` bytes; a longer
-one is a group that runs, within the bound. n398: no line of `test_tw42_start_tests.py`'s module
-docstring is over 100 characters. n399: both test helpers' `end_group` send SIGKILL once and then
+one is a group that runs, with no bound since tw54's n420, which ages a record by its ctime too.
+n398: no line of `test_tw42_start_tests.py`'s module docstring is over 100 characters. n399: both test helpers' `end_group` send SIGKILL once and then
 wait, so a pgid taken again while they wait is never killed.
 
 Run as `python3 tests/test_tw51_start_group.py [Class]`. No test starts the real claude: the
@@ -83,43 +83,49 @@ class RecordTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.top, True)
         os.mkdir(os.path.join(self.top, "run"))
         self.path = C.group_at(os.path.join(self.top, "run"))
+        self.later = 0
 
     def plant(self, data, age=0):
+        """n420 (tw54): a record is aged by its ctime too, which `utime` cannot set back, so `age`
+        is how far the clock `runs` reads has moved on since the record was written."""
         with open(self.path, "wb") as f:
             f.write(data)
-        if age:
-            t = time.time() - age
-            os.utime(self.path, (t, t))
+        self.later = age
+
+    def runs(self):
+        now = time.time() + self.later
+        with mock.patch.object(C.time, "time", lambda: now):
+            return C._group_runs(self.top)
 
     def test_another_accounts_group_is_kept_only_within_the_bound(self):
         self.plant(C._record(4242, 60, time.time(), time.time()))
         with mock.patch.object(C.os, "killpg", side_effect=PermissionError) as kp:
-            self.assertTrue(C._group_runs(self.top))
+            self.assertTrue(self.runs())
             self.plant(C._record(4242, 60, time.time(), time.time()), C.START_KEEP_SEC + 60)
-            self.assertFalse(C._group_runs(self.top))
+            self.assertFalse(self.runs())
         self.assertEqual({c.args[1] for c in kp.call_args_list}, {0}, "a signal was sent")
 
     def test_a_record_over_4096_bytes_of_a_live_group_is_read(self):
         rec = json.loads(C._record(os.getpgrp(), 60, time.time(), time.time()))
         rec["pad"] = "x" * 10000
         self.plant(json.dumps(rec).encode())
-        self.assertTrue(C._group_runs(self.top))
+        self.assertTrue(self.runs())
 
-    def test_a_record_over_the_cap_is_a_group_that_runs_within_the_bound(self):
+    def test_a_record_over_the_cap_is_a_group_that_runs_with_no_bound(self):
         self.plant(b" " * (C.RECORD_MAX + 1))
-        self.assertTrue(C._group_runs(self.top))
+        self.assertTrue(self.runs())
         self.plant(b" " * (C.RECORD_MAX + 1), C.START_KEEP_SEC + 60)
-        self.assertFalse(C._group_runs(self.top))
+        self.assertTrue(self.runs())    # n420 (tw54): as tw51's brief said, kept
 
     def test_an_empty_record_is_kept_within_the_bound_and_no_record_is_removed(self):
         self.plant(b"")
-        self.assertTrue(C._group_runs(self.top))
+        self.assertTrue(self.runs())
         self.plant(b"", C.START_KEEP_SEC + 60)
-        self.assertFalse(C._group_runs(self.top))
+        self.assertFalse(self.runs())
         os.unlink(self.path)
-        self.assertFalse(C._group_runs(self.top))
+        self.assertFalse(self.runs())
         os.mkfifo(self.path)
-        self.assertFalse(C._group_runs(self.top))
+        self.assertFalse(self.runs())
 
 
 class KilledBeforeRecordTest(unittest.TestCase):
@@ -132,7 +138,7 @@ class KilledBeforeRecordTest(unittest.TestCase):
         p = run_child(KILLED, tmp, pidf)
         self.assertEqual(p.returncode, -signal.SIGKILL, p.stderr)
         pg = read_pid(pidf)
-        self.addCleanup(tw44.end_group, pg)
+        self.addCleanup(tw44.end_group, pg, tw44.proc.started(pg))
         os.killpg(pg, 0)        # its `sleep 5` still runs in the folder
         (name,) = tw44.left(tmp)
         p = run_child(PLAIN, tmp)
@@ -154,18 +160,23 @@ class EndGroupTest(unittest.TestCase):
 
     def test_tw44_end_group_kills_once(self):
         sent, killpg = self.fake()
-        with mock.patch.object(tw44.os, "killpg", killpg):
-            self.assertTrue(tw44.end_group(4242))
+        born = "Thu Dec 10 10:00:00 2026"     # n419: the leader `ps` reads is the one learnt
+        with mock.patch.object(tw44.os, "killpg", killpg), \
+                mock.patch.object(tw44.proc, "started", lambda pid: born):
+            self.assertTrue(tw44.end_group(4242, born))
         self.assertEqual(sent.count(signal.SIGKILL), 1, sent)
 
     def test_tw42_end_group_kills_once(self):
         tmp = os.path.realpath(tempfile.mkdtemp(prefix="tw51-"))
         self.addCleanup(shutil.rmtree, tmp, True)
         os.makedirs(os.path.join(tmp, "apilane-start-1-x", "run"))
+        t = time.time()
         with open(C.group_at(os.path.join(tmp, "apilane-start-1-x", "run")), "wb") as f:
-            f.write(C._record(4242, 60, time.time(), time.time()))
+            f.write(C._record(4242, 60, t, t))
         sent, killpg = self.fake()
-        with mock.patch.object(tw42.os, "killpg", killpg):
+        born = time.strftime("%a %b %d %H:%M:%S %Y", time.gmtime(t))   # n419: within the record
+        with mock.patch.object(tw42.os, "killpg", killpg), \
+                mock.patch.object(tw42.proc, "started", lambda pid: born):
             tw42.KilledStartTest("test_a_live_owners_folder_and_another_name_stay").end_group(
                 tmp, "apilane-start-1-x")
         self.assertEqual(sent.count(signal.SIGKILL), 1, sent)

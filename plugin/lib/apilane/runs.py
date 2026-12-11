@@ -794,8 +794,9 @@ def left_checks(roots, fid, alive, *, end=True, started=None, killpg=os.killpg,
     `check._one` keeps beside a helper's folder while the command runs (n361: never one in the
     folder, which the helper writes): [{run, pid, state}], `state` `ended` (alive with its start
     time and a group of its own: SIGTERM, then SIGKILL after `KILL_SEC`), `running` (the same
-    where `end` is False), `gone` (n394: alive with another start time, a leader out of its own
-    group, `getpgid` raising, or an `at` that does not read: named, never signalled) or
+    where `end` is False), `gone` (n394, n412: alive with another start time, a leader out of its
+    own group, `getpgid` raising, an `at` or `by` that does not read, the start-time read raising
+    OSError or a `ps` start text that does not parse: named, never signalled) or
     `leaderless` (n363: its leader exited, its members run: named, never signalled); a group
     with nothing left is not named. With `end` each record but a group's still running is
     removed (n362). [] while the job's lane lives."""
@@ -957,7 +958,8 @@ def _sweep(roots, alive, now):
             # the record is a week old; a live run writes and removes it while its check runs.
             # n409: its temporary names (`_write_log`'s, `_unmark`'s), regular files only, go once
             # `ps` names no process at their writer's pid, whatever their age; a read that fails
-            # is never "dead": `ps` must then name this process (review 1 F1); nothing is signalled
+            # is never "dead" (review 1 F1): `ps` must run and name no process (n418); nothing is
+            # signalled
             m = re.match(r"\.(.+)\.%s(?:\.(?:tmp|unmark)\.([0-9]+)\.[0-9]+)?\Z"
                          % re.escape(_check.GROUP), n)
             path = os.path.join(base, n)
@@ -966,8 +968,7 @@ def _sweep(roots, alive, now):
                     reg = stat.S_ISREG(os.lstat(path).st_mode)
                 except OSError:
                     reg = False
-                if (reg and int(m.group(2)) != os.getpid() and proc.started(m.group(2)) is None
-                        and proc.started(os.getpid()) is not None):
+                if reg and int(m.group(2)) != os.getpid() and proc.presence(m.group(2)) == "absent":
                     _unlink(path)
                 continue
             try:

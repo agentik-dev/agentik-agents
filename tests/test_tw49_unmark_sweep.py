@@ -138,12 +138,13 @@ class SweepTest(unittest.TestCase):
         self.assertEqual(sorted(os.listdir(self.runs)), sorted(kept))
 
     def test_n409_the_start_time_read_is_the_only_proof(self):
-        """A pid `ps` names is alive whatever the file's age; no process is signalled."""
+        """A pid `ps` names is alive whatever the file's age; no process is signalled. n418: the
+        read is `proc.presence`, once per name."""
         path = self.file(".c9-01.%s.unmark.77.1" % GROUP)
         old = time.time() - RUNS.WEEK * 52
         os.utime(path, (old, old))
         asked = []
-        with mock.patch.object(PROC, "started", lambda pid: asked.append(pid) or "Thu Dec 10"), \
+        with mock.patch.object(PROC, "presence", lambda pid: asked.append(pid) or "present"), \
                 mock.patch.object(os, "kill") as kill, mock.patch.object(os, "killpg") as killpg:
             self.sweep()
         self.assertTrue(os.path.exists(path))
