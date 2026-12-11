@@ -10,8 +10,8 @@ This file holds the decisions that bind agentik-agents and no other repo. A deci
 
 2. **The bar that retires the older fan-out tool.** The older fan-out tool that scripts/measure compares the lane with is retired once two clean cards each show no leak where the older tool holds, answers within one, and a median cost a shard within a quarter on the same model. Its checkout stays until 2026-12-31 whatever the cards say. (2026-11-26; amended 2026-11-30, the owner's answer to decision 3, the owner's word in hq sitting 2026-11-30-5, typed 2026-11-30 ("I need it unblocked"))
 
-## Proposed
+8. **The API lane's sign-off bar.** The API lane is signed off at 1.46.0 under hq decision 20, principle 6. Its S4 rows in NICE_TO_HAVE.md stay filed and are read when a packet touches their area; a row becomes a build only when it is a reproduced correctness or safety bug, or when the owner asks for the work. (2026-12-10; the owner's answer to decision 8, the owner's answer in agentik-agents sitting 2026-12-10-39's one batch, recorded in that sitting's charter)
 
-8. **The API lane's sign-off bar.** Sign off now (proposed 2026-12-10; OPEN-QUESTIONS.md)
+## Proposed
 
 ## Superseded
