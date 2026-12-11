@@ -1191,13 +1191,31 @@ def _base_attrs(tree, base, attrs):
     return None
 
 
-def tracked_routes(tree, base):
-    """n176's rest: the tracked paths (`ls-files`, which refreshes nothing and runs no filter)
-    that an attributes file in the worktree newly routes to a configured filter's command, read
-    before the listing, whose `git status` would run that command on a stat-dirty one; read
-    with the worktree's own index, as that `git status` reads it."""
+def _tracked(tree):
+    """The tracked paths (`ls-files`, which refreshes nothing and runs no filter); [] where git
+    cannot say."""
     rc, out, _e = git(tree, "ls-files", "-z")
-    tracked = [os.fsdecode(p) for p in out.split(b"\0") if p] if rc == 0 else []
+    return [os.fsdecode(p) for p in out.split(b"\0") if p] if rc == 0 else []
+
+
+def _attr_strange(tree, paths):
+    """n402, n403, n404: the attributes files git reads for `paths`, the `.gitattributes` of
+    the top and of each folder on the way to one, that are a FIFO, a socket or a device by
+    `lstat` (`_strange`)."""
+    dirs = {""}
+    for rel in paths:
+        parts = _parts(rel)
+        dirs.update("/".join(parts[:i]) + "/" for i in range(1, len(parts)))
+    return sorted(r for r in (d + ".gitattributes" for d in dirs)
+                  if _strange(os.path.join(tree, r)))
+
+
+def tracked_routes(tree, base, tracked=None):
+    """n176's rest: the tracked paths (`tracked`, `_tracked`'s where None) that an attributes
+    file in the worktree newly routes to a configured filter's command, read before the
+    listing, whose `git status` would run that command on a stat-dirty one; read with the
+    worktree's own index, as that `git status` reads it."""
+    tracked = _tracked(tree) if tracked is None else tracked
     return _routing(tree, tracked, base, which=("filter",), less=False) if tracked else []
 
 
@@ -1231,7 +1249,13 @@ def _settle(w, *, state, label, run, key, home, commit_step, shard_type="impleme
     tree = w["worktree"]
     if state in ("wall", "leak"):
         return rec
-    bad = tracked_routes(tree, expect or w.get("from_sha"))
+    tracked = _tracked(tree)
+    known = set(tracked)
+    bad = [r for r in _attr_strange(tree, tracked) if r not in known]
+    if bad:         # n402, n404: `tracked_routes` and the listing would open it and stall
+        rec.update(commit="refused:kind", refused=bad)
+        return rec
+    bad = tracked_routes(tree, expect or w.get("from_sha"), tracked)
     if bad:         # n176's rest: refused before the listing's status runs the filter
         rec.update(commit="refused:gated", refused=bad)
         return rec
@@ -1266,8 +1290,9 @@ def _settle(w, *, state, label, run, key, home, commit_step, shard_type="impleme
             return rec
     else:           # review 2 note 1: a job with no check reads the list as the pin did
         mine = _gate_lines(os.path.join(tree, ".claude", "edit-gates"), follow=False)
-    bad = sorted(r for r in strange if _parts(r) and _key(_parts(r)[-1]) == ".gitattributes")
-    if bad:         # n383: a FIFO's `check-attr` would stall to the timeout
+    bad = sorted({r for r in strange if _parts(r) and _key(_parts(r)[-1]) == ".gitattributes"}
+                 | set(_attr_strange(tree, changed)))
+    if bad:         # n383, n403: a FIFO's `check-attr` would stall to the timeout
         rec.update(commit="refused:kind", refused=bad)
         return rec
     base = expect or w.get("from_sha")
