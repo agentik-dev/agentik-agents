@@ -376,8 +376,9 @@ LEFT = {"running": " running: a resume that is not a dry run ends it", "ended": 
         "leaderless": " running without its leader: not signalled",     # n363
         "unended": " running: not ended, the resume's end of it failed"}    # n367
 # n380, n412: `gone` is a live leader with another start time, one that no longer leads its own
-# group or whose `getpgid` raises, or a record whose `at` or `by` does not read or whose start
-# time cannot be read or parsed; these words hold for each.
+# group or whose `getpgid` raises, or a record whose `at` or `by` does not read, whose start
+# time's read raises or whose start text does not parse (no start time at all reads `leaderless`);
+# these words hold for each.
 GONE = " not signalled: its leader is not proved to be the check's process"
 
 # A field a sentence names only where a refusal gives it: missing, it reads as nothing (al20 R3).
