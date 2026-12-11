@@ -51,15 +51,17 @@ def recorded_group(tmp, name):
 
 
 def end_group(pg, within=10.0):
-    """The group `pg` killed, then waited for until no process of it is left."""
-    deadline = time.monotonic() + within
+    """The group `pg` killed, then waited for until no process of it is left; n399: killed once,
+    then waited for by signal 0, so a pgid taken again while it waits is not killed."""
+    deadline, sig = time.monotonic() + within, signal.SIGKILL
     while time.monotonic() < deadline:
         try:
-            os.killpg(pg, signal.SIGKILL)
+            os.killpg(pg, sig)
         except ProcessLookupError:
             return True
         except OSError:
             pass
+        sig = 0
         time.sleep(0.02)
     return False
 

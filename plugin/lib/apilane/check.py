@@ -97,6 +97,8 @@ LOG = "log"
 TAG = "check-tag"
 OTHER = "other"
 GROUP = "check-group.json"  # n210: the running command's group, for a start after the lane's kill
+RECORD_MAX = 64 * 1024   # n401: the longest group record read; a real one is about 70 B
+START_KEEP_SEC = 86400   # n397: a dead start's folder whose group is not known is kept this long
 SWEEP_SCANS = 10
 SWEEP_QUIET_SCANS = 3   # n301: the sweep ends after this many scans in a row found nothing new
 _LIBSYSTEM = "/usr/lib/libSystem.B.dylib"
@@ -713,8 +715,9 @@ def sweep(tag, *, says=None, pids=None, kill=os.kill):
 
 
 def _new_file(path):
-    os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
-                     0o600))
+    # tw51 review 1 F1: O_NONBLOCK, so a FIFO at `path` refuses (ENXIO) rather than waits
+    os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+                     | getattr(os, "O_CLOEXEC", 0), 0o600))
 
 
 def group_at(run_dir):
@@ -754,7 +757,8 @@ def _same(path, data):
 def _unmark(path, data):
     """n365: remove the record at `path` only where it is still the one this check wrote. n379:
     it is taken to a private name by one rename and read again there, so a record another writer
-    renames in after the first read is never removed: one not this check's goes back."""
+    renames in after the first read is never removed: one not this check's goes back. n407: back
+    by a link, only where no record was written meanwhile; else it stays aside (n409 sweeps it)."""
     if not _same(path, data):
         return
     aside = "%s.unmark.%d.%d" % (path, os.getpid(), threading.get_ident())
@@ -763,10 +767,9 @@ def _unmark(path, data):
     except OSError:
         return
     try:
-        if _same(aside, data):
-            os.unlink(aside)
-        else:
-            os.rename(aside, path)
+        if not _same(aside, data):
+            os.link(aside, path, follow_symlinks=False)
+        os.unlink(aside)
     except OSError:
         pass
 
@@ -780,22 +783,33 @@ def _one(argv, *, cmd, worktree, log_path, wall_sec, memory_mb, key, stop, grace
     sink, quit_, done, over = _Sink(key), threading.Event(), threading.Event(), threading.Event()
     reader = sampler = cut = None
     deadline = t0 + float(wall_sec)
+    # n400: an empty record until the group's replaces it, so the start's sweep keeps the folder
+    # of a start killed between the two (`_group_runs`)
+    held = None
+    try:
+        if group is not None:
+            _new_file(group)
+            held = b""
+    except OSError:
+        pass
     try:
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, cwd=worktree, env=popen_env,
                                 start_new_session=True, close_fds=True)
     except (OSError, ValueError) as e:
         # nothing started: the worktree's state, or the command's (review 2's B2)
+        if held is not None:
+            _unmark(group, held)
         if getattr(e, "filename", None) == worktree:
             raise CheckError("check.folder", path=worktree,
                              why="the worktree cannot be entered: %s" % (e.strerror or e))
         raise CheckError("check.command", command=_shown(argv)[:200],
                          why="it could not be started: %s" % (getattr(e, "strerror", None) or e))
-    pg, marked = proc.pid, None
+    pg, marked = proc.pid, held
     try:
         if group is not None:   # n364: inside the `try`, so every end below removes it
             marked = _record(pg, wall_sec, at, time.time())    # n378: held before it is written
-            marked = marked if _mark(group, marked) else None
+            marked = marked if _mark(group, marked) else held
         reader = threading.Thread(target=_drain, args=(proc.stdout.fileno(), sink, quit_),
                                   daemon=True)
         sampler = threading.Thread(target=_sample, args=(proc, pg, int(memory_mb) * 1024, over,
@@ -819,7 +833,7 @@ def _one(argv, *, cmd, worktree, log_path, wall_sec, memory_mb, key, stop, grace
     finally:
         # every end, the command's own exit included, ends what is left of its group
         end_group(pg, proc, grace)
-        if marked:
+        if marked is not None:
             _unmark(group, marked)
         done.set()
         if getattr(reader, "ident", None) is not None:   # n364: one never started is not joined
@@ -1151,19 +1165,28 @@ def _sweep_starts():
 
 def _group_runs(top):
     """N387: whether the command group a start recorded in `top` (`group_at`) still has a
-    process, an orphan that may run in the folder; a record not read is no group."""
+    process, an orphan that may run in the folder; a record not read is no group. N397, n400,
+    n401: a group not known, another account's (EPERM), the empty file of a start killed before
+    its group's record (`_one`) or a record over `RECORD_MAX` bytes, runs while the record is younger
+    than `START_KEEP_SEC`; nothing is signalled."""
+    young = True
     try:
         fd = os.open(group_at(os.path.join(top, "run")),
                      os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
-            pg = json.loads(os.read(fd, 4096))["pid"]
+            st = os.fstat(fd)
+            young = time.time() - st.st_mtime < START_KEEP_SEC
+            data = os.read(fd, RECORD_MAX + 1)
         finally:
             os.close(fd)
+        if len(data) > RECORD_MAX or not data and stat.S_ISREG(st.st_mode):
+            return young
+        pg = json.loads(data)["pid"]
         if type(pg) is not int or pg <= 1:
             return False
         os.killpg(pg, 0)
     except PermissionError:
-        return True
+        return young
     except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
         return False
     return True

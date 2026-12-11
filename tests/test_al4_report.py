@@ -453,6 +453,12 @@ class HookTest(Home):
         fake.alive = lambda pid, started: pid in (100, 7)
         sys.modules["apilane.proc"] = fake
         self.addCleanup(self.restore)
+        # `from apilane import proc` reads the package's attribute first: once an earlier test
+        # has imported the real module (tw49's `runs._sweep` does), sys.modules alone is bypassed
+        import apilane
+        patcher = mock.patch.object(apilane, "proc", fake, create=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def restore(self):
         if self.saved is None:
